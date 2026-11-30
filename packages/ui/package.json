@@ -1,0 +1,26 @@
+{
+  "name": "@magic-memory/ui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared React 18 5-tab Magic Memory dashboard with 3-host light/dark theming and pluggable transport (DSH, AGY MCP App, Daemon Web UI).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run tests"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "dependencies": {
+    "@magic-memory/core": "workspace:*"
+  }
+}
