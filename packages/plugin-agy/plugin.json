@@ -1,0 +1,12 @@
+{
+  "name": "magic-memory",
+  "displayName": "Magic Memory",
+  "version": "0.2.0",
+  "description": "Shared cross-session & cross-agent memory engine (DSH + AGY + Pi) with KV-cache-stable hooks, CJK+code FTS5 search, Dreamer verification, and native MCP App UI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Magic Memory panel to review this project's memories",
+    "Search past project memories and episodes for recent decisions",
+    "Run Dreamer verification on project memories against current code"
+  ]
+}

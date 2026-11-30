@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "magic-memory": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/mcp-agy.mjs"],
+      "env": {
+        "MAGIC_MEMORY_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

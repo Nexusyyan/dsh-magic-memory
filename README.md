@@ -1,156 +1,74 @@
-# dsh-magic-memory
+# Magic Memory
 
 [![Node >=24.9](https://img.shields.io/badge/node-%3E%3D24.9.0-brightgreen)](https://nodejs.org/)
-[![DSH >=0.2.0-rc.1](https://img.shields.io/badge/DSH-%3E%3D0.2.0--rc.1-4d6bfe)](https://github.com/deepseek-ai/deepseek-harness)
-[![Zero Native Deps](https://img.shields.io/badge/native%20addons-0-success)](#multi-end-compatibility)
+[![DSH 0.2.2-rc.5](https://img.shields.io/badge/DSH-0.2.2--rc.5%20%7C%200.2.3--alpha-4d6bfe)](https://github.com/deepseek-ai/deepseek-harness)
+[![AGY App & CLI](https://img.shields.io/badge/AGY-Native%20Plugin%20%2B%20MCP%20App-0f9d58)](https://antigravity.google/)
+[![Zero Native Deps](https://img.shields.io/badge/native%20addons-0-success)](#architecture)
 
-A closed-loop cross-session memory plugin for **DeepSeek Harness (DSH)** inspired by `cortexkit/magic-context`. Built on Node.js built-in `node:sqlite` + FTS5 with zero native compilation, strict prompt KV-cache preservation, out-of-band session extraction, 6-task Dreamer self-maintenance, and a native Web/Desktop Right-Sidebar UI.
+Cross-agent, KV-cache-stable persistent memory monorepo shared seamlessly between **Antigravity (AGY App & CLI)**, **DeepSeek Harness (DSH)**, and any MCP client.
 
----
-
-## Features
-
-- **Lightweight Memory Enhancement Mode**: Never rewrites, truncates, or conflicts with DSH's native compaction (`compaction-basic` / `tool-result-pruner`) or session event schema.
-- **Structured Memory Model**:
-  - 5 project categories: `PROJECT_RULES`, `ARCHITECTURE`, `CONSTRAINTS`, `CONFIG_VALUES`, `NAMING`
-  - Global cross-project `USER_PROFILE` (automatically promoted after repeated observations across sessions)
-  - Read-only **Workspaces** for sharing safe `CONSTRAINTS` across sibling repositories (fail-closed secret filter)
-  - Searchable **Session Episodes**, **Working Notes**, and **Session Highlights**
-- **KV-Cache-Stable Context Loop**:
-  - Step 1 deterministic Baseline Snapshot (`form: 'snapshot'`)
-  - Steady-state **Defer** (zero prefix modifications between turns)
-  - **Post-Compaction Re-Anchor** immediately after DSH emits `compaction/summary`
-  - Manual `/ctx-sync` delta append on demand
-  - Tail-only **Auto-Search** vague recall hints (`form: 'recall'`)
-- **CJK-Aware Offline-First Hybrid Search**:
-  - Default offline mode: CJK bigram/unigram + Latin/camelCase/snake_case SQLite FTS5 BM25 + character n-gram overlap + importance/recency boost
-  - Optional remote mode: OpenAI-compatible Embeddings API (`Float32Array` BLOB cosine similarity + stale-hash race guard)
-- **Out-of-Band Background Loop**:
-  - **Session Extractor**: Incremental `turn/end` extraction + pre-compaction fact rescue (fail-closed XML parser)
-  - **Dreamer 6-Task Scheduler**: `map-memories`, `verify`, `curate`, `classify-memories`, `retrospective`, `review-user-memories` with SQLite leases, dead-PID takeover, and claim-safety guards
-- **Native Web & Desktop UI (Light & Dark Theme Parity)**:
-  - Mounted across 3 DSH surfaces: **Left Sidebar Main Page**, **Conversation Header Quick-Open Button**, and **Right Sidebar Tab**
-  - 5 tabs: **Memories** (borderless category filters + hybrid search + CRUD modal + Pin/Archive/Restore), **Episodes & Notes** (+ manual Extract), **Dreamer** (6-task 2×3 schedule grid, backlog, run history, manual triggers), **Telemetry** (KV-cache Defer ratio, Re-Anchor count, Auto-Search hits, Doctor self-heal, Markdown/JSON export), and **Settings** (in-panel DSH LLM model picker, separate Dreamer model option, OpenAI-compatible Embedding config with presets, connectivity tests, and one-click historical memory vector reindexing)
-  - Live settings persist to SQLite (`plugin_settings`) and take effect immediately without restarting DSH
+Built on Node.js built-in **`node:sqlite`** (WAL + FTS5 + zero native addons) with a single shared local database at **`~/.magic-memory/memory.db`** (`MAGIC_MEMORY_DB` or `~/.magic-memory/config.json#dbPath`).
 
 ---
 
-## Installation in DSH
+## Architecture (5-Package pnpm Monorepo)
 
-### Option 1: Install from npm (Recommended — enables automatic update notifications in DSH)
+| Package | Directory | Role |
+| :--- | :--- | :--- |
+| **`@magic-memory/core`** | [`packages/core`](packages/core) | Zero-host-dependency engine: `node:sqlite` WAL schema v3 (lossless `v2 → v3`), CJK+code FTS5 hybrid search, episode status weighting, `vector_index_jobs` outbox, Calm-Memory `turn_queue` + `batch_receipts`, online `VACUUM INTO` WAL snapshots, tool-free HTTP OpenAI-compatible LLM adapter with `GET /models` discovery, 6-task Dreamer + episode aging, and host-agnostic RPC dispatcher. |
+| **`@magic-memory/ui`** | [`packages/ui`](packages/ui) | Shared React 18 5-tab dashboard (Memories, Episodes & Notes, Dreamer, Telemetry + Turn Queue & Snapshots, Settings + HTTP OpenAI-Compatible LLM with Gemini API / DeepSeek / OpenAI / Ollama presets and live `/models` discovery) with 3-host Light/Dark CSS tokens (DSH `--dsw-alias-*`, AGY MCP App `--color-*`, Standalone Web UI) and `createFetchTransport` / max-3 concurrency `createMcpAppTransport`. |
+| **`@magic-memory/daemon`** | [`packages/daemon`](packages/daemon) | Unified `magic-memory` CLI + `magic-memoryd` (`127.0.0.1:19456`): Streamable HTTP & Stdio MCP server, Bearer-authenticated single-file Web UI, Calm-Memory queue/vector/Dreamer worker (`HttpOpenAiLlmAdapter`), `migrate-dsh-db`, and opt-in macOS LaunchAgent generator. |
+| **`dsh-magic-memory`** | [`packages/plugin-dsh`](packages/plugin-dsh) | Backward-compatible npm-publishable DSH plugin (`>=0.2.0-rc.1`, aligned with `0.2.2-rc.5` and compatible with `0.2.3-alpha.*`; retains package name `dsh-magic-memory` for DSH compatibility). Bundles `@magic-memory/core` and `@magic-memory/ui` into standalone `dist/index.js` and `dist/client.js` (zero `workspace:*` runtime deps; `require('react')`-only client bundle). |
+| **`@magic-memory/plugin-agy`** | [`packages/plugin-agy`](packages/plugin-agy) | Native Antigravity plugin (`plugin.json`, root `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `skills/memory-ops/SKILL.md`): `<15ms` fail-open `SessionStart`/`PreInvocation`/`Stop` hooks (`transcript_full.jsonl` line-indexed, compaction `CHECKPOINT` re-anchor), MCP server, and single-file native **MCP App** (`aux_pane` + `global`). |
 
-In DSH Desktop / Web **Plugins → Install Plugin**, enter:
+---
 
-```text
-dsh-magic-memory
-```
+## Core Guarantees
 
-Or via CLI / profile `package.json`:
+- **Shared Local Truth**: Project identity uses `git:<root_sha>` (worktree-safe) or `dir:<path_hash>` stored in `~/.magic-memory/memory.db` (`schema v3`) with `source_harness` provenance (`dsh` / `agy` / `mcp` / `cli`) and SQLite PID-checked leases so concurrent processes never conflict.
+- **KV-Cache Stability**: Static system prompt guidance + deterministic Step 1 Baseline + steady-state Defer (zero prefix mutation) + Post-Compaction Re-Anchor + tail-only offline Auto-Search recall hints.
+- **Calm-Memory Reliability**: Debounced `turn_queue` (300s idle / 900s max wait), partitioned claiming, poison-pill isolation after 3 retries, `batch_receipts` crash-replay idempotency, and online `VACUUM INTO` WAL snapshots with `PRAGMA integrity_check` and `pre_restore` safety backups.
+- **Compliant Background Inference**: DSH reuses host `ctx.llm.stream()` (or optional HTTP override); AGY & Daemon exclusively use official OpenAI-compatible HTTP endpoints (e.g. Gemini API via `GEMINI_API_KEY`, DeepSeek, OpenAI, or local Ollama) with automatic `GET /models` discovery — never wrapping or piggybacking consumer CLI/OAuth logins.
+
+---
+
+## Quick Start
 
 ```bash
-dsh plugin add dsh-magic-memory
-```
-
-### Option 2: Install directly from GitHub
-
-```bash
-dsh plugin add github:Nexusyyan/dsh-magic-memory#v0.1.1
-```
-
-### Option 3: Install from a local checkout (Development)
-
-```bash
-git clone https://github.com/Nexusyyan/dsh-magic-memory.git
-cd dsh-magic-memory
 pnpm install
 pnpm run build
-
-# Link into your DSH installation
-dsh plugin add /path/to/dsh-magic-memory
-```
-
-### Option 4: Custom Cordis / SDK host
-
-```ts
-import * as magicMemory from 'dsh-magic-memory'
-
-ctx.plugin(magicMemory, {
-  dbPath: '/path/to/memory.db',
-})
-```
-
----
-
-## Multi-End Compatibility
-
-| DSH Runtime / Profile | Host Engine (`tools`, `hooks`, `extractor`, `dreamer`) | Slash Commands | Right-Sidebar UI |
-| --- | :---: | :---: | :---: |
-| **Web (`dsh start`)** | Yes | Yes | Yes (HTTP `/api` RPC) |
-| **Desktop Electron** (`standard` / `ptc` / `minimal` / `cordis`) | Yes | Yes | Yes (Desktop IPC `/api` RPC) |
-| **Headless CLI** | Yes | Optional | Dormant (zero browser load) |
-| **ACP Server** | Yes | Optional | Dormant |
-| **Embedded SDK** | Yes | Optional | Dormant |
-
-OS support: **macOS**, **Windows**, **Linux** (requires Node.js `>=24.9.0`, zero `node-gyp` or native SQLite binaries).
-
----
-
-## Model Tools & Slash Commands
-
-### Tools (`ctx.tools`)
-
-- `ctx_memory`: `write` | `update` | `archive` | `restore` | `merge` | `get` | `list`
-- `ctx_search`: Hybrid search across `memory`, `episode`, `note`, `session` (suppresses already-visible baseline memories by default; set `include_visible: true` to show all)
-- `ctx_note`: `add` | `list` | `read` | `dismiss`
-
-### Slash Commands (`ctx.commands`, when available)
-
-- `/ctx-status`: Overview of project memories, KV-cache Defer ratio, Dreamer schedule, and DB stats
-- `/ctx-extract`: Force immediate background extraction of the active session
-- `/ctx-dream [task]`: Run one or all 6 Dreamer maintenance tasks
-- `/ctx-sync`: Queue a delta sync for the next turn without invalidating prior prefix
-- `/ctx-memory <list|search|write|doctor|export> ...`: Direct CLI/chat control over memories
-
----
-
-## Configuration Reference
-
-All runtime knobs (except `dbPath`) are `.volatile()` and take effect immediately when edited in DSH's Plugins Settings page:
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `dbPath` | `$DSH_HOME/magic-memory/memory.db` | SQLite database path (`:memory:` supported for tests) |
-| `enabled` | `true` | Master switch for injection, tools, and background loops |
-| `injectOnStart` | `true` | Inject deterministic baseline snapshot on step 1 |
-| `reanchorAfterCompaction` | `true` | Re-anchor baseline snapshot after native DSH compaction |
-| `baselineBudgetTokens` | `3200` | Max tokens for Step 1 / Post-Compaction baseline snapshot |
-| `userProfileBudgetTokens` | `600` | Max tokens for cross-project `USER_PROFILE` section |
-| `deltaBudgetTokens` | `800` | Max tokens for manual `/ctx-sync` incremental deltas |
-| `maxMemoryChars` | `1500` | Max character length per durable memory entry |
-| `autoSearch.enabled` | `true` | Enable tail-only Auto-Search vague recall hint |
-| `autoSearch.scoreThreshold` | `0.42` | Minimum hybrid score to inject a recall hint |
-| `autoSearch.maxHints` | `3` | Max recall hints appended to a user turn |
-| `extractor.enabled` | `true` | Enable out-of-band `turn/end` & pre-compaction extraction |
-| `extractor.triggerTokens` | `12000` | Minimum new tokens before automatic turn-end extraction |
-| `extractor.onCompaction` | `true` | Rescue facts before DSH `compaction/summary` folds raw history |
-| `dreamer.enabled` | `true` | Enable periodic Dreamer background maintenance |
-| `dreamer.tickIntervalMinutes` | `15` | Background scheduler wake-up cadence |
-| `dreamer.userMemoriesEnabled` | `true` | Allow automatic promotion of repeated user observations to global `USER_PROFILE` |
-| `dreamer.userPromoteThreshold` | `3` | Distinct sessions required before promoting a user observation |
-| `embedding.provider` | `'off'` | `'off'` (offline FTS5 + n-gram) or `'openai-compatible'` |
-| `embedding.endpoint` | `''` | OpenAI-compatible `/v1/embeddings` endpoint URL |
-| `embedding.apiKey` | `''` | API key (stored as `.role('secret')`; falls back to `embedding.apiKeyEnv`) |
-| `embedding.model` | `'text-embedding-3-small'` | Embedding model identifier |
-| `includeSubagents` | `'search-only'` | Subagent access policy: `'off'` \| `'search-only'` \| `'full'` |
-
----
-
-## Development & Testing
-
-```bash
-pnpm install
 pnpm run typecheck
-pnpm run build
 pnpm test
 pnpm run pack:check
 ```
+
+### Migrating an Existing DSH Database & Installing Locally
+
+```bash
+# 1. Preview or apply lossless v2 -> v3 migration (~/.dsh/magic-memory/memory.db -> ~/.magic-memory/memory.db)
+pnpm run migrate:dsh-db -- --dry-run
+pnpm run migrate:dsh-db
+
+# 2. Install native AGY plugin (hooks + MCP Server + MCP App)
+pnpm run install:agy -- --dry-run
+pnpm run install:agy
+
+# 3. Link local dsh-magic-memory build into DSH Desktop profile
+pnpm run install:dsh-local -- --dry-run
+pnpm run install:dsh-local
+```
+
+### Running the Daemon & Opt-In macOS LaunchAgent
+
+```bash
+# Run on demand (Streamable HTTP MCP + Web UI at http://127.0.0.1:19456)
+pnpm run daemon:start
+
+# Preview macOS LaunchAgent plist & exact launchctl command (dry-run by default; never loads automatically)
+pnpm run daemon:install-launchd
+
+# Opt-in apply (only when you explicitly want launchd persistence)
+pnpm run daemon:install-launchd -- --apply
+```
+
+For DSH-specific plugin documentation, see [`packages/plugin-dsh/README.md`](packages/plugin-dsh/README.md) and [`packages/plugin-dsh/docs/DETAIL.md`](packages/plugin-dsh/docs/DETAIL.md).

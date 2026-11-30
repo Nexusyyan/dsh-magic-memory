@@ -1,0 +1,22 @@
+{
+  "name": "@magic-memory/plugin-agy",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Native Antigravity (AGY) plugin for Magic Memory: KV-cache-stable hooks, MCP server, and native MCP App dashboard (aux_pane + global).",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run tests"
+  },
+  "dependencies": {
+    "@magic-memory/core": "workspace:*",
+    "@magic-memory/ui": "workspace:*",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.0.0"
+  }
+}
