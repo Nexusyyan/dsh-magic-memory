@@ -1,2 +1,8 @@
+packages:
+  - 'packages/*'
+
+onlyBuiltDependencies:
+  - esbuild
+
 allowBuilds:
-  esbuild: set this to true or false
+  esbuild: true

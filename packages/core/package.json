@@ -1,0 +1,27 @@
+{
+  "name": "@magic-memory/core",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-host-dependency cross-agent memory engine (node:sqlite WAL + FTS5 + CJK hybrid search, Calm-Memory turn queue, WAL snapshots, Dreamer 6-task maintenance).",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/shared/types.d.ts",
+      "default": "./dist/shared/types.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run tests"
+  }
+}

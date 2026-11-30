@@ -1,7 +1,9 @@
 {
-  "name": "dsh-magic-memory",
-  "version": "0.1.1",
-  "description": "Magic-context inspired closed-loop cross-session memory plugin for DeepSeek Harness (DSH): zero-native SQLite FTS5 + CJK hybrid search, optional remote embeddings, cache-stable baseline & post-compaction re-anchor injection, background fact extractor, Dreamer self-maintenance, and native Web/Desktop UI with built-in model & embedding settings.",
+  "name": "magic-memory-workspace",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-agent shared memory pnpm monorepo (AGY + DSH + MCP Daemon) with zero-native SQLite FTS5 + CJK hybrid search, Calm-Memory turn queue, WAL snapshots, Dreamer self-maintenance, official HTTP OpenAI-compatible LLM routing, and shared React UI.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Nexusyyan/dsh-magic-memory.git"
@@ -10,113 +12,23 @@
   "bugs": {
     "url": "https://github.com/Nexusyyan/dsh-magic-memory/issues"
   },
-  "icon": "./icon.svg",
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness",
-    "memory",
-    "magic-context",
-    "sqlite",
-    "fts5",
-    "dreamer"
-  ],
   "license": "MIT",
-  "publishConfig": {
-    "access": "public",
-    "registry": "https://registry.npmjs.org/"
-  },
-  "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    },
-    "./client": {
-      "default": "./dist/client.js"
-    },
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "dist",
-    "cordis.patch.yml",
-    "locale/*.json",
-    "docs",
-    "icon.svg",
-    "README.md"
-  ],
   "engines": {
-    "node": ">=24.9.0",
-    "dsh": ">=0.2.0-rc.1"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-renderer",
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
-      ]
-    }
+    "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "node scripts/build.mjs",
-    "prepack": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.client.json",
+    "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "pack:check": "npm pack --dry-run"
-  },
-  "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.0",
-    "@deepseek-ai/schemastery": "^3.18.2",
-    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-session": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-system-prompt": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-commands": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-working-directory": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-token-meter": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-compaction": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-fs": ">=0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-connection": ">=0.2.0-rc.1"
-  },
-  "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-commands": { "optional": true },
-    "@deepseek-ai/dsh-working-directory": { "optional": true },
-    "@deepseek-ai/dsh-token-meter": { "optional": true },
-    "@deepseek-ai/dsh-compaction": { "optional": true },
-    "@deepseek-ai/dsh-fs": { "optional": true },
-    "@deepseek-ai/dsh-client-connection": { "optional": true }
+    "pack:check": "pnpm --filter dsh-magic-memory run pack:check",
+    "daemon:start": "node packages/daemon/dist/cli.mjs daemon start",
+    "daemon:install-launchd": "node packages/daemon/dist/cli.mjs daemon install-launchd",
+    "migrate:dsh-db": "node packages/daemon/dist/cli.mjs migrate-dsh-db",
+    "install:agy": "node packages/daemon/dist/cli.mjs install agy",
+    "install:dsh-local": "node packages/daemon/dist/cli.mjs install dsh-local"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-agent": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-connection": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-locale": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-ui-slots": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-commands": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-compaction": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-fs": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-working-directory": "0.2.2-rc.5",
     "@testing-library/react": "^16.3.0",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^24.0.0",
