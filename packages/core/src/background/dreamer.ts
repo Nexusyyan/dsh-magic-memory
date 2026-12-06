@@ -125,7 +125,10 @@ export class DreamerScheduler {
     taskName?: DreamTaskName,
     signal?: AbortSignal,
   ): Promise<DreamRunRecord[]> {
-    const tasks: readonly DreamTaskName[] = taskName ? [taskName] : DREAM_TASK_NAMES
+    const isGlobalOnly = projectId === GLOBAL_PROJECT_ID
+    const tasks: readonly DreamTaskName[] = isGlobalOnly
+      ? (!taskName || taskName === 'review-user-memories' ? ['review-user-memories'] : [])
+      : (taskName ? [taskName] : DREAM_TASK_NAMES)
     const results: DreamRunRecord[] = []
     for (const t of tasks) {
       if (signal?.aborted) break

@@ -52,6 +52,9 @@ export const DEFAULT_BASELINE_SELECTION_POLICY: Required<BaselineSelectionPolicy
 const BASELINE_FOOTER =
   '<!-- Only high-priority rules/constraints are preloaded above. Call `ctx_search` for architecture, config, or historical details. If any `[#id]` memory above is outdated, wrong, or duplicated, immediately call `ctx_memory` (`action: "update" | "archive" | "merge"`). -->'
 
+const GLOBAL_ONLY_BASELINE_FOOTER =
+  '<!-- No active workspace detected (global-only mode): only global user profile is loaded. Pass `project_id: "__global__"` (and `scope: "global"` when writing user preferences) on `ctx_search` / `ctx_memory` calls unless targeting a specific project path via `cwd`. -->'
+
 export const STATIC_MEMORY_SYSTEM_PROMPT = [
   '## Cross-Session Magic Memory',
   'You have durable cross-session memory backed by `ctx_memory`, `ctx_search`, and `ctx_note`:',
@@ -229,9 +232,11 @@ export function renderBaselinePayload(params: {
   readonly userProfileBudgetTokens: number
   readonly baselineBudgetTokens: number
   readonly selectionPolicy?: BaselineSelectionPolicy
+  readonly globalOnly?: boolean
 }): RenderedBaselinePayload | null {
   const sections: PromptSection[] = []
   const includedIds: number[] = []
+  const globalOnly = params.globalOnly === true
   const policy: Required<BaselineSelectionPolicy> = {
     ...DEFAULT_BASELINE_SELECTION_POLICY,
     ...(params.selectionPolicy ?? {}),
@@ -250,30 +255,32 @@ export function renderBaselinePayload(params: {
     includedIds.push(...profileRendered.includedIds)
   }
 
-  const combinedProject = selectBaselineProjectMemories(
-    [...params.projectMemories, ...params.workspaceMemories],
-    policy,
-  )
-  const projRendered = renderBudgetedMemories(
-    combinedProject,
-    params.baselineBudgetTokens,
-    true,
-    policy.maxItemChars,
-  )
-  if (projRendered.text.length > 0) {
-    sections.push({
-      name: 'project-memory',
-      text: `<project-memory project="${params.displayName}">\n${projRendered.text}\n</project-memory>`,
-    })
-    includedIds.push(...projRendered.includedIds)
-  }
+  if (!globalOnly) {
+    const combinedProject = selectBaselineProjectMemories(
+      [...params.projectMemories, ...params.workspaceMemories],
+      policy,
+    )
+    const projRendered = renderBudgetedMemories(
+      combinedProject,
+      params.baselineBudgetTokens,
+      true,
+      policy.maxItemChars,
+    )
+    if (projRendered.text.length > 0) {
+      sections.push({
+        name: 'project-memory',
+        text: `<project-memory project="${params.displayName}">\n${projRendered.text}\n</project-memory>`,
+      })
+      includedIds.push(...projRendered.includedIds)
+    }
 
-  const notesText = renderActiveNotes(params.activeNotes, 400)
-  if (notesText.length > 0) {
-    sections.push({
-      name: 'active-notes',
-      text: `<active-notes>\n${notesText}\n</active-notes>`,
-    })
+    const notesText = renderActiveNotes(params.activeNotes, 400)
+    if (notesText.length > 0) {
+      sections.push({
+        name: 'active-notes',
+        text: `<active-notes>\n${notesText}\n</active-notes>`,
+      })
+    }
   }
 
   if (sections.length === 0) return null
@@ -281,7 +288,7 @@ export function renderBaselinePayload(params: {
   const text = [
     '<magic-memory-baseline>',
     ...sections.map(s => s.text),
-    BASELINE_FOOTER,
+    globalOnly ? GLOBAL_ONLY_BASELINE_FOOTER : BASELINE_FOOTER,
     '</magic-memory-baseline>',
   ].join('\n\n')
 

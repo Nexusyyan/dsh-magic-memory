@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { DreamerScheduler } from '../src/background/dreamer.js'
 import { evaluateClaimSafety, isHeadlessDaemonTccProtectedPath } from '../src/background/dreamer-tasks.js'
 import {
+  GLOBAL_EXTRACTOR_SYSTEM_PROMPT,
   SessionExtractor,
   isNoisyExtractedFact,
   parseExtractionManifest,
@@ -32,7 +33,7 @@ import {
   selectBaselineProjectMemories,
 } from '../src/prompt/builder.js'
 import { isMultiRepoContainerDir } from '../src/storage/project-identity.js'
-import type { MemoryRecord } from '../src/shared/types.js'
+import { GLOBAL_PROJECT_ID, type MemoryRecord } from '../src/shared/types.js'
 
 const engines: MemoryEngine[] = []
 const tempDirs: string[] = []
@@ -715,5 +716,163 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
         else process.env['MAGIC_MEMORY_HEADLESS_DAEMON'] = prev
       }
     }
+  })
+
+  it('handles global-only (no-project) baseline, extraction, dreamer runs, and atomic purgeProject', async () => {
+    const engine = new MemoryEngine({ dbPath: ':memory:' })
+    engines.push(engine)
+
+    // Writing with projectId=__global__ normalizes scope/category to global USER_PROFILE
+    const normalized = engine.writeMemory({
+      projectId: GLOBAL_PROJECT_ID,
+      category: 'PROJECT_RULES',
+      content: 'Prefer concise Chinese responses and pure ASCII source code.',
+      importance: 90,
+      pinned: true,
+    })
+    expect(normalized.memory.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(normalized.memory.scope).toBe('global')
+    expect(normalized.memory.category).toBe('USER_PROFILE')
+
+    // getBaselineMemories(__global__) returns userProfile only, never duplicating into projectMemories
+    const baseline = engine.getBaselineMemories(GLOBAL_PROJECT_ID)
+    expect(baseline.userProfile.map(m => m.id)).toContain(normalized.memory.id)
+    expect(baseline.projectMemories).toEqual([])
+    expect(baseline.workspaceMemories).toEqual([])
+
+    // renderBaselinePayload(globalOnly: true) suppresses project-memory & notes and emits global-only footer
+    const rendered = renderBaselinePayload({
+      displayName: 'Global User Profile',
+      userProfile: baseline.userProfile,
+      projectMemories: baseline.userProfile,
+      workspaceMemories: [],
+      activeNotes: [
+        {
+          id: 1,
+          projectId: GLOBAL_PROJECT_ID,
+          sessionId: null,
+          title: 'Temp note',
+          content: 'Should not appear in global-only baseline',
+          conditionExpr: null,
+          status: 'active',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+      userProfileBudgetTokens: 600,
+      baselineBudgetTokens: 1000,
+      globalOnly: true,
+    })
+    expect(rendered).not.toBeNull()
+    expect(rendered!.text).toContain('<user-profile>')
+    expect(rendered!.text).toContain('global-only mode')
+    expect(rendered!.text).toContain('project_id: "__global__"')
+    expect(rendered!.text).not.toContain('<project-memory')
+    expect(rendered!.text).not.toContain('<active-notes>')
+
+    // Global-only extraction uses GLOBAL_EXTRACTOR_SYSTEM_PROMPT, records global episode + observations,
+    // and fail-closed skips any project <fact> elements emitted by the LLM.
+    const capturedPrompts: Array<{ systemPrompt: string; userPrompt: string }> = []
+    const globalExtractXml = [
+      '<extract>',
+      '  <episode type="work" importance="72">',
+      '    <title>Planned weekly macOS software maintenance</title>',
+      '    <summary>Reviewed Homebrew update flow without an active repository.</summary>',
+      '    <decision>Skip daily proxy app during unattended updates</decision>',
+      '  </episode>',
+      '  <facts>',
+      '    <fact category="PROJECT_RULES" importance="85">Hallucinated project fact that must NOT be promoted in global-only mode.</fact>',
+      '  </facts>',
+      '  <user_observations>',
+      '    <user_observation>User prefers dry-run checks before automated system updates.</user_observation>',
+      '  </user_observations>',
+      '</extract>',
+    ].join('\n')
+
+    const extractor = new SessionExtractor(
+      engine,
+      makeMockAdapter((systemPrompt, userPrompt) => {
+        capturedPrompts.push({ systemPrompt, userPrompt })
+        return globalExtractXml
+      }),
+    )
+
+    const extractRes = await extractor.extractTranscript({
+      sessionId: 'global-sess-1',
+      projectId: GLOBAL_PROJECT_ID,
+      entries: [
+        { seq: 1, role: 'user', text: 'Help me design a weekly software update checklist with dry-run.' },
+        { seq: 2, role: 'assistant', text: 'Sure, we can structure a dry-run check first and skip your daily proxy.' },
+      ],
+      force: true,
+    })
+
+    expect(extractRes.status).toBe('extracted')
+    expect(extractRes.factsPromoted).toBe(0)
+    expect(extractRes.factsDeduplicated).toBe(0)
+    expect(extractRes.observationsRecorded).toBe(1)
+    expect(extractRes.episode?.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(capturedPrompts[0]?.systemPrompt).toBe(GLOBAL_EXTRACTOR_SYSTEM_PROMPT)
+    expect(capturedPrompts[0]?.userPrompt).toContain('<existing_user_profile>')
+    expect(capturedPrompts[0]?.userPrompt).not.toContain('<existing_project_memory>')
+    expect(
+      engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'all', status: 'all' }),
+    ).toHaveLength(1)
+
+    // Dreamer manual runs on __global__ only execute review-user-memories
+    const dreamer = new DreamerScheduler(
+      engine,
+      makeMockAdapter(() => '<review_user_memories></review_user_memories>'),
+    )
+    const globalRuns = await dreamer.runManual(GLOBAL_PROJECT_ID)
+    expect(globalRuns.map(r => r.taskName)).toEqual(['review-user-memories'])
+    expect(await dreamer.runManual(GLOBAL_PROJECT_ID, 'map-memories')).toEqual([])
+
+    // Atomic purgeProject cleans all project rows & FTS tables while keeping __global__ intact
+    const ghostProj = engine.upsertProject('dir:ghost1234567890', 'magic-memory', '/tmp/fake-plugin')
+    engine.writeMemory({
+      projectId: ghostProj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Ghost project rule to purge.',
+      importance: 80,
+    })
+    engine.recordEpisode({
+      sessionId: 'ghost-sess',
+      projectId: ghostProj.projectId,
+      startSeq: 0,
+      endSeq: 2,
+      episodeType: 'work',
+      importance: 60,
+      title: 'Ghost episode',
+      summary: 'Ghost summary',
+      keyDecisions: [],
+    })
+    engine.addNote({
+      projectId: ghostProj.projectId,
+      title: 'Ghost note',
+      content: 'Ghost note content',
+    })
+    engine.recordSessionHighlight('ghost-sess', ghostProj.projectId, 0, 'user', 'Ghost highlight', 'agy')
+    engine.ensureSessionState('ghost-sess', ghostProj.projectId, false, 'agy')
+    engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: ghostProj.projectId,
+      sessionId: 'ghost-sess',
+      userPrompt: 'Ghost prompt',
+      assistantResponse: 'Ghost reply',
+    })
+
+    expect(() => engine.purgeProject(GLOBAL_PROJECT_ID)).toThrow(/Cannot purge/)
+    const purged = engine.purgeProject(ghostProj.projectId)
+    expect(purged.projectDeleted).toBe(true)
+    expect(purged.memoriesDeleted).toBe(1)
+    expect(purged.episodesDeleted).toBe(1)
+    expect(purged.notesDeleted).toBe(1)
+    expect(purged.highlightsDeleted).toBe(1)
+    expect(purged.sessionsDeleted).toBe(1)
+    expect(purged.turnsDeleted).toBe(1)
+    expect(engine.getProject(ghostProj.projectId)).toBeNull()
+    expect(engine.getProject(GLOBAL_PROJECT_ID)).not.toBeNull()
+    expect(engine.runDoctor().ftsConsistent).toBe(true)
   })
 })

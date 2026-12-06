@@ -27,6 +27,10 @@ const VALID_DREAM_TASKS = new Set<string>(DREAM_TASK_NAMES)
 export interface RpcDispatchResolvers {
   /** Optional host hook to map a live sessionId to its project cwd or projectId. */
   readonly resolveProjectCwdForSession?: (sessionId: string) => Promise<string | null> | string | null
+  /** Optional fallback projectId when no projects are registered yet (avoids registering process.cwd()). */
+  readonly fallbackProjectId?: string
+  /** Optional predicate to treat directories such as an AGY plugin install root as global-only. */
+  readonly isIgnoredProjectDir?: (dirPath: string) => boolean
   readonly defaultHarness?: HarnessId
 }
 
@@ -58,7 +62,11 @@ async function resolveProjectFromPayload(
   }
 
   if (typeof body['cwd'] === 'string' && body['cwd'].trim().length > 0) {
-    const resolved = await engine.resolveAndRegisterProject(body['cwd'].trim())
+    const cwd = body['cwd'].trim()
+    if (resolvers?.isIgnoredProjectDir?.(cwd)) {
+      return { projectId: GLOBAL_PROJECT_ID, sessionId }
+    }
+    const resolved = await engine.resolveAndRegisterProject(cwd)
     return { projectId: resolved.projectId, sessionId }
   }
 
@@ -70,6 +78,9 @@ async function resolveProjectFromPayload(
     if (resolvers?.resolveProjectCwdForSession) {
       const cwd = await resolvers.resolveProjectCwdForSession(sessionId)
       if (cwd && cwd.trim().length > 0) {
+        if (resolvers.isIgnoredProjectDir?.(cwd.trim())) {
+          return { projectId: GLOBAL_PROJECT_ID, sessionId }
+        }
         const resolved = await engine.resolveAndRegisterProject(cwd)
         return { projectId: resolved.projectId, sessionId }
       }
@@ -79,6 +90,14 @@ async function resolveProjectFromPayload(
   const projects = engine.listProjects()
   if (projects.length > 0) {
     return { projectId: projects[0]!.projectId, sessionId }
+  }
+
+  if (resolvers?.fallbackProjectId) {
+    return { projectId: resolvers.fallbackProjectId, sessionId }
+  }
+
+  if (resolvers?.isIgnoredProjectDir?.(process.cwd())) {
+    return { projectId: GLOBAL_PROJECT_ID, sessionId }
   }
 
   const fallback = await engine.resolveAndRegisterProject(process.cwd())

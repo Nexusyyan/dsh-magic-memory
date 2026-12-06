@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import type { AuxiliaryLlmAdapter } from '@magic-memory/core'
+import { GLOBAL_PROJECT_ID, type AuxiliaryLlmAdapter } from '@magic-memory/core'
 import {
   MAGIC_MEMORY_APP_URI,
   MCP_APP_MIME_TYPE,
@@ -569,5 +569,106 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const nearText = (nearRes.content as Array<{ type: string; text: string }>)[0]?.text ?? ''
     expect(nearText).toContain('Near-duplicate(s) detected')
     expect(nearText).toContain(`#${m1.id}`)
+  })
+
+  it('keeps no-project and PLUGIN_ROOT MCP calls in global-only mode without registering ghost projects', async () => {
+    const dbDir = makeTempDir('mm-mcp-global-db-')
+    const fakePluginRoot = makeTempDir('mm-mcp-plugin-root-')
+    const realProjectDir = makeTempDir('mm-mcp-real-proj-')
+    writeFileSync(join(fakePluginRoot, 'plugin.json'), '{"name":"magic-memory"}\n', 'utf8')
+    const dbPath = join(dbDir, 'memory.db')
+
+    const handle = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: false,
+      defaultCwd: fakePluginRoot,
+      env: { ...process.env, PLUGIN_ROOT: fakePluginRoot },
+      llmAdapter: createMockLlmAdapter('<review_user_memories></review_user_memories>'),
+    })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-noproject-mcp', version: '1.0.0' })
+
+    await Promise.all([handle.server.connect(serverTransport), client.connect(clientTransport)])
+    disposers.push(async () => {
+      await client.close()
+      await handle.dispose()
+    })
+
+    // 1. Empty DB + defaultCwd=PLUGIN_ROOT -> resolves to __global__ and never registers fakePluginRoot
+    const openRes = await client.callTool({ name: 'open_magic_memory', arguments: {} })
+    expect(openRes.isError).not.toBe(true)
+    expect((openRes.structuredContent as { projectId: string }).projectId).toBe(GLOBAL_PROJECT_ID)
+
+    const rpcOverview = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'overview', payload: { cwd: fakePluginRoot } },
+    })
+    expect((rpcOverview.structuredContent as { ok: boolean }).ok).toBe(true)
+
+    const statusRes = await client.callTool({
+      name: 'ctx_status',
+      arguments: { cwd: fakePluginRoot },
+    })
+    expect((statusRes.structuredContent as { projectId: string }).projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(handle.engine.listProjects()).toEqual([])
+
+    // 2. Writing under project_id="__global__" normalizes to global USER_PROFILE
+    const writeGlobal = await client.callTool({
+      name: 'ctx_memory',
+      arguments: {
+        action: 'write',
+        project_id: GLOBAL_PROJECT_ID,
+        category: 'PROJECT_RULES',
+        content: 'Global user rule for orbital-beacon workflow.',
+        importance: 85,
+      },
+    })
+    expect(writeGlobal.isError).not.toBe(true)
+    const writtenMem = (writeGlobal.structuredContent as {
+      memory: { projectId: string; scope: string; category: string }
+    }).memory
+    expect(writtenMem.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(writtenMem.scope).toBe('global')
+    expect(writtenMem.category).toBe('USER_PROFILE')
+
+    // 3. Seed a real project + a no-project session, then verify session_id search stays global-only
+    const realProj = await handle.engine.resolveAndRegisterProject(realProjectDir)
+    handle.engine.writeMemory({
+      projectId: realProj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Private repo rule for orbital-beacon deployment.',
+      importance: 90,
+    })
+    handle.engine.ensureSessionState('sess-global-only', GLOBAL_PROJECT_ID, false, 'agy')
+
+    const searchRes = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        session_id: 'sess-global-only',
+        query: 'orbital-beacon',
+      },
+    })
+    expect(searchRes.isError).not.toBe(true)
+    const searchData = searchRes.structuredContent as {
+      projectId: string
+      hits: Array<{ projectId: string; content: string }>
+    }
+    expect(searchData.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(searchData.hits).toHaveLength(1)
+    expect(searchData.hits[0]?.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(searchData.hits[0]?.content).toContain('Global user rule')
+
+    // 4. Dreamer on __global__ only triggers review-user-memories
+    const dreamRes = await client.callTool({
+      name: 'ctx_dream',
+      arguments: { project_id: GLOBAL_PROJECT_ID },
+    })
+    expect(dreamRes.isError).not.toBe(true)
+    const dreamRuns = (dreamRes.structuredContent as { runs: Array<{ taskName: string }> }).runs
+    expect(dreamRuns.map(r => r.taskName)).toEqual(['review-user-memories'])
+
+    // Still only the explicitly registered realProjectDir exists in projects table
+    expect(handle.engine.listProjects().map(p => p.projectId)).toEqual([realProj.projectId])
   })
 })

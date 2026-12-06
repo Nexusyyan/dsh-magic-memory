@@ -975,6 +975,114 @@ export class MemoryEngine {
     return rows.map(mapProjectRow)
   }
 
+  /**
+   * Atomically purge a non-global project and all of its project-scoped records
+   * (memories, FTS rows, embeddings, vector jobs, episodes, notes, highlights,
+   * session states, queued turns, Dreamer schedules/runs, and workspace memberships).
+   */
+  purgeProject(projectId: string): {
+    readonly projectId: string
+    readonly projectDeleted: boolean
+    readonly memoriesDeleted: number
+    readonly episodesDeleted: number
+    readonly notesDeleted: number
+    readonly highlightsDeleted: number
+    readonly sessionsDeleted: number
+    readonly turnsDeleted: number
+  } {
+    const target = projectId.trim()
+    if (target.length === 0 || target === GLOBAL_PROJECT_ID) {
+      throw new Error(`Cannot purge reserved or empty projectId "${projectId}"`)
+    }
+
+    return this.storage.transaction(() => {
+      const memIds = (
+        this.storage.db
+          .prepare('SELECT id FROM memories WHERE project_id = ?')
+          .all(target) as { id: number }[]
+      ).map(r => Number(r.id))
+      const epIds = (
+        this.storage.db
+          .prepare('SELECT id FROM session_episodes WHERE project_id = ?')
+          .all(target) as { id: number }[]
+      ).map(r => Number(r.id))
+      const noteIds = (
+        this.storage.db
+          .prepare('SELECT id FROM notes WHERE project_id = ?')
+          .all(target) as { id: number }[]
+      ).map(r => Number(r.id))
+
+      const delEmbed = this.storage.db.prepare(
+        'DELETE FROM memory_embeddings WHERE target_kind = ? AND target_id = ?',
+      )
+      const delVecJob = this.storage.db.prepare(
+        'DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?',
+      )
+      const delMemFts = this.storage.db.prepare('DELETE FROM memory_fts WHERE rowid = ?')
+      const delEpFts = this.storage.db.prepare('DELETE FROM episode_fts WHERE rowid = ?')
+      const delNoteFts = this.storage.db.prepare('DELETE FROM note_fts WHERE rowid = ?')
+
+      for (const id of memIds) {
+        delMemFts.run(id)
+        delEmbed.run('memory', id)
+        delVecJob.run('memory', id)
+      }
+      for (const id of epIds) {
+        delEpFts.run(id)
+        delEmbed.run('episode', id)
+        delVecJob.run('episode', id)
+      }
+      for (const id of noteIds) {
+        delNoteFts.run(id)
+        delEmbed.run('note', id)
+        delVecJob.run('note', id)
+      }
+
+      // Defensive sweep for any orphaned FTS rows tagged with target project_id
+      this.storage.db.prepare('DELETE FROM memory_fts WHERE project_id = ?').run(target)
+      this.storage.db.prepare('DELETE FROM episode_fts WHERE project_id = ?').run(target)
+      this.storage.db.prepare('DELETE FROM note_fts WHERE project_id = ?').run(target)
+      this.storage.db.prepare('DELETE FROM session_highlights_fts WHERE project_id = ?').run(target)
+
+      const memoriesDeleted = Number(
+        this.storage.db.prepare('DELETE FROM memories WHERE project_id = ?').run(target).changes,
+      )
+      this.storage.db.prepare('DELETE FROM memory_mutation_log WHERE project_id = ?').run(target)
+      const episodesDeleted = Number(
+        this.storage.db.prepare('DELETE FROM session_episodes WHERE project_id = ?').run(target).changes,
+      )
+      const notesDeleted = Number(
+        this.storage.db.prepare('DELETE FROM notes WHERE project_id = ?').run(target).changes,
+      )
+      const highlightsDeleted = Number(
+        this.storage.db.prepare('DELETE FROM session_highlights WHERE project_id = ?').run(target).changes,
+      )
+      const sessionsDeleted = Number(
+        this.storage.db.prepare('DELETE FROM session_memory_state WHERE project_id = ?').run(target).changes,
+      )
+      const turnsDeleted = Number(
+        this.storage.db.prepare('DELETE FROM turn_queue WHERE project_id = ?').run(target).changes,
+      )
+      this.storage.db.prepare('DELETE FROM dream_task_schedule WHERE project_id = ?').run(target)
+      this.storage.db.prepare('DELETE FROM dream_runs WHERE project_id = ?').run(target)
+      this.storage.db.prepare('DELETE FROM workspace_members WHERE project_id = ?').run(target)
+      const projChanges = Number(
+        this.storage.db.prepare('DELETE FROM projects WHERE project_id = ?').run(target).changes,
+      )
+
+      return {
+        projectId: target,
+        projectDeleted: projChanges > 0,
+        memoriesDeleted,
+        episodesDeleted,
+        notesDeleted,
+        highlightsDeleted,
+        sessionsDeleted,
+        turnsDeleted,
+      }
+    })
+  }
+
   upsertWorkspace(
     id: string,
     name: string,
@@ -1027,7 +1135,11 @@ export class MemoryEngine {
       throw new Error(`Memory content exceeds maxMemoryChars (${content.length} > ${cfg.maxMemoryChars})`)
     }
 
-    const scope: MemoryScope = input.scope ?? (input.category === 'USER_PROFILE' ? 'global' : 'project')
+    const isGlobalTarget =
+      input.scope === 'global' ||
+      input.category === 'USER_PROFILE' ||
+      input.projectId === GLOBAL_PROJECT_ID
+    const scope: MemoryScope = isGlobalTarget ? 'global' : 'project'
     const targetProjectId = scope === 'global' ? GLOBAL_PROJECT_ID : input.projectId
     const category: MemoryCategory = scope === 'global' ? 'USER_PROFILE' : input.category
     const importance = Math.max(1, Math.min(100, Math.round(input.importance ?? 55)))
@@ -1196,44 +1308,51 @@ export class MemoryEngine {
       )
       .all(GLOBAL_PROJECT_ID, now) as unknown as MemoryRow[]
 
-    const projectRows = this.storage.db
-      .prepare(
-        `SELECT * FROM memories
-         WHERE project_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)`,
-      )
-      .all(projectId, now) as unknown as MemoryRow[]
-
-    const projectMemories = projectRows.map(mapMemoryRow).sort(compareBaselineOrder)
-
-    const siblingRows = this.storage.db
-      .prepare(
-        `SELECT m.*, p.display_name AS ws_label, w.share_categories_json
-         FROM workspace_members wm1
-         JOIN workspaces w ON w.id = wm1.workspace_id
-         JOIN workspace_members wm2 ON wm2.workspace_id = w.id
-         JOIN projects p ON p.project_id = wm2.project_id
-         JOIN memories m ON m.project_id = wm2.project_id
-         WHERE wm1.project_id = ?
-           AND wm2.project_id != ?
-           AND m.status = 'active'
-           AND m.shareable = 1
-           AND (m.expires_at IS NULL OR m.expires_at > ?)`,
-      )
-      .all(projectId, projectId, now) as unknown as (MemoryRow & { ws_label: string; share_categories_json: string })[]
+    const isGlobalOnly = projectId === GLOBAL_PROJECT_ID
+    const projectMemories = isGlobalOnly
+      ? []
+      : (
+          this.storage.db
+            .prepare(
+              `SELECT * FROM memories
+               WHERE project_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)`,
+            )
+            .all(projectId, now) as unknown as MemoryRow[]
+        )
+          .map(mapMemoryRow)
+          .sort(compareBaselineOrder)
 
     const workspaceMemories: MemoryRecord[] = []
-    for (const row of siblingRows) {
-      let allowed: string[] = ['CONSTRAINTS']
-      try {
-        const parsed = JSON.parse(row.share_categories_json) as unknown
-        if (Array.isArray(parsed)) allowed = parsed.filter((x): x is string => typeof x === 'string')
-      } catch {
-        // Default
+    if (!isGlobalOnly) {
+      const siblingRows = this.storage.db
+        .prepare(
+          `SELECT m.*, p.display_name AS ws_label, w.share_categories_json
+           FROM workspace_members wm1
+           JOIN workspaces w ON w.id = wm1.workspace_id
+           JOIN workspace_members wm2 ON wm2.workspace_id = w.id
+           JOIN projects p ON p.project_id = wm2.project_id
+           JOIN memories m ON m.project_id = wm2.project_id
+           WHERE wm1.project_id = ?
+             AND wm2.project_id != ?
+             AND m.status = 'active'
+             AND m.shareable = 1
+             AND (m.expires_at IS NULL OR m.expires_at > ?)`,
+        )
+        .all(projectId, projectId, now) as unknown as (MemoryRow & { ws_label: string; share_categories_json: string })[]
+
+      for (const row of siblingRows) {
+        let allowed: string[] = ['CONSTRAINTS']
+        try {
+          const parsed = JSON.parse(row.share_categories_json) as unknown
+          if (Array.isArray(parsed)) allowed = parsed.filter((x): x is string => typeof x === 'string')
+        } catch {
+          // Default
+        }
+        if (!allowed.includes(row.category)) continue
+        workspaceMemories.push({ ...mapMemoryRow(row), workspaceLabel: row.ws_label })
       }
-      if (!allowed.includes(row.category)) continue
-      workspaceMemories.push({ ...mapMemoryRow(row), workspaceLabel: row.ws_label })
+      workspaceMemories.sort(compareBaselineOrder)
     }
-    workspaceMemories.sort(compareBaselineOrder)
 
     const maxMemRow = this.storage.db
       .prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM memories WHERE project_id IN (?, ?)')

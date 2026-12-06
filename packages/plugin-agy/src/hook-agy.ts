@@ -15,6 +15,7 @@ import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
+  GLOBAL_PROJECT_ID,
   MemoryEngine,
   isMultiRepoContainerDir,
   normalizeCanonicalPath,
@@ -24,6 +25,7 @@ import {
   resolveSharedDbPath,
   type ResolvedConfig,
 } from '@magic-memory/core'
+import { GLOBAL_DISPLAY_NAME, resolveHookProjectDir } from './project-context.js'
 import {
   cleanUserInput,
   countTranscriptLines,
@@ -74,35 +76,51 @@ function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex')
 }
 
-function resolveProjectDir(payload: AgyHookPayload): string {
-  const fromCwd = payload.cwd?.trim()
-  if (fromCwd && fromCwd.length > 0) return fromCwd
-  if (Array.isArray(payload.workspacePaths)) {
-    for (const p of payload.workspacePaths) {
-      if (typeof p === 'string' && p.trim().length > 0) {
-        return p.trim()
-      }
-    }
-  }
-  return process.cwd()
-}
-
 function resolveSessionId(payload: AgyHookPayload): string {
   const id = payload.conversationId?.trim()
   return id && id.length > 0 ? id : 'agy-default-session'
 }
 
-async function resolveProjectFast(
-  engine: MemoryEngine,
-  sessionId: string,
-  projectDir: string,
-  forceGitProbe: boolean,
-): Promise<{
+interface ResolvedHookProject {
   readonly projectId: string
   readonly displayName: string
   readonly canonicalRoot: string
   readonly isContainerDir: boolean
-}> {
+  readonly isGlobalOnly: boolean
+}
+
+async function resolveProjectFast(
+  engine: MemoryEngine,
+  sessionId: string,
+  projectDir: string | null,
+  forceGitProbe: boolean,
+): Promise<ResolvedHookProject> {
+  if (projectDir === null) {
+    // If an already-active project session omits cwd on a later hook, keep its bound project.
+    const existingSession = engine.getSessionState(sessionId)
+    if (existingSession?.projectId && existingSession.projectId !== GLOBAL_PROJECT_ID) {
+      const existingProj = engine.getProject(existingSession.projectId)
+      if (existingProj) {
+        return {
+          projectId: existingProj.projectId,
+          displayName: existingProj.displayName,
+          canonicalRoot: existingProj.canonicalRoot,
+          isContainerDir: existingProj.projectId.startsWith('dir:')
+            ? isMultiRepoContainerDir(existingProj.canonicalRoot)
+            : false,
+          isGlobalOnly: false,
+        }
+      }
+    }
+    return {
+      projectId: GLOBAL_PROJECT_ID,
+      displayName: GLOBAL_DISPLAY_NAME,
+      canonicalRoot: '',
+      isContainerDir: false,
+      isGlobalOnly: true,
+    }
+  }
+
   if (!forceGitProbe) {
     const normDir = normalizeCanonicalPath(projectDir)
     const existingSession = engine.getSessionState(sessionId)
@@ -120,6 +138,7 @@ async function resolveProjectFast(
           isContainerDir: existingProj.projectId.startsWith('dir:')
             ? isMultiRepoContainerDir(existingProj.canonicalRoot)
             : false,
+          isGlobalOnly: false,
         }
       }
     }
@@ -134,6 +153,7 @@ async function resolveProjectFast(
           isContainerDir: proj.projectId.startsWith('dir:')
             ? isMultiRepoContainerDir(proj.canonicalRoot)
             : false,
+          isGlobalOnly: false,
         }
       }
     }
@@ -145,6 +165,7 @@ async function resolveProjectFast(
     displayName: resolved.displayName,
     canonicalRoot: resolved.canonicalRoot,
     isContainerDir: resolved.isContainerDir,
+    isGlobalOnly: false,
   }
 }
 
@@ -154,6 +175,7 @@ function buildBaselineStep(
   displayName: string,
   cfg: ResolvedConfig,
   skipProjectMemory = false,
+  globalOnly = false,
 ): {
   readonly step: AgyInjectStep | null
   readonly includedIds: readonly number[]
@@ -161,16 +183,18 @@ function buildBaselineStep(
   readonly maxMutationId: number
   readonly profileVersion: number
 } {
+  const effectiveSkipProject = skipProjectMemory || globalOnly
   const baseline = engine.getBaselineMemories(projectId)
-  const notes = skipProjectMemory ? [] : engine.listNotes(projectId, false)
+  const notes = effectiveSkipProject ? [] : engine.listNotes(projectId, false)
   const rendered = renderBaselinePayload({
     displayName,
     userProfile: baseline.userProfile,
-    projectMemories: skipProjectMemory ? [] : baseline.projectMemories,
-    workspaceMemories: skipProjectMemory ? [] : baseline.workspaceMemories,
+    projectMemories: effectiveSkipProject ? [] : baseline.projectMemories,
+    workspaceMemories: effectiveSkipProject ? [] : baseline.workspaceMemories,
     activeNotes: notes,
     userProfileBudgetTokens: cfg.userProfileBudgetTokens,
     baselineBudgetTokens: cfg.baselineBudgetTokens,
+    globalOnly,
   })
 
   return {
@@ -211,7 +235,7 @@ export async function handleHookEvent(
     }
 
     const sessionId = resolveSessionId(payload)
-    const projectDir = resolveProjectDir(payload)
+    const projectDir = resolveHookProjectDir(payload, env, import.meta.url)
 
     if (eventName === 'SessionStart') {
       const project = await resolveProjectFast(engine, sessionId, projectDir, true)
@@ -252,6 +276,7 @@ export async function handleHookEvent(
         project.displayName,
         cfg,
         project.isContainerDir,
+        project.isGlobalOnly,
       )
       engine.updateSessionState(sessionId, project.projectId, isSubagent, {
         sourceHarness: 'agy',
@@ -315,6 +340,7 @@ export async function handleHookEvent(
           project.displayName,
           cfg,
           project.isContainerDir,
+          project.isGlobalOnly,
         )
         if (built.step) {
           injectSteps.push(built.step)
@@ -342,6 +368,7 @@ export async function handleHookEvent(
               project.displayName,
               cfg,
               project.isContainerDir,
+              project.isGlobalOnly,
             )
             if (built.step) {
               injectSteps.push(built.step)
@@ -480,7 +507,11 @@ export async function handleHookEvent(
     )
     const isSubagent = state.isSubagent || transcriptKind === 'subagent'
 
-    if ((isSubagent && cfg.includeSubagents !== 'full') || project.isContainerDir) {
+    if (
+      (isSubagent && cfg.includeSubagents !== 'full') ||
+      project.isContainerDir ||
+      (project.isGlobalOnly && !cfg.extractor.enabled && !cfg.dreamer.userMemoriesEnabled)
+    ) {
       const currentLines = countTranscriptLines(payload.transcriptPath)
       if (currentLines !== state.lastTranscriptLine || isSubagent !== state.isSubagent) {
         engine.updateSessionState(sessionId, project.projectId, isSubagent, {

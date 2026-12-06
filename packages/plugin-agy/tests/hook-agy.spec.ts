@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { MemoryEngine } from '@magic-memory/core'
+import { GLOBAL_PROJECT_ID, MemoryEngine } from '@magic-memory/core'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const pkgRoot = resolve(__dirname, '..')
@@ -33,6 +33,7 @@ function makeTempGitRepo(): string {
 function runHookSubprocess(
   payload: unknown,
   envOverrides: Record<string, string | undefined> = {},
+  spawnCwd?: string,
 ): {
   readonly status: number | null
   readonly stdout: string
@@ -54,6 +55,7 @@ function runHookSubprocess(
     input: stdinStr,
     encoding: 'utf8',
     env,
+    ...(spawnCwd ? { cwd: spawnCwd } : {}),
     timeout: 10_000,
   })
   const elapsedMs = performance.now() - startedAt
@@ -873,6 +875,182 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(stopRes.status).toBe(0)
     const verify = new MemoryEngine({ dbPath })
     expect(verify.turnQueue.getRecentTurns(10, containerProj.projectId)).toHaveLength(0)
+    verify.dispose()
+  })
+
+  it('handles no-project sessions in global-only mode without registering plugin root as a project', async () => {
+    const repo = makeTempGitRepo()
+    const fakePluginRoot = makeTempDir('mm-agy-plugin-root-')
+    writeFileSync(join(fakePluginRoot, 'plugin.json'), '{"name":"magic-memory"}\n', 'utf8')
+
+    const dbDir = makeTempDir()
+    const dbPath = join(dbDir, 'memory.db')
+    const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    const repoProj = await seed.resolveAndRegisterProject(repo)
+
+    seed.writeMemory({
+      projectId: GLOBAL_PROJECT_ID,
+      category: 'USER_PROFILE',
+      scope: 'global',
+      content: 'Global preference: answer in Simplified Chinese and keep source code ASCII.',
+      importance: 95,
+      pinned: true,
+    })
+    seed.writeMemory({
+      projectId: repoProj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Unrelated repo rule about nebula-catalyst-token deployment.',
+      importance: 95,
+      pinned: true,
+    })
+    await seed.updateSettings({
+      autoSearch: {
+        enabled: true,
+        scoreThreshold: 0.3,
+        maxHints: 4,
+        minPromptChars: 8,
+      },
+    })
+    seed.recordEpisode({
+      sessionId: 'prior-repo-sess',
+      projectId: repoProj.projectId,
+      sourceHarness: 'agy',
+      startSeq: 0,
+      endSeq: 2,
+      episodeType: 'work',
+      importance: 90,
+      title: 'Private repo nebula-catalyst-token release notes',
+      summary: 'Deployed nebula-catalyst-token service inside private git repo.',
+      keyDecisions: ['Private repo decision must never leak to global-only'],
+    })
+    seed.recordEpisode({
+      sessionId: 'prior-global-sess',
+      projectId: GLOBAL_PROJECT_ID,
+      sourceHarness: 'agy',
+      startSeq: 0,
+      endSeq: 2,
+      episodeType: 'work',
+      importance: 85,
+      title: 'Homebrew weekly dry-run checklist',
+      summary: 'Configured weekly nebula-catalyst-token Homebrew dry-run checks on macOS.',
+      keyDecisions: ['Skip daily proxy during weekly updates'],
+    })
+    seed.dispose()
+
+    const logsDir = makeTempDir('mm-agy-noproject-logs-')
+    const transcriptPath = join(logsDir, 'transcript.jsonl')
+    const transcriptFullPath = join(logsDir, 'transcript_full.jsonl')
+    const turnLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Help me check my weekly automation plan</USER_REQUEST>',
+      }),
+    ]
+    writeFileSync(transcriptFullPath, `${turnLines.join('\n')}\n`, 'utf8')
+    writeFileSync(transcriptPath, `${turnLines.join('\n')}\n`, 'utf8')
+
+    // 1. SessionStart with empty cwd & workspacePaths while process.cwd() is fakePluginRoot
+    const startRes = runHookSubprocess(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-noproject-1',
+        cwd: '',
+        workspacePaths: [],
+        transcriptPath,
+        lastUserInput: 'Help me check my weekly automation plan',
+      },
+      { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
+      fakePluginRoot,
+    )
+    expect(startRes.status).toBe(0)
+    const startSteps = startRes.json['injectSteps'] as Array<{ systemMessage: { systemMessage: string } }>
+    expect(startSteps).toHaveLength(1)
+    const baselineMsg = startSteps[0]?.systemMessage.systemMessage ?? ''
+    expect(baselineMsg).toContain('<user-profile>')
+    expect(baselineMsg).toContain('Global preference')
+    expect(baselineMsg).toContain('global-only mode')
+    expect(baselineMsg).toContain('project_id: "__global__"')
+    expect(baselineMsg).not.toContain('<project-memory')
+    expect(baselineMsg).not.toContain('Unrelated repo rule')
+
+    // 2. SessionStart where cwd mistakenly equals PLUGIN_ROOT -> also treated as global-only
+    const pluginCwdRes = runHookSubprocess(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-noproject-2',
+        cwd: fakePluginRoot,
+        workspacePaths: [fakePluginRoot],
+        transcriptPath,
+        lastUserInput: 'General question with plugin root cwd',
+      },
+      { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
+      fakePluginRoot,
+    )
+    expect(pluginCwdRes.status).toBe(0)
+    const pluginCwdSteps = pluginCwdRes.json['injectSteps'] as Array<{ systemMessage: { systemMessage: string } }>
+    expect(pluginCwdSteps[0]?.systemMessage.systemMessage).toContain('global-only mode')
+
+    // 3. PreInvocation Auto-Search recalls global episode only and never leaks repo memories
+    const preRes = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-noproject-1',
+        cwd: '',
+        workspacePaths: [],
+        transcriptPath,
+        lastUserInput: 'Review the nebula-catalyst-token Homebrew dry-run checklist',
+      },
+      { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
+      fakePluginRoot,
+    )
+    expect(preRes.status).toBe(0)
+    const preSteps = (preRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>
+    expect(preSteps.length).toBeGreaterThanOrEqual(1)
+    const recallMsg = preSteps.map(s => s.systemMessage.systemMessage).join('\n')
+    expect(recallMsg).toContain('<memory-recall-hint>')
+    expect(recallMsg).toContain('Homebrew weekly dry-run checklist')
+    expect(recallMsg).not.toContain('Unrelated repo rule')
+    expect(recallMsg).not.toContain('Private repo nebula-catalyst-token')
+
+    // 4. Stop enqueues turn under __global__ (never registering fakePluginRoot)
+    writeFileSync(
+      transcriptFullPath,
+      `${[
+        ...turnLines,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          content: 'Outlined the dry-run checklist and skipped the daily proxy.',
+        }),
+      ].join('\n')}\n`,
+      'utf8',
+    )
+    const stopRes = runHookSubprocess(
+      {
+        hookEventName: 'Stop',
+        conversationId: 'conv-noproject-1',
+        cwd: '',
+        workspacePaths: [],
+        transcriptPath,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
+      fakePluginRoot,
+    )
+    expect(stopRes.status).toBe(0)
+
+    const verify = new MemoryEngine({ dbPath })
+    // Only the pre-seeded real git repo exists; fakePluginRoot was never registered!
+    expect(verify.listProjects().map(p => p.projectId)).toEqual([repoProj.projectId])
+    expect(verify.getSessionState('conv-noproject-1')?.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(verify.getSessionState('conv-noproject-2')?.projectId).toBe(GLOBAL_PROJECT_ID)
+    const queuedGlobal = verify.turnQueue.getRecentTurns(10, GLOBAL_PROJECT_ID)
+    expect(queuedGlobal).toHaveLength(1)
+    expect(queuedGlobal[0]?.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(verify.turnQueue.getRecentTurns(10, repoProj.projectId)).toHaveLength(0)
     verify.dispose()
   })
 })

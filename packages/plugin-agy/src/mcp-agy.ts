@@ -29,6 +29,7 @@ import {
   type MemoryCategory,
   type SearchSource,
 } from '@magic-memory/core'
+import { GLOBAL_DISPLAY_NAME, isPluginInstallRoot } from './project-context.js'
 import { AgyBackgroundRunner } from './queue-runner.js'
 
 export const MAGIC_MEMORY_APP_URI = 'ui://magic-memory/app.html'
@@ -90,23 +91,34 @@ async function resolveTargetProject(
   engine: MemoryEngine,
   params: { readonly project_id?: string; readonly cwd?: string; readonly session_id?: string },
   defaultCwd: string,
+  env: NodeJS.ProcessEnv,
 ): Promise<{ readonly projectId: string; readonly displayName: string; readonly sessionId?: string }> {
   const sessionId = params.session_id?.trim() || undefined
 
   if (params.project_id && params.project_id.trim().length > 0) {
     const pid = params.project_id.trim()
+    if (pid === GLOBAL_PROJECT_ID) {
+      return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
+    }
     const proj = engine.getProject(pid)
     return { projectId: pid, displayName: proj?.displayName ?? pid, sessionId }
   }
 
   if (params.cwd && params.cwd.trim().length > 0) {
-    const resolved = await engine.resolveAndRegisterProject(params.cwd.trim())
+    const cwd = params.cwd.trim()
+    if (isPluginInstallRoot(cwd, env, import.meta.url)) {
+      return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
+    }
+    const resolved = await engine.resolveAndRegisterProject(cwd)
     return { projectId: resolved.projectId, displayName: resolved.displayName, sessionId }
   }
 
   if (sessionId) {
     const st = engine.getSessionState(sessionId)
     if (st?.projectId) {
+      if (st.projectId === GLOBAL_PROJECT_ID) {
+        return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
+      }
       const proj = engine.getProject(st.projectId)
       return { projectId: st.projectId, displayName: proj?.displayName ?? st.projectId, sessionId }
     }
@@ -119,6 +131,10 @@ async function resolveTargetProject(
       displayName: projects[0]!.displayName,
       sessionId,
     }
+  }
+
+  if (!defaultCwd.trim() || isPluginInstallRoot(defaultCwd, env, import.meta.url)) {
+    return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
   }
 
   const fallback = await engine.resolveAndRegisterProject(defaultCwd)
@@ -227,14 +243,19 @@ export function createMagicMemoryMcpServer(
     async args => {
       try {
         const hasExplicitTarget = Boolean(args.project_id?.trim() || args.cwd?.trim())
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd)
+        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
 
         switch (args.action) {
           case 'write': {
             if (!args.content?.trim()) {
               return jsonTextResult('Error: "content" is required for action="write".', { ok: false }, true)
             }
-            const scope = args.scope === 'global' || args.category === 'USER_PROFILE' ? 'global' : 'project'
+            const scope =
+              args.scope === 'global' ||
+              args.category === 'USER_PROFILE' ||
+              projectId === GLOBAL_PROJECT_ID
+                ? 'global'
+                : 'project'
             const category: MemoryCategory =
               scope === 'global' ? 'USER_PROFILE' : (args.category ?? 'PROJECT_RULES')
             const res = engine.writeMemory({
@@ -449,7 +470,7 @@ export function createMagicMemoryMcpServer(
     },
     async args => {
       try {
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd)
+        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
         const res = await engine.search({
           query: args.query,
           projectId,
@@ -505,7 +526,7 @@ export function createMagicMemoryMcpServer(
     },
     async args => {
       try {
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd)
+        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
         switch (args.action) {
           case 'add': {
             if (!args.title?.trim() || !args.content?.trim()) {
@@ -574,7 +595,7 @@ export function createMagicMemoryMcpServer(
     },
     async args => {
       try {
-        const { projectId, displayName, sessionId } = await resolveTargetProject(engine, args, defaultCwd)
+        const { projectId, displayName, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
         const overview = engine.getOverview(projectId, sessionId)
         const doctor = args.runDoctor ? engine.runDoctor() : undefined
         const q = overview.queueStats
@@ -618,7 +639,7 @@ export function createMagicMemoryMcpServer(
     },
     async (args, extra) => {
       try {
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd)
+        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
         const result = await runner.processTurnQueue({
           force: args.force ?? true,
           signal: extra.signal,
@@ -657,7 +678,7 @@ export function createMagicMemoryMcpServer(
     },
     async (args, extra) => {
       try {
-        const { projectId } = await resolveTargetProject(engine, args, defaultCwd)
+        const { projectId } = await resolveTargetProject(engine, args, defaultCwd, env)
         const runs = await engine.triggerDream(projectId, args.task as DreamTaskName | undefined, extra.signal)
         const summary =
           runs.length === 0
@@ -706,7 +727,7 @@ export function createMagicMemoryMcpServer(
     },
     async args => {
       try {
-        const { projectId, displayName, sessionId } = await resolveTargetProject(engine, args ?? {}, defaultCwd)
+        const { projectId, displayName, sessionId } = await resolveTargetProject(engine, args ?? {}, defaultCwd, env)
         const overview = engine.getOverview(projectId, sessionId)
         const summary = `Opened Magic Memory for ${displayName} (${overview.activeMemoryCount} project memories, ${overview.globalProfileCount} global profile items, ${overview.episodeCount} episodes, ${overview.activeNoteCount} notes).`
         return jsonTextResult(summary, {
@@ -756,7 +777,13 @@ export function createMagicMemoryMcpServer(
           args.op,
           args.payload ?? {},
           controller.signal,
-          { defaultHarness: 'agy' },
+          {
+            defaultHarness: 'agy',
+            fallbackProjectId: isPluginInstallRoot(defaultCwd, env, import.meta.url)
+              ? GLOBAL_PROJECT_ID
+              : undefined,
+            isIgnoredProjectDir: dir => isPluginInstallRoot(dir, env, import.meta.url),
+          },
         )
         return {
           content: [{ type: 'text' as const, text: JSON.stringify(envelope) }],
