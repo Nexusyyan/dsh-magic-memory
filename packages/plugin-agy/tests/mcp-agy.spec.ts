@@ -411,7 +411,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect((rpcSnap.structuredContent as { ok: boolean }).ok).toBe(true)
   })
 
-  it('uses HttpOpenAiLlmAdapter exclusively with zero agy CLI fallback and exposes settings.listHttpModels via magic_memory_rpc', async () => {
+  it('uses mode-aware default-composite adapter (HTTP + opt-in AGY ACP) and exposes settings.listHttpModels via magic_memory_rpc', async () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'http-only-memory.db')
 
@@ -430,7 +430,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       await handle.dispose()
     })
 
-    expect(handle.engine.getLlmAdapter().name).toBe('http-openai')
+    expect(handle.engine.getLlmAdapter().name).toBe('default-composite')
 
     const settingsRes = await client.callTool({
       name: 'magic_memory_rpc',

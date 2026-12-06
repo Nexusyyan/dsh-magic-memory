@@ -454,7 +454,7 @@ export interface PublicEmbeddingSettings {
   readonly timeoutMs: number
 }
 
-export type SharedLlmMode = 'host-or-http' | 'http-only'
+export type SharedLlmMode = 'host-or-http' | 'http-only' | 'agy-acp'
 
 export interface SharedLlmConfig {
   mode: SharedLlmMode
@@ -463,6 +463,8 @@ export interface SharedLlmConfig {
   apiKey?: string
   apiKeyEnv: string
   timeoutMs: number
+  acpBinaryPath?: string
+  acpModel?: string
 }
 
 export interface PublicLlmSettings {
@@ -473,6 +475,8 @@ export interface PublicLlmSettings {
   readonly apiKeyPreview: string
   readonly apiKeyEnv: string
   readonly timeoutMs: number
+  readonly acpBinaryPath?: string
+  readonly acpModel?: string
 }
 
 export interface SharedRuntimeConfig {
@@ -561,6 +565,8 @@ export interface MagicMemorySettingsPatch {
     readonly clearApiKey?: boolean
     readonly apiKeyEnv?: string
     readonly timeoutMs?: number
+    readonly acpBinaryPath?: string
+    readonly acpModel?: string
   }
 }
 

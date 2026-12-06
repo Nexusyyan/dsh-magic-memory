@@ -54,6 +54,8 @@ interface DraftState {
   httpLlmClearApiKey: boolean
   httpLlmApiKeyEnv: string
   httpLlmTimeoutMs: number
+  acpBinaryPath: string
+  acpModel: string
 
   embeddingProvider: 'off' | 'openai-compatible' | 'gemini'
   embeddingEndpoint: string
@@ -121,6 +123,8 @@ function buildDraft(
     httpLlmClearApiKey: false,
     httpLlmApiKeyEnv: llm?.apiKeyEnv ?? 'OPENAI_API_KEY',
     httpLlmTimeoutMs: llm?.timeoutMs ?? 90000,
+    acpBinaryPath: llm?.acpBinaryPath ?? '',
+    acpModel: llm?.acpModel ?? 'gemini-4-hydrogen-low',
 
     embeddingProvider: settings.embedding.provider,
     embeddingEndpoint: settings.embedding.endpoint,
@@ -141,7 +145,9 @@ function hasHttpLlmDraftChanged(draft: DraftState, baseline: DraftState | null):
     draft.httpLlmApiKeyInput !== baseline.httpLlmApiKeyInput ||
     draft.httpLlmClearApiKey !== baseline.httpLlmClearApiKey ||
     draft.httpLlmApiKeyEnv !== baseline.httpLlmApiKeyEnv ||
-    draft.httpLlmTimeoutMs !== baseline.httpLlmTimeoutMs
+    draft.httpLlmTimeoutMs !== baseline.httpLlmTimeoutMs ||
+    draft.acpBinaryPath !== baseline.acpBinaryPath ||
+    draft.acpModel !== baseline.acpModel
   )
 }
 
@@ -319,13 +325,19 @@ export function SettingsTab({
 
   const catalog = useMemo<readonly AvailableModelInfo[]>(() => {
     const base = serverState?.availableModels ?? []
-    if (!fetchedHttpModels) return base
-    const nonHttp = base.filter(m => m.provider !== 'http')
-    return [...nonHttp, ...fetchedHttpModels]
+    if (!fetchedHttpModels || fetchedHttpModels.length === 0) return base
+    const fetchedProviders = new Set(fetchedHttpModels.map(m => m.provider))
+    const preserved = base.filter(m => !fetchedProviders.has(m.provider))
+    return [...preserved, ...fetchedHttpModels]
   }, [serverState?.availableModels, fetchedHttpModels])
 
   const httpModelOptions = useMemo(
     () => catalog.filter(m => m.provider === 'http'),
+    [catalog],
+  )
+
+  const acpModelOptions = useMemo(
+    () => catalog.filter(m => m.provider === 'agy-acp'),
     [catalog],
   )
 
@@ -382,6 +394,8 @@ export function SettingsTab({
                 model: draft.httpLlmModel.trim(),
                 apiKeyEnv: draft.httpLlmApiKeyEnv.trim(),
                 timeoutMs: draft.httpLlmTimeoutMs,
+                acpBinaryPath: draft.acpBinaryPath.trim(),
+                acpModel: draft.acpModel.trim(),
                 ...(draft.httpLlmClearApiKey
                   ? { clearApiKey: true }
                   : draft.httpLlmApiKeyInput.trim().length > 0
@@ -465,6 +479,9 @@ export function SettingsTab({
     setHttpLlmTestResult(null)
     try {
       const res = await api.testLlm({
+        ...(draft.httpLlmMode === 'agy-acp'
+          ? { provider: 'agy-acp', model: draft.acpModel.trim() }
+          : {}),
         llm: {
           mode: draft.httpLlmMode,
           endpoint: draft.httpLlmEndpoint.trim(),
@@ -473,6 +490,8 @@ export function SettingsTab({
           clearApiKey: draft.httpLlmClearApiKey,
           apiKeyEnv: draft.httpLlmApiKeyEnv.trim(),
           timeoutMs: draft.httpLlmTimeoutMs,
+          acpBinaryPath: draft.acpBinaryPath.trim(),
+          acpModel: draft.acpModel.trim(),
         },
       })
       setHttpLlmTestResult(res)
@@ -501,6 +520,8 @@ export function SettingsTab({
           clearApiKey: draft.httpLlmClearApiKey,
           apiKeyEnv: draft.httpLlmApiKeyEnv.trim(),
           timeoutMs: draft.httpLlmTimeoutMs,
+          acpBinaryPath: draft.acpBinaryPath.trim(),
+          acpModel: draft.acpModel.trim(),
         },
       })
       setHttpModelsResult(res)
@@ -508,10 +529,13 @@ export function SettingsTab({
         setFetchedHttpModels(res.models)
         setDraft(d => {
           if (!d) return d
-          const nextModel = d.httpLlmModel.trim().length > 0 ? d.httpLlmModel : res.models[0]!.id
+          const isAcp = d.httpLlmMode === 'agy-acp'
+          const nextHttpModel = !isAcp && d.httpLlmModel.trim().length === 0 ? res.models[0]!.id : d.httpLlmModel
+          const nextAcpModel = isAcp && d.acpModel.trim().length === 0 ? res.models[0]!.id : d.acpModel
           return {
             ...d,
-            httpLlmModel: nextModel,
+            httpLlmModel: nextHttpModel,
+            acpModel: nextAcpModel,
             extractorCustomMode:
               (d.extractorProvider.length > 0 || d.extractorModel.length > 0) &&
               !isRouteInCatalog(d.extractorProvider, d.extractorModel, res.models) &&
@@ -527,7 +551,7 @@ export function SettingsTab({
       setHttpModelsResult({
         ok: false,
         latencyMs: 0,
-        endpoint: draft.httpLlmEndpoint.trim(),
+        endpoint: draft.httpLlmMode === 'agy-acp' ? draft.acpBinaryPath.trim() || 'agy' : draft.httpLlmEndpoint.trim(),
         models: [],
         message: err instanceof Error ? err.message : String(err),
       })
@@ -845,7 +869,7 @@ export function SettingsTab({
         </div>
       </section>
 
-      {/* ── Section 2: Standalone / AGY HTTP LLM ── */}
+      {/* ── Section 2: Background LLM Provider (HTTP / AGY ACP) ── */}
       <section className="dmm-settings-card" data-testid="magic-memory-http-llm-settings">
         <div className="dmm-settings-head">
           <div>
@@ -853,180 +877,283 @@ export function SettingsTab({
             <p className="dmm-section-desc">{t('settings.httpLlmDesc')}</p>
           </div>
           <div className="dmm-segmented" role="group" aria-label={t('settings.httpLlmSection')}>
-            {(['host-or-http', 'http-only'] as const).map(mode => (
+            {(['host-or-http', 'agy-acp', 'http-only'] as const).map(mode => (
               <button
                 key={mode}
                 type="button"
                 className="dmm-seg-btn"
                 data-active={draft.httpLlmMode === mode}
-                onClick={() => setDraft(d => (d ? { ...d, httpLlmMode: mode } : d))}
+                onClick={() => {
+                  setHttpModelsResult(null)
+                  setHttpLlmTestResult(null)
+                  setDraft(d => (d ? { ...d, httpLlmMode: mode } : d))
+                }}
               >
                 {mode === 'host-or-http'
                   ? t('settings.httpLlmModeHostOrHttp')
-                  : t('settings.httpLlmModeHttpOnly')}
+                  : mode === 'agy-acp'
+                    ? t('settings.httpLlmModeAgyAcp')
+                    : t('settings.httpLlmModeHttpOnly')}
               </button>
             ))}
           </div>
         </div>
 
         <div className="dmm-settings-body">
-          <div className="dmm-row">
-            <span className="dmm-label">{t('settings.embPresets')}:</span>
-            <button
-              type="button"
-              className="dmm-preset-btn"
-              onClick={() =>
-                applyHttpLlmPreset(
-                  'https://generativelanguage.googleapis.com/v1beta/openai',
-                  'gemini-3.8-flash',
-                  'GEMINI_API_KEY',
-                )
-              }
-            >
-              Gemini API
-            </button>
-            <button
-              type="button"
-              className="dmm-preset-btn"
-              onClick={() => applyHttpLlmPreset('https://api.deepseek.com/v1', 'deepseek-chat', 'DEEPSEEK_API_KEY')}
-            >
-              DeepSeek
-            </button>
-            <button
-              type="button"
-              className="dmm-preset-btn"
-              onClick={() => applyHttpLlmPreset('https://api.openai.com/v1', 'gpt-4o-mini', 'OPENAI_API_KEY')}
-            >
-              OpenAI
-            </button>
-            <button
-              type="button"
-              className="dmm-preset-btn"
-              onClick={() => applyHttpLlmPreset('http://localhost:11434/v1', 'qwen2.5:7b', '')}
-            >
-              Ollama (Local)
-            </button>
-          </div>
+          {draft.httpLlmMode === 'agy-acp' ? (
+            <>
+              <div className="dmm-row">
+                <span className="dmm-label">{t('settings.embPresets')}:</span>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => setDraft(d => (d ? { ...d, acpModel: 'gemini-4-hydrogen-low' } : d))}
+                >
+                  Hydrogen (Low)
+                </button>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => setDraft(d => (d ? { ...d, acpModel: 'gemini-4-hydrogen-medium' } : d))}
+                >
+                  Hydrogen (Medium)
+                </button>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => setDraft(d => (d ? { ...d, acpModel: 'gemini-4-carbon-low' } : d))}
+                >
+                  Carbon (Low)
+                </button>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => setDraft(d => (d ? { ...d, acpModel: 'gemini-4-neon-low' } : d))}
+                >
+                  Neon (Low)
+                </button>
+              </div>
 
-          <div className="dmm-settings-form-grid">
-            <div className="dmm-field">
-              <label className="dmm-label" htmlFor="dmm-http-llm-endpoint">
-                {t('settings.httpLlmEndpointLabel')}
-              </label>
-              <input
-                id="dmm-http-llm-endpoint"
-                type="url"
-                className="dmm-input"
-                placeholder={t('settings.httpLlmEndpointPlaceholder')}
-                value={draft.httpLlmEndpoint}
-                onChange={e => setDraft(d => (d ? { ...d, httpLlmEndpoint: e.target.value } : d))}
-              />
-            </div>
+              <div className="dmm-settings-form-grid">
+                <div className="dmm-field">
+                  <label className="dmm-label" htmlFor="dmm-acp-model">
+                    {t('settings.acpModelLabel')}
+                  </label>
+                  <input
+                    id="dmm-acp-model"
+                    type="text"
+                    list="dmm-acp-models-list"
+                    className="dmm-input"
+                    placeholder={t('settings.acpModelPlaceholder')}
+                    value={draft.acpModel}
+                    onChange={e => setDraft(d => (d ? { ...d, acpModel: e.target.value } : d))}
+                  />
+                  {acpModelOptions.length > 0 && (
+                    <datalist id="dmm-acp-models-list">
+                      {acpModelOptions.map(m => (
+                        <option key={m.id} value={m.id} />
+                      ))}
+                    </datalist>
+                  )}
+                </div>
 
-            <div className="dmm-field">
-              <label className="dmm-label" htmlFor="dmm-http-llm-model">
-                {t('settings.httpLlmModelLabel')}
-              </label>
-              <input
-                id="dmm-http-llm-model"
-                type="text"
-                list="dmm-http-llm-models-list"
-                className="dmm-input"
-                placeholder={t('settings.httpLlmModelPlaceholder')}
-                value={draft.httpLlmModel}
-                onChange={e => setDraft(d => (d ? { ...d, httpLlmModel: e.target.value } : d))}
-              />
-              {httpModelOptions.length > 0 && (
-                <datalist id="dmm-http-llm-models-list">
-                  {httpModelOptions.map(m => (
-                    <option key={m.id} value={m.id} />
-                  ))}
-                </datalist>
-              )}
-            </div>
-          </div>
+                <div className="dmm-field">
+                  <label className="dmm-label" htmlFor="dmm-acp-binary">
+                    {t('settings.acpBinaryLabel')}
+                  </label>
+                  <input
+                    id="dmm-acp-binary"
+                    type="text"
+                    className="dmm-input"
+                    placeholder={t('settings.acpBinaryPlaceholder')}
+                    value={draft.acpBinaryPath}
+                    onChange={e => setDraft(d => (d ? { ...d, acpBinaryPath: e.target.value } : d))}
+                  />
+                </div>
+              </div>
 
-          <div className="dmm-settings-form-grid">
-            <div className="dmm-field">
-              <div className="dmm-row-between">
-                <label className="dmm-label" htmlFor="dmm-http-llm-key">
-                  {t('settings.httpLlmApiKeyLabel')}
-                </label>
-                {serverState.settings.llm?.hasApiKey && !draft.httpLlmClearApiKey && (
-                  <button
-                    type="button"
-                    className="dmm-btn dmm-btn-ghost dmm-btn-danger"
-                    style={{ height: 20, fontSize: 11, padding: '0 6px' }}
-                    onClick={() =>
-                      setDraft(d => (d ? { ...d, httpLlmClearApiKey: true, httpLlmApiKeyInput: '' } : d))
+              <p className="dmm-section-desc" style={{ margin: 0 }}>{t('settings.acpHint')}</p>
+
+              <div className="dmm-row">
+                <button
+                  type="button"
+                  className="dmm-btn dmm-btn-sm"
+                  disabled={fetchingHttpModels}
+                  onClick={() => void handleFetchHttpModels()}
+                >
+                  {fetchingHttpModels ? t('settings.httpLlmFetchingModels') : t('settings.acpFetchModels')}
+                </button>
+                <button
+                  type="button"
+                  className="dmm-btn dmm-btn-sm"
+                  disabled={testingHttpLlm}
+                  onClick={() => void handleTestHttpLlm()}
+                >
+                  {testingHttpLlm ? t('settings.testing') : t('settings.acpTest')}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="dmm-row">
+                <span className="dmm-label">{t('settings.embPresets')}:</span>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() =>
+                    applyHttpLlmPreset(
+                      'https://generativelanguage.googleapis.com/v1beta/openai',
+                      'gemini-3.8-flash',
+                      'GEMINI_API_KEY',
+                    )
+                  }
+                >
+                  Gemini API
+                </button>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => applyHttpLlmPreset('https://api.deepseek.com/v1', 'deepseek-chat', 'DEEPSEEK_API_KEY')}
+                >
+                  DeepSeek
+                </button>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => applyHttpLlmPreset('https://api.openai.com/v1', 'gpt-4o-mini', 'OPENAI_API_KEY')}
+                >
+                  OpenAI
+                </button>
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => applyHttpLlmPreset('http://localhost:11434/v1', 'qwen2.5:7b', '')}
+                >
+                  Ollama (Local)
+                </button>
+              </div>
+
+              <div className="dmm-settings-form-grid">
+                <div className="dmm-field">
+                  <label className="dmm-label" htmlFor="dmm-http-llm-endpoint">
+                    {t('settings.httpLlmEndpointLabel')}
+                  </label>
+                  <input
+                    id="dmm-http-llm-endpoint"
+                    type="url"
+                    className="dmm-input"
+                    placeholder={t('settings.httpLlmEndpointPlaceholder')}
+                    value={draft.httpLlmEndpoint}
+                    onChange={e => setDraft(d => (d ? { ...d, httpLlmEndpoint: e.target.value } : d))}
+                  />
+                </div>
+
+                <div className="dmm-field">
+                  <label className="dmm-label" htmlFor="dmm-http-llm-model">
+                    {t('settings.httpLlmModelLabel')}
+                  </label>
+                  <input
+                    id="dmm-http-llm-model"
+                    type="text"
+                    list="dmm-http-llm-models-list"
+                    className="dmm-input"
+                    placeholder={t('settings.httpLlmModelPlaceholder')}
+                    value={draft.httpLlmModel}
+                    onChange={e => setDraft(d => (d ? { ...d, httpLlmModel: e.target.value } : d))}
+                  />
+                  {httpModelOptions.length > 0 && (
+                    <datalist id="dmm-http-llm-models-list">
+                      {httpModelOptions.map(m => (
+                        <option key={m.id} value={m.id} />
+                      ))}
+                    </datalist>
+                  )}
+                </div>
+              </div>
+
+              <div className="dmm-settings-form-grid">
+                <div className="dmm-field">
+                  <div className="dmm-row-between">
+                    <label className="dmm-label" htmlFor="dmm-http-llm-key">
+                      {t('settings.httpLlmApiKeyLabel')}
+                    </label>
+                    {serverState.settings.llm?.hasApiKey && !draft.httpLlmClearApiKey && (
+                      <button
+                        type="button"
+                        className="dmm-btn dmm-btn-ghost dmm-btn-danger"
+                        style={{ height: 20, fontSize: 11, padding: '0 6px' }}
+                        onClick={() =>
+                          setDraft(d => (d ? { ...d, httpLlmClearApiKey: true, httpLlmApiKeyInput: '' } : d))
+                        }
+                      >
+                        {t('settings.embClearKey')}
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="dmm-http-llm-key"
+                    type="password"
+                    className="dmm-input"
+                    autoComplete="off"
+                    placeholder={
+                      serverState.settings.llm?.hasApiKey && !draft.httpLlmClearApiKey
+                        ? t('settings.httpLlmApiKeySavedPlaceholder', {
+                            preview: serverState.settings.llm.apiKeyPreview,
+                          })
+                        : t('settings.httpLlmApiKeyPlaceholder')
                     }
-                  >
-                    {t('settings.embClearKey')}
-                  </button>
-                )}
-              </div>
-              <input
-                id="dmm-http-llm-key"
-                type="password"
-                className="dmm-input"
-                autoComplete="off"
-                placeholder={
-                  serverState.settings.llm?.hasApiKey && !draft.httpLlmClearApiKey
-                    ? t('settings.httpLlmApiKeySavedPlaceholder', {
-                        preview: serverState.settings.llm.apiKeyPreview,
-                      })
-                    : t('settings.httpLlmApiKeyPlaceholder')
-                }
-                value={draft.httpLlmApiKeyInput}
-                onChange={e =>
-                  setDraft(d =>
-                    d ? { ...d, httpLlmApiKeyInput: e.target.value, httpLlmClearApiKey: false } : d,
-                  )
-                }
-              />
-            </div>
+                    value={draft.httpLlmApiKeyInput}
+                    onChange={e =>
+                      setDraft(d =>
+                        d ? { ...d, httpLlmApiKeyInput: e.target.value, httpLlmClearApiKey: false } : d,
+                      )
+                    }
+                  />
+                </div>
 
-            <div className="dmm-field">
-              <div className="dmm-row-between">
-                <label className="dmm-label" htmlFor="dmm-http-llm-env">
-                  {t('settings.httpLlmApiKeyEnvLabel')}
-                </label>
-                {serverState.hasEnvLlmKey && (
-                  <span className="dmm-status-inline">
-                    <CheckMiniIcon size={11} />
-                    <span>{t('settings.embEnvDetected')}</span>
-                  </span>
-                )}
+                <div className="dmm-field">
+                  <div className="dmm-row-between">
+                    <label className="dmm-label" htmlFor="dmm-http-llm-env">
+                      {t('settings.httpLlmApiKeyEnvLabel')}
+                    </label>
+                    {serverState.hasEnvLlmKey && (
+                      <span className="dmm-status-inline">
+                        <CheckMiniIcon size={11} />
+                        <span>{t('settings.embEnvDetected')}</span>
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="dmm-http-llm-env"
+                    type="text"
+                    className="dmm-input"
+                    placeholder="OPENAI_API_KEY"
+                    value={draft.httpLlmApiKeyEnv}
+                    onChange={e => setDraft(d => (d ? { ...d, httpLlmApiKeyEnv: e.target.value } : d))}
+                  />
+                </div>
               </div>
-              <input
-                id="dmm-http-llm-env"
-                type="text"
-                className="dmm-input"
-                placeholder="OPENAI_API_KEY"
-                value={draft.httpLlmApiKeyEnv}
-                onChange={e => setDraft(d => (d ? { ...d, httpLlmApiKeyEnv: e.target.value } : d))}
-              />
-            </div>
-          </div>
 
-          <div className="dmm-row">
-            <button
-              type="button"
-              className="dmm-btn dmm-btn-sm"
-              disabled={fetchingHttpModels || !draft.httpLlmEndpoint.trim()}
-              onClick={() => void handleFetchHttpModels()}
-            >
-              {fetchingHttpModels ? t('settings.httpLlmFetchingModels') : t('settings.httpLlmFetchModels')}
-            </button>
-            <button
-              type="button"
-              className="dmm-btn dmm-btn-sm"
-              disabled={testingHttpLlm}
-              onClick={() => void handleTestHttpLlm()}
-            >
-              {testingHttpLlm ? t('settings.testing') : t('settings.httpLlmTest')}
-            </button>
-          </div>
+              <div className="dmm-row">
+                <button
+                  type="button"
+                  className="dmm-btn dmm-btn-sm"
+                  disabled={fetchingHttpModels || !draft.httpLlmEndpoint.trim()}
+                  onClick={() => void handleFetchHttpModels()}
+                >
+                  {fetchingHttpModels ? t('settings.httpLlmFetchingModels') : t('settings.httpLlmFetchModels')}
+                </button>
+                <button
+                  type="button"
+                  className="dmm-btn dmm-btn-sm"
+                  disabled={testingHttpLlm}
+                  onClick={() => void handleTestHttpLlm()}
+                >
+                  {testingHttpLlm ? t('settings.testing') : t('settings.httpLlmTest')}
+                </button>
+              </div>
+            </>
+          )}
 
           {httpModelsResult && (
             <div className={`dmm-test-result ${httpModelsResult.ok ? 'dmm-test-ok' : 'dmm-test-fail'}`}>

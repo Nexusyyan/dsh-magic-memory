@@ -19,9 +19,9 @@ import { z } from 'zod'
 import {
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
-  HttpOpenAiLlmAdapter,
   MEMORY_CATEGORIES,
   MemoryEngine,
+  createDefaultLlmAdapter,
   dispatchMagicMemoryAction,
   resolveSharedDbPath,
   type AuxiliaryLlmAdapter,
@@ -162,7 +162,7 @@ export function createMagicMemoryMcpServer(
     )
 
   if (!options.llmAdapter && ownsEngine) {
-    engine.setLlmAdapter(new HttpOpenAiLlmAdapter(() => engine.getConfig().llm))
+    engine.setLlmAdapter(createDefaultLlmAdapter(() => engine.getConfig().llm))
   }
 
   const runner = new AgyBackgroundRunner(engine, {

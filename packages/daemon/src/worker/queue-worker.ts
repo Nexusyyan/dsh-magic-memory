@@ -14,8 +14,8 @@ import {
   DEFAULT_LEASE_HEARTBEAT_MS,
   DEFAULT_MAX_WAIT_SECONDS,
   DreamerScheduler,
-  HttpOpenAiLlmAdapter,
   SessionExtractor,
+  createDefaultLlmAdapter,
   turnsToTranscriptEntries,
   type AuxiliaryLlmAdapter,
   type DreamRunRecord,
@@ -66,16 +66,16 @@ export interface WorkerTickResult {
 }
 
 /**
- * Build the default daemon LLM adapter backed exclusively by an OpenAI-compatible HTTP endpoint
- * (`HttpOpenAiLlmAdapter`).
+ * Build the default daemon LLM adapter combining Antigravity ACP (`agy acp`)
+ * and OpenAI-compatible HTTP endpoints (`HttpOpenAiLlmAdapter`).
  */
 export function createDaemonLlmAdapter(
   engine: MemoryEngine,
   deps: { readonly fetchImpl?: HttpFetchLike } = {},
-): HttpOpenAiLlmAdapter {
-  return new HttpOpenAiLlmAdapter(
+): AuxiliaryLlmAdapter {
+  return createDefaultLlmAdapter(
     () => engine.getConfig().llm,
-    deps.fetchImpl,
+    { fetchImpl: deps.fetchImpl },
   )
 }
 

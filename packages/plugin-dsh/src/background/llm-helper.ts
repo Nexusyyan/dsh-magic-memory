@@ -16,6 +16,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
+  AgyAcpLlmAdapter,
   CompositeLlmAdapter,
   HttpOpenAiLlmAdapter,
   type AuxiliaryCompletionRequest,
@@ -383,7 +384,8 @@ export class DshLlmAdapter implements AuxiliaryLlmAdapter {
   ) {}
 
   async listAvailableModels(): Promise<AvailableModelInfo[]> {
-    if (this.getLlmConfig?.().mode === 'http-only') return []
+    const mode = this.getLlmConfig?.().mode
+    if (mode === 'http-only' || mode === 'agy-acp') return []
     return listAvailableLlmModels(this.ctx)
   }
 
@@ -391,8 +393,10 @@ export class DshLlmAdapter implements AuxiliaryLlmAdapter {
     override?: { readonly provider?: string; readonly model?: string },
     context?: AuxiliaryLlmContext,
   ): Promise<AuxiliaryRoute | null> {
-    if (this.getLlmConfig?.().mode === 'http-only') return null
-    if (override?.provider?.trim() === 'http') return null
+    const mode = this.getLlmConfig?.().mode
+    if (mode === 'http-only' || mode === 'agy-acp') return null
+    const prov = override?.provider?.trim()
+    if (prov === 'http' || prov === 'agy-acp') return null
 
     const session = context?.['session'] as Session | undefined
     const agent = context?.['agent'] as Agent | undefined
@@ -405,19 +409,20 @@ export class DshLlmAdapter implements AuxiliaryLlmAdapter {
   }
 
   async complete(params: AuxiliaryCompletionRequest): Promise<AuxiliaryLlmOutcome> {
-    if (this.getLlmConfig?.().mode === 'http-only') {
+    const mode = this.getLlmConfig?.().mode
+    if (mode === 'http-only' || mode === 'agy-acp') {
       return {
         ok: false,
         failureClass: 'no_models',
-        message: 'DSH host LLM bypassed in http-only mode',
+        message: `DSH host LLM bypassed in ${mode} mode`,
         route: params.route,
       }
     }
-    if (params.route?.provider === 'http') {
+    if (params.route?.provider === 'http' || params.route?.provider === 'agy-acp') {
       return {
         ok: false,
         failureClass: 'no_models',
-        message: 'DSH host adapter delegates http provider to HTTP adapter',
+        message: `DSH host adapter delegates ${params.route.provider} provider`,
         route: params.route,
       }
     }
@@ -437,7 +442,7 @@ export class DshLlmAdapter implements AuxiliaryLlmAdapter {
 
 /**
  * Create the default DSH auxiliary LLM adapter chain:
- * DSH built-in `ctx.llm` first -> standalone OpenAI-compatible HTTP endpoint fallback.
+ * DSH built-in `ctx.llm` -> Antigravity ACP (`agy acp`) -> HTTP OpenAI-compatible fallback.
  */
 export function createDshCompositeLlmAdapter(
   ctx: Context,
@@ -446,6 +451,7 @@ export function createDshCompositeLlmAdapter(
 ): CompositeLlmAdapter {
   return new CompositeLlmAdapter([
     new DshLlmAdapter(ctx, getLlmConfig),
+    new AgyAcpLlmAdapter(getLlmConfig),
     new HttpOpenAiLlmAdapter(getLlmConfig, fetchImpl),
   ])
 }

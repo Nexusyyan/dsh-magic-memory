@@ -25,6 +25,12 @@ import {
   type ResolvedConfig,
 } from '../config.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
+import {
+  AGY_ACP_PROVIDER_ID,
+  AgyAcpLlmAdapter,
+  createDefaultLlmAdapter,
+  fetchAgyAcpModels,
+} from '../llm/agy-acp-adapter.js'
 import { HttpOpenAiLlmAdapter, fetchHttpModels, resolveLlmApiKey } from '../llm/http-adapter.js'
 import {
   EmbeddingService,
@@ -169,6 +175,8 @@ export class MemoryEngine {
   private readonly configListeners = new Set<() => void>()
   private llmAdapter: AuxiliaryLlmAdapter
   private settingsOverride: StoredSettingsOverride = {}
+  private settingsOverrideUpdatedAt = 0
+  private lastSettingsRefreshCheckAt = 0
   private extractHandler?: ExtractCallback
   private dreamHandler?: DreamCallback
   private processQueueHandler?: ProcessQueueCallback
@@ -188,18 +196,26 @@ export class MemoryEngine {
     this.projectResolver = new ProjectIdentityResolver()
     this.turnQueue = new TurnQueueManager(this.storage)
     this.snapshots = new SnapshotManager(this.storage, deps.snapshotsDir)
-    this.settingsOverride = this.loadSettingsOverride()
+    const loadedOverride = this.loadSettingsOverrideWithMeta()
+    this.settingsOverride = loadedOverride.override
+    this.settingsOverrideUpdatedAt = loadedOverride.updatedAt
+    this.lastSettingsRefreshCheckAt = Date.now()
     this.llmAdapter =
       deps.llmAdapter
-      ?? new HttpOpenAiLlmAdapter(
+      ?? createDefaultLlmAdapter(
         () => this.getConfig().llm,
-        deps.fetchImpl as unknown as typeof fetch,
+        { fetchImpl: deps.fetchImpl as unknown as typeof fetch },
       )
   }
 
   dispose(): void {
     if (!this.lifecycleAbort.signal.aborted) {
       this.lifecycleAbort.abort(new Error('Magic Memory engine disposed'))
+    }
+    try {
+      this.llmAdapter.dispose?.()
+    } catch {
+      // Ignore adapter disposal failure
     }
     this.storage.close()
   }
@@ -213,6 +229,7 @@ export class MemoryEngine {
   }
 
   getConfig(): ResolvedConfig {
+    this.maybeRefreshSettingsOverride()
     const base = readConfigSnapshot(this.rawConfig)
     const ov = this.settingsOverride
     return {
@@ -305,6 +322,8 @@ export class MemoryEngine {
         apiKeyPreview: maskedLlm.apiKeyPreview,
         apiKeyEnv: cfg.llm.apiKeyEnv,
         timeoutMs: cfg.llm.timeoutMs,
+        acpBinaryPath: cfg.llm.acpBinaryPath ?? '',
+        acpModel: cfg.llm.acpModel ?? 'gemini-4-hydrogen-low',
       },
     }
   }
@@ -463,12 +482,14 @@ export class MemoryEngine {
     if (patch.llm) {
       const nextLlm: SharedLlmConfig = {
         ...current.llm,
-        ...(patch.llm.mode === 'host-or-http' || patch.llm.mode === 'http-only'
+        ...(patch.llm.mode === 'host-or-http' || patch.llm.mode === 'http-only' || patch.llm.mode === 'agy-acp'
           ? { mode: patch.llm.mode }
           : {}),
         ...(typeof patch.llm.endpoint === 'string' ? { endpoint: patch.llm.endpoint.trim() } : {}),
         ...(typeof patch.llm.model === 'string' ? { model: patch.llm.model.trim() } : {}),
         ...(typeof patch.llm.apiKeyEnv === 'string' ? { apiKeyEnv: patch.llm.apiKeyEnv.trim() } : {}),
+        ...(typeof patch.llm.acpBinaryPath === 'string' ? { acpBinaryPath: patch.llm.acpBinaryPath.trim() } : {}),
+        ...(typeof patch.llm.acpModel === 'string' ? { acpModel: patch.llm.acpModel.trim() } : {}),
         ...(patch.llm.timeoutMs !== undefined
           ? { timeoutMs: clampInt(patch.llm.timeoutMs, 5000, 300_000, current.llm.timeoutMs) }
           : {}),
@@ -482,7 +503,8 @@ export class MemoryEngine {
     }
 
     this.settingsOverride = next
-    this.saveSettingsOverride(next)
+    this.settingsOverrideUpdatedAt = this.saveSettingsOverride(next)
+    this.lastSettingsRefreshCheckAt = Date.now()
     for (const listener of this.configListeners) {
       try {
         listener()
@@ -504,7 +526,12 @@ export class MemoryEngine {
       endpoint: typeof draft?.endpoint === 'string' ? draft.endpoint.trim() : current.endpoint,
       model: typeof draft?.model === 'string' ? draft.model.trim() : current.model,
       apiKeyEnv: typeof draft?.apiKeyEnv === 'string' ? draft.apiKeyEnv.trim() : current.apiKeyEnv,
+      acpBinaryPath: typeof draft?.acpBinaryPath === 'string' ? draft.acpBinaryPath.trim() : current.acpBinaryPath,
+      acpModel: typeof draft?.acpModel === 'string' ? draft.acpModel.trim() : current.acpModel,
     })
+    if (effective.mode === 'agy-acp') {
+      return fetchAgyAcpModels(effective)
+    }
     if (draft?.clearApiKey === true) {
       effective.apiKey = ''
     } else if (typeof draft?.apiKey === 'string' && draft.apiKey.trim().length > 0) {
@@ -526,6 +553,57 @@ export class MemoryEngine {
     signal?: AbortSignal,
   ): Promise<SettingsTestLlmResponse> {
     const startedAt = Date.now()
+
+    // If caller sent an explicit draft AGY ACP config (from Settings UI), test directly via AgyAcpLlmAdapter
+    if (override.llm?.mode === 'agy-acp') {
+      const current = this.getConfig().llm
+      const effective: SharedLlmConfig = normalizeSharedLlmConfig({
+        ...current,
+        ...override.llm,
+        mode: 'agy-acp',
+        acpBinaryPath:
+          typeof override.llm.acpBinaryPath === 'string'
+            ? override.llm.acpBinaryPath.trim()
+            : current.acpBinaryPath,
+        acpModel:
+          typeof override.llm.acpModel === 'string'
+            ? override.llm.acpModel.trim()
+            : current.acpModel,
+      })
+      const acpAdapter = new AgyAcpLlmAdapter(() => effective, { idleTimeoutMs: 5_000 })
+      try {
+        const route = await acpAdapter.resolveRoute({
+          provider: AGY_ACP_PROVIDER_ID,
+          model: override.model?.trim() || effective.acpModel,
+        })
+        const outcome = await acpAdapter.complete({
+          route,
+          systemPrompt: 'You are a connectivity test endpoint. Reply with exactly: OK',
+          userPrompt: 'Ping',
+          maxTokens: 16,
+          timeoutMs: Math.min(35_000, effective.timeoutMs),
+          purpose: 'magic-memory-settings-test',
+          signal,
+        })
+        const latencyMs = Date.now() - startedAt
+        if (outcome.ok) {
+          return {
+            ok: true,
+            latencyMs,
+            route: outcome.route,
+            message: `Connected to ${outcome.route.provider}/${outcome.route.model} (${latencyMs}ms)`,
+          }
+        }
+        return {
+          ok: false,
+          latencyMs,
+          route: outcome.route,
+          message: outcome.message,
+        }
+      } finally {
+        acpAdapter.dispose()
+      }
+    }
 
     // If caller sent an explicit draft HTTP LLM config (from Settings UI), test directly via HttpOpenAiLlmAdapter
     if (override.llm && (override.llm.endpoint || override.llm.model || override.llm.apiKey || override.llm.apiKeyEnv)) {
@@ -798,23 +876,48 @@ export class MemoryEngine {
     })
   }
 
-  private loadSettingsOverride(): StoredSettingsOverride {
+  private loadSettingsOverrideWithMeta(): {
+    readonly override: StoredSettingsOverride
+    readonly updatedAt: number
+  } {
     try {
       const row = this.storage.db
-        .prepare('SELECT value_json FROM plugin_settings WHERE key = ?')
-        .get(RUNTIME_SETTINGS_KEY) as { value_json?: string } | undefined
-      if (!row?.value_json) return {}
+        .prepare('SELECT value_json, updated_at FROM plugin_settings WHERE key = ?')
+        .get(RUNTIME_SETTINGS_KEY) as { value_json?: string; updated_at?: number } | undefined
+      if (!row?.value_json) return { override: {}, updatedAt: 0 }
       const parsed = JSON.parse(row.value_json) as unknown
       if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as StoredSettingsOverride
+        return {
+          override: parsed as StoredSettingsOverride,
+          updatedAt: Number(row.updated_at ?? 0),
+        }
       }
     } catch {
       // Ignore malformed settings row
     }
-    return {}
+    return { override: {}, updatedAt: 0 }
   }
 
-  private saveSettingsOverride(override: StoredSettingsOverride): void {
+  private maybeRefreshSettingsOverride(): void {
+    if (this.storage.isClosed()) return
+    const now = Date.now()
+    if (now - this.lastSettingsRefreshCheckAt < 2_000) return
+    this.lastSettingsRefreshCheckAt = now
+    try {
+      const row = this.storage.db
+        .prepare('SELECT updated_at FROM plugin_settings WHERE key = ?')
+        .get(RUNTIME_SETTINGS_KEY) as { updated_at?: number } | undefined
+      const dbUpdatedAt = Number(row?.updated_at ?? 0)
+      if (dbUpdatedAt === this.settingsOverrideUpdatedAt) return
+      const loaded = this.loadSettingsOverrideWithMeta()
+      this.settingsOverride = loaded.override
+      this.settingsOverrideUpdatedAt = loaded.updatedAt
+    } catch {
+      // Ignore transient read failure
+    }
+  }
+
+  private saveSettingsOverride(override: StoredSettingsOverride): number {
     const now = Date.now()
     const payload = JSON.stringify(override)
     this.storage.transaction(() => {
@@ -828,6 +931,7 @@ export class MemoryEngine {
         )
         .run(RUNTIME_SETTINGS_KEY, payload, now)
     })
+    return now
   }
 
   // ── Project & Workspace Operations ──────────────────────────────────────────

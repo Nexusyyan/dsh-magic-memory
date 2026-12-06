@@ -168,12 +168,19 @@ export const DEFAULT_LLM: SharedLlmConfig = {
   apiKey: '',
   apiKeyEnv: 'OPENAI_API_KEY',
   timeoutMs: 90_000,
+  acpBinaryPath: '',
+  acpModel: 'gemini-4-hydrogen-low',
 }
 
 /** Normalize raw/persisted LLM config, gracefully upgrading legacy modes (`cli-fallback` -> `host-or-http`). */
 export function normalizeSharedLlmConfig(raw?: Partial<SharedLlmConfig> | Record<string, unknown>): SharedLlmConfig {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
-  const mode = src['mode'] === 'http-only' ? 'http-only' : 'host-or-http'
+  const mode =
+    src['mode'] === 'http-only'
+      ? 'http-only'
+      : src['mode'] === 'agy-acp'
+        ? 'agy-acp'
+        : 'host-or-http'
   return {
     mode,
     endpoint: typeof src['endpoint'] === 'string' ? src['endpoint'] : DEFAULT_LLM.endpoint,
@@ -183,6 +190,8 @@ export function normalizeSharedLlmConfig(raw?: Partial<SharedLlmConfig> | Record
     timeoutMs: typeof src['timeoutMs'] === 'number' && Number.isFinite(src['timeoutMs'])
       ? src['timeoutMs']
       : DEFAULT_LLM.timeoutMs,
+    acpBinaryPath: typeof src['acpBinaryPath'] === 'string' ? src['acpBinaryPath'] : DEFAULT_LLM.acpBinaryPath,
+    acpModel: typeof src['acpModel'] === 'string' ? src['acpModel'] : DEFAULT_LLM.acpModel,
   }
 }
 

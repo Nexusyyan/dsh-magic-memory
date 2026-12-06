@@ -465,6 +465,10 @@ export class HttpOpenAiLlmAdapter implements AuxiliaryLlmAdapter {
     const cfg = this.getConfig()
     const overrideProvider = override?.provider?.trim() ?? ''
     const overrideModel = override?.model?.trim() ?? ''
+    // In agy-acp mode, only serve HTTP when caller explicitly requested provider='http'
+    if (cfg.mode === 'agy-acp' && overrideProvider !== 'http') {
+      return null
+    }
     // If caller explicitly specified another non-http provider, only handle it if it's 'http' or empty
     if (overrideProvider.length > 0 && overrideProvider !== 'http') {
       return null
@@ -495,6 +499,14 @@ export class HttpOpenAiLlmAdapter implements AuxiliaryLlmAdapter {
         failureClass: 'no_models',
         message: `HTTP adapter cannot serve provider "${params.route.provider}"`,
         route: params.route,
+      }
+    }
+    if (!params.route && cfg.mode === 'agy-acp') {
+      return {
+        ok: false,
+        failureClass: 'no_models',
+        message: 'HTTP adapter bypassed in agy-acp mode',
+        route: null,
       }
     }
 

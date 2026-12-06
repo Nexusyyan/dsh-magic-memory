@@ -52,6 +52,7 @@ export interface AuxiliaryLlmAdapter {
     context?: AuxiliaryLlmContext,
   ): Promise<AuxiliaryRoute | null>
   complete(params: AuxiliaryCompletionRequest): Promise<AuxiliaryLlmOutcome>
+  dispose?(): void
 }
 
 /**
@@ -64,6 +65,16 @@ export class CompositeLlmAdapter implements AuxiliaryLlmAdapter {
 
   constructor(adapters: readonly AuxiliaryLlmAdapter[]) {
     this.adapters = [...adapters]
+  }
+
+  dispose(): void {
+    for (const adapter of this.adapters) {
+      try {
+        adapter.dispose?.()
+      } catch {
+        // Ignore individual disposal failures
+      }
+    }
   }
 
   async listAvailableModels(): Promise<AvailableModelInfo[]> {
