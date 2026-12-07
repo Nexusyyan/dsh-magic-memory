@@ -54,8 +54,8 @@ describe('CJK + Code Tokenizer & FTS5 query safety', () => {
 
   it('filters conversational CJK/English stopwords and retains technical identifiers in long prompts', () => {
     const terms = extractFtsQueryTerms('看下V2 Cache的来源是什么，准备带数据一起清理了')
-    expect(terms).toContain('t3')
-    expect(terms).toContain('code')
+    expect(terms).toContain('v2')
+    expect(terms).toContain('cache')
     expect(terms).toContain('来源')
     expect(terms).toContain('清理')
     expect(terms).not.toContain('看下')
@@ -71,7 +71,7 @@ describe('CJK + Code Tokenizer & FTS5 query safety', () => {
     )
     expect(longTerms.length).toBeLessThanOrEqual(24)
     expect(longTerms).toContain('taskrunner')
-    expect(longTerms).toContain('excel')
+    expect(longTerms).toContain('parquet')
     expect(longTerms).not.toContain('方案')
     expect(longTerms).not.toContain('需要')
 
@@ -408,7 +408,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       const data = body.input.map((text, index) => {
         const lower = text.toLowerCase()
         let vec = makeConeVec(0.74, index + 2)
-        if (lower.includes('vault') || lower.includes('密钥管理')) {
+        if (lower.includes('secrets vault') || lower.includes('vault service') || lower.includes('密钥管理')) {
           vec = makeConeVec(0.74, 1) // Same topic direction (cosine ~1.0 with topic 1, ~0.55 with others)
         } else if (lower.includes('晚饭吃什么')) {
           vec = makeConeVec(0.74, 14) // Distinct topic direction (~0.55 with all stored items)
@@ -442,7 +442,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     const pid = 'proj-anisotropic'
     engine.upsertProject(pid, 'Anisotropic', '/anisotropic')
 
-    // Seed 10 unrelated episodes + 1 Vault Service episode so corpus >= 8 activates adaptive calibration
+    // Seed 10 unrelated episodes + 1 Secrets Vault episode so corpus >= 8 activates adaptive calibration
     for (let i = 0; i < 10; i++) {
       engine.recordEpisode({
         sessionId: `s-unrel-${i}`,
@@ -462,8 +462,8 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       startSeq: 1,
       endSeq: 4,
       importance: 80,
-      title: 'Deploy self-hosted Secrets Vault secrets vault',
-      summary: 'Configured Secrets Vault on vault-host with vault-cli CLI wrapper.',
+      title: 'Deploy self-hosted Secrets Vault',
+      summary: 'Configured Secrets Vault on vault-host with vault-cli wrapper.',
     })
 
     const drain = await engine.drainVectorJobs()
@@ -480,7 +480,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     expect(unrelRes.usedVectorSearch).toBe(true)
     expect(unrelRes.hits.every(h => h.score < 0.42)).toBe(true)
 
-    // 2. Cross-lingual semantic query with ZERO lexical overlap recalls Vault Service episode cleanly!
+    // 2. Cross-lingual semantic query with ZERO lexical overlap recalls Secrets Vault episode cleanly!
     const relRes = await engine.search({
       query: '怎么把凭证放进密钥管理工具里',
       projectId: pid,
@@ -516,7 +516,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
         const reqs = (body['requests'] as Array<{ content: { parts: Array<{ text: string }> } }>) ?? []
         const embeddings = reqs.map(r => {
           const t = r.content.parts[0]!.text.toLowerCase()
-          const values = t.includes('vault') || t.includes('secrets') ? [1, 0, 0] : [0, 1, 0]
+          const values = t.includes('vault service') || t.includes('secrets') ? [1, 0, 0] : [0, 1, 0]
           return { values }
         })
         return {
@@ -528,7 +528,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       }
 
       const text = ((body['content'] as { parts: Array<{ text: string }> })?.parts?.[0]?.text ?? '').toLowerCase()
-      const values = text.includes('vault') || text.includes('vault') ? [1, 0, 0] : [0, 0, 1]
+      const values = text.includes('vault') || text.includes('secrets') ? [1, 0, 0] : [0, 0, 1]
       return {
         ok: true,
         status: 200,

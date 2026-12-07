@@ -604,7 +604,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     const mConfigPinned = engine.writeMemory({
       projectId: pid,
       category: 'CONFIG_VALUES',
-      content: 'Production DB DSN lives in Vault Service secret PROD_DB_URL.',
+      content: 'Production DB DSN lives in Secrets Vault entry PROD_DB_URL.',
       importance: 60,
       pinned: true,
     }).memory
