@@ -283,6 +283,10 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
           type: 'boolean',
           description: 'If true, include memories already present in the active session baseline.',
         },
+        all_projects: {
+          type: 'boolean',
+          description: 'If true, search across all registered projects and global user profile.',
+        },
       },
       output: {
         schema: { type: 'json' },
@@ -308,6 +312,7 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
           {
             query: args.query,
             projectId,
+            allProjects: args.all_projects === true,
             sessionId,
             sources: args.sources as SearchSource[] | undefined,
             categories: args.categories as MemoryCategory[] | undefined,

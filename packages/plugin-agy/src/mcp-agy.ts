@@ -17,6 +17,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import {
+  ALL_PROJECTS_SCOPE,
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
@@ -124,6 +125,31 @@ async function resolveTargetProject(
     }
   }
 
+  if (!defaultCwd.trim() || isPluginInstallRoot(defaultCwd, env, import.meta.url)) {
+    const latestAgySession = engine.getLatestSessionState({
+      sourceHarness: 'agy',
+      excludeSubagents: true,
+    })
+    if (latestAgySession?.projectId) {
+      if (latestAgySession.projectId === GLOBAL_PROJECT_ID) {
+        return {
+          projectId: GLOBAL_PROJECT_ID,
+          displayName: GLOBAL_DISPLAY_NAME,
+          sessionId: latestAgySession.sessionId,
+        }
+      }
+      const proj = engine.getProject(latestAgySession.projectId)
+      if (proj) {
+        return {
+          projectId: proj.projectId,
+          displayName: proj.displayName,
+          sessionId: latestAgySession.sessionId,
+        }
+      }
+    }
+    return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
+  }
+
   const projects = engine.listProjects()
   if (projects.length > 0) {
     return {
@@ -131,10 +157,6 @@ async function resolveTargetProject(
       displayName: projects[0]!.displayName,
       sessionId,
     }
-  }
-
-  if (!defaultCwd.trim() || isPluginInstallRoot(defaultCwd, env, import.meta.url)) {
-    return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
   }
 
   const fallback = await engine.resolveAndRegisterProject(defaultCwd)
@@ -449,7 +471,7 @@ export function createMagicMemoryMcpServer(
     {
       title: 'Search Shared Memories & History',
       description:
-        'Unified CJK+code FTS5 and optional vector hybrid search across project memories, workspace shared memories, global user profile, session episodes, and notes (default sources: ["memory", "episode", "note"]). Use proactively whenever you need architecture, config, naming, or historical details not preloaded in baseline. Explicitly pass sources: ["session"] (or include "session") to search raw prior conversation highlights / verbatim quotes.',
+        'Unified CJK+code FTS5 and optional vector hybrid search across project memories, workspace shared memories, global user profile, session episodes, and notes (default sources: ["memory", "episode", "note"]). Use proactively whenever you need architecture, config, naming, or historical details not preloaded in baseline. Pass all_projects: true (or project_id: "*") in no-project or cross-project tasks to search across all registered projects and global profile. Explicitly pass sources: ["session"] (or include "session") to search raw prior conversation highlights / verbatim quotes.',
       inputSchema: {
         query: z.string(),
         sources: z
@@ -463,6 +485,12 @@ export function createMagicMemoryMcpServer(
         to: z.string().optional(),
         limit: z.number().int().min(1).max(50).optional(),
         includeVisible: z.boolean().optional(),
+        all_projects: z
+          .boolean()
+          .optional()
+          .describe(
+            'When true (or when project_id is "*"), search memories/episodes/notes across all registered projects and global user profile.',
+          ),
         cwd: z.string().optional(),
         project_id: z.string().optional(),
         session_id: z.string().optional(),
@@ -470,10 +498,22 @@ export function createMagicMemoryMcpServer(
     },
     async args => {
       try {
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
+        const rawProjectId = args.project_id?.trim()
+        const hasExplicitScope = Boolean(rawProjectId || args.cwd?.trim() || args.session_id?.trim())
+        const explicitAllProjects = args.all_projects === true || rawProjectId === ALL_PROJECTS_SCOPE
+        const { projectId, sessionId } = explicitAllProjects
+          ? {
+              projectId: ALL_PROJECTS_SCOPE,
+              sessionId: args.session_id?.trim() || undefined,
+            }
+          : await resolveTargetProject(engine, args, defaultCwd, env)
+        const allProjects =
+          explicitAllProjects ||
+          (!hasExplicitScope && args.all_projects !== false && projectId === GLOBAL_PROJECT_ID)
         const res = await engine.search({
           query: args.query,
-          projectId,
+          projectId: explicitAllProjects ? ALL_PROJECTS_SCOPE : projectId,
+          allProjects,
           sessionId,
           sources: args.sources as SearchSource[] | undefined,
           categories: args.categories as MemoryCategory[] | undefined,
@@ -488,13 +528,17 @@ export function createMagicMemoryMcpServer(
           res.hits.length === 0
             ? [`No hits for "${args.query}" (suppressed visible=${res.suppressedCount}).`]
             : [
-                `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}):`,
-                ...res.hits.map(
-                  h =>
-                    `- (${h.source} #${h.id}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`,
-                ),
+                `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${allProjects ? ', scope=all_projects' : ''}):`,
+                ...res.hits.map(h => {
+                  const projectTag = h.projectName ? `, project=${h.projectName}` : ''
+                  return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`
+                }),
               ]
-        return jsonTextResult(lines.join('\n'), { projectId, ...res })
+        return jsonTextResult(lines.join('\n'), {
+          projectId: allProjects ? ALL_PROJECTS_SCOPE : projectId,
+          allProjects,
+          ...res,
+        })
       } catch (err: unknown) {
         return jsonTextResult(
           `ctx_search error: ${err instanceof Error ? err.message : String(err)}`,

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { GLOBAL_PROJECT_ID, type AuxiliaryLlmAdapter } from '@magic-memory/core'
+import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID, type AuxiliaryLlmAdapter } from '@magic-memory/core'
 import {
   MAGIC_MEMORY_APP_URI,
   MCP_APP_MIME_TYPE,
@@ -632,7 +632,8 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(writtenMem.scope).toBe('global')
     expect(writtenMem.category).toBe('USER_PROFILE')
 
-    // 3. Seed a real project + a no-project session, then verify session_id search stays global-only
+    // 3. Seed a real project when NO AGY session exists yet:
+    //    defaultCwd=PLUGIN_ROOT must still resolve bare calls to __global__ (never drifting to realProj)
     const realProj = await handle.engine.resolveAndRegisterProject(realProjectDir)
     handle.engine.writeMemory({
       projectId: realProj.projectId,
@@ -640,6 +641,38 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       content: 'Private repo rule for orbital-beacon deployment.',
       importance: 90,
     })
+
+    const bareOpenWithExistingProj = await client.callTool({ name: 'open_magic_memory', arguments: {} })
+    expect(bareOpenWithExistingProj.isError).not.toBe(true)
+    const bareOpenSc = bareOpenWithExistingProj.structuredContent as {
+      projectId: string
+      activeMemoryCount: number
+      globalProfileCount: number
+    }
+    expect(bareOpenSc.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(bareOpenSc.activeMemoryCount).toBe(0)
+    expect(bareOpenSc.globalProfileCount).toBe(1)
+
+    // Overview RPC includes __global__ in projects dropdown alongside real projects
+    const overviewWithGlobal = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'overview', payload: {} },
+    })
+    const ovVal = (overviewWithGlobal.structuredContent as {
+      ok: boolean
+      value: {
+        overview: { project: { projectId: string }; activeMemoryCount: number; globalProfileCount: number; dreamerTasks: Array<{ taskName: string }> }
+        projects: Array<{ projectId: string }>
+      }
+    }).value
+    expect(ovVal.overview.project.projectId).toBe(GLOBAL_PROJECT_ID)
+    expect(ovVal.overview.activeMemoryCount).toBe(0)
+    expect(ovVal.overview.globalProfileCount).toBe(1)
+    expect(ovVal.overview.dreamerTasks.map(t => t.taskName)).toEqual(['review-user-memories'])
+    expect(ovVal.projects.map(p => p.projectId)).toEqual([GLOBAL_PROJECT_ID, realProj.projectId])
+
+    // 4. Active no-project AGY session: explicit session_id/project_id stays scoped to __global__,
+    //    while bare ctx_search, all_projects=true, and project_id="*" search across all projects
     handle.engine.ensureSessionState('sess-global-only', GLOBAL_PROJECT_ID, false, 'agy')
 
     const searchRes = await client.callTool({
@@ -659,7 +692,38 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(searchData.hits[0]?.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(searchData.hits[0]?.content).toContain('Global user rule')
 
-    // 4. Dreamer on __global__ only triggers review-user-memories
+    const bareCrossSearch = await client.callTool({
+      name: 'ctx_search',
+      arguments: { query: 'orbital-beacon' },
+    })
+    const bareCrossData = bareCrossSearch.structuredContent as {
+      projectId: string
+      allProjects: boolean
+      hits: Array<{ projectId: string; projectName?: string; content: string }>
+    }
+    expect(bareCrossData.allProjects).toBe(true)
+    expect(bareCrossData.projectId).toBe(ALL_PROJECTS_SCOPE)
+    expect(bareCrossData.hits).toHaveLength(2)
+    expect(bareCrossData.hits.some(h => h.projectId === GLOBAL_PROJECT_ID)).toBe(true)
+    expect(bareCrossData.hits.some(h => h.projectId === realProj.projectId && h.projectName === realProj.displayName)).toBe(true)
+
+    const wildcardSearch = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: ALL_PROJECTS_SCOPE, query: 'orbital-beacon' },
+    })
+    const wildcardData = wildcardSearch.structuredContent as { hits: Array<{ projectId: string }> }
+    expect(wildcardData.hits).toHaveLength(2)
+
+    // 5. When an active AGY workspace session becomes the latest main session, bare calls follow it
+    await new Promise(r => setTimeout(r, 15))
+    handle.engine.updateSessionState('sess-real-workspace', realProj.projectId, false, {
+      sourceHarness: 'agy',
+      incTotalSteps: 1,
+    })
+    const activeWorkspaceOpen = await client.callTool({ name: 'open_magic_memory', arguments: {} })
+    expect((activeWorkspaceOpen.structuredContent as { projectId: string }).projectId).toBe(realProj.projectId)
+
+    // 6. Dreamer on __global__ only triggers review-user-memories
     const dreamRes = await client.callTool({
       name: 'ctx_dream',
       arguments: { project_id: GLOBAL_PROJECT_ID },
@@ -668,7 +732,11 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const dreamRuns = (dreamRes.structuredContent as { runs: Array<{ taskName: string }> }).runs
     expect(dreamRuns.map(r => r.taskName)).toEqual(['review-user-memories'])
 
-    // Still only the explicitly registered realProjectDir exists in projects table
+    // Still only the explicitly registered realProjectDir exists in listProjects() (non-global default)
     expect(handle.engine.listProjects().map(p => p.projectId)).toEqual([realProj.projectId])
+    expect(handle.engine.listProjects({ includeGlobal: true }).map(p => p.projectId)).toEqual([
+      GLOBAL_PROJECT_ID,
+      realProj.projectId,
+    ])
   })
 })

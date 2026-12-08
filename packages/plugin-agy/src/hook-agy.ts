@@ -456,6 +456,7 @@ export async function handleHookEvent(
           {
             query: cleanedInput,
             projectId: project.projectId,
+            allProjects: project.isGlobalOnly,
             sessionId,
             sources: ['memory', 'episode', 'note'],
             limit: cfg.autoSearch.maxHints,
@@ -465,7 +466,10 @@ export async function handleHookEvent(
           hookSearchConfig,
           new Set(activeInjectedIds),
         )
-        const hint = renderAutoSearchHint(searchRes.hits, cfg.autoSearch.scoreThreshold)
+        const effectiveThreshold = project.isGlobalOnly
+          ? Math.min(0.65, cfg.autoSearch.scoreThreshold + 0.04)
+          : cfg.autoSearch.scoreThreshold
+        const hint = renderAutoSearchHint(searchRes.hits, effectiveThreshold)
         if (hint) {
           injectSteps.push({ systemMessage: { systemMessage: hint.text } })
           autoSearchHitsInc = hint.hitCount

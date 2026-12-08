@@ -22,7 +22,7 @@ function makeTempDir(prefix = 'mm-agy-hook-'): string {
 function makeTempGitRepo(): string {
   const dir = makeTempDir('mm-agy-repo-')
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
-  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: dir, stdio: 'ignore' })
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' })
   writeFileSync(join(dir, 'README.md'), '# test repo\n', 'utf8')
   execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' })
@@ -971,6 +971,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(baselineMsg).toContain('<user-profile>')
     expect(baselineMsg).toContain('Global preference')
     expect(baselineMsg).toContain('global-only mode')
+    expect(baselineMsg).toContain('all_projects: true')
     expect(baselineMsg).toContain('project_id: "__global__"')
     expect(baselineMsg).not.toContain('<project-memory')
     expect(baselineMsg).not.toContain('Unrelated repo rule')
@@ -992,27 +993,63 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     const pluginCwdSteps = pluginCwdRes.json['injectSteps'] as Array<{ systemMessage: { systemMessage: string } }>
     expect(pluginCwdSteps[0]?.systemMessage.systemMessage).toContain('global-only mode')
 
-    // 3. PreInvocation Auto-Search recalls global episode only and never leaks repo memories
-    const preRes = runHookSubprocess(
+    // 3. PreInvocation Auto-Search in no-project mode recalls BOTH global episodes and relevant
+    //    cross-project memories/episodes (with project attribution) while ignoring unrelated prompts
+    const preGlobalRes = runHookSubprocess(
       {
         hookEventName: 'PreInvocation',
         conversationId: 'conv-noproject-1',
         cwd: '',
         workspacePaths: [],
         transcriptPath,
-        lastUserInput: 'Review the nebula-catalyst-token Homebrew dry-run checklist',
+        lastUserInput: 'Review the weekly Homebrew dry-run checklist on macOS',
       },
       { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
       fakePluginRoot,
     )
-    expect(preRes.status).toBe(0)
-    const preSteps = (preRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>
-    expect(preSteps.length).toBeGreaterThanOrEqual(1)
-    const recallMsg = preSteps.map(s => s.systemMessage.systemMessage).join('\n')
-    expect(recallMsg).toContain('<memory-recall-hint>')
-    expect(recallMsg).toContain('Homebrew weekly dry-run checklist')
-    expect(recallMsg).not.toContain('Unrelated repo rule')
-    expect(recallMsg).not.toContain('Private repo nebula-catalyst-token')
+    expect(preGlobalRes.status).toBe(0)
+    const preGlobalSteps = (preGlobalRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>
+    expect(preGlobalSteps.length).toBeGreaterThanOrEqual(1)
+    const globalRecallMsg = preGlobalSteps.map(s => s.systemMessage.systemMessage).join('\n')
+    expect(globalRecallMsg).toContain('<memory-recall-hint>')
+    expect(globalRecallMsg).toContain('Homebrew weekly dry-run checklist')
+
+    const preCrossRes = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-noproject-1',
+        cwd: '',
+        workspacePaths: [],
+        transcriptPath,
+        lastUserInput: 'Check private repo nebula-catalyst-token deployment release notes',
+      },
+      { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
+      fakePluginRoot,
+    )
+    expect(preCrossRes.status).toBe(0)
+    const preCrossSteps = (preCrossRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>
+    expect(preCrossSteps.length).toBeGreaterThanOrEqual(1)
+    const crossRecallMsg = preCrossSteps.map(s => s.systemMessage.systemMessage).join('\n')
+    expect(crossRecallMsg).toContain('<memory-recall-hint>')
+    expect(crossRecallMsg).toContain(`project=${repoProj.displayName}`)
+    expect(crossRecallMsg).toContain('all_projects: true')
+    expect(crossRecallMsg).toContain('nebula-catalyst-token')
+
+    // Unrelated generic prompt should NOT inject cross-project noise
+    const noiseRes = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-noproject-1',
+        cwd: '',
+        workspacePaths: [],
+        transcriptPath,
+        lastUserInput: 'Write a short poem about autumn rain and warm tea',
+      },
+      { MAGIC_MEMORY_DB: dbPath, PLUGIN_ROOT: fakePluginRoot },
+      fakePluginRoot,
+    )
+    expect(noiseRes.status).toBe(0)
+    expect(noiseRes.json['injectSteps']).toBeUndefined()
 
     // 4. Stop enqueues turn under __global__ (never registering fakePluginRoot)
     writeFileSync(

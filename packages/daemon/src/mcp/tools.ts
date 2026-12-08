@@ -9,6 +9,7 @@
  */
 
 import {
+  ALL_PROJECTS_SCOPE,
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
@@ -49,6 +50,13 @@ async function resolveMcpProjectContext(
 
   if (args.project_id && args.project_id.trim().length > 0) {
     const pid = args.project_id.trim()
+    if (pid === ALL_PROJECTS_SCOPE) {
+      return {
+        projectId: ALL_PROJECTS_SCOPE,
+        displayName: 'All Projects',
+        sessionId,
+      }
+    }
     const existing = engine.getProject(pid)
     if (!existing && pid !== GLOBAL_PROJECT_ID) {
       engine.upsertProject(pid, pid, '')
@@ -326,6 +334,7 @@ export function registerMemoryMcpTools(
         'Unified CJK-aware hybrid search across cross-session project memories, shared workspace constraints,',
         'global user profile, extracted session episodes, and notes (default sources: ["memory", "episode", "note"]).',
         'Use proactively whenever you need architecture, config, naming, or historical details not preloaded in baseline.',
+        'Pass all_projects: true (or project_id: "*") to search across all registered projects and global profile.',
         'Explicitly pass sources: ["session"] (or include "session") to search raw prior session highlights / verbatim quotes.',
       ].join(' '),
       inputSchema: {
@@ -341,6 +350,7 @@ export function registerMemoryMcpTools(
         to: z.string().optional(),
         limit: z.number().int().min(1).max(50).optional(),
         include_visible: z.boolean().optional(),
+        all_projects: z.boolean().optional(),
         cwd: z.string().optional(),
         project_id: z.string().optional(),
         session_id: z.string().optional(),
@@ -352,11 +362,15 @@ export function registerMemoryMcpTools(
         if (!cfg.enabled) {
           return jsonResult({ ok: false, error: 'Magic Memory is currently disabled.' }, true)
         }
-        const { projectId, sessionId } = await resolveMcpProjectContext(engine, args, defaultCwd)
+        const explicitAllProjects = args.all_projects === true || args.project_id?.trim() === ALL_PROJECTS_SCOPE
+        const { projectId, sessionId } = explicitAllProjects
+          ? { projectId: ALL_PROJECTS_SCOPE, sessionId: args.session_id?.trim() || undefined }
+          : await resolveMcpProjectContext(engine, args, defaultCwd)
         const res = await engine.search(
           {
             query: args.query,
             projectId,
+            allProjects: explicitAllProjects,
             sessionId,
             sources: args.sources as SearchSource[] | undefined,
             categories: args.categories as MemoryCategory[] | undefined,
@@ -371,6 +385,7 @@ export function registerMemoryMcpTools(
         return jsonResult({
           ok: true,
           projectId,
+          allProjects: explicitAllProjects,
           suppressedCount: res.suppressedCount,
           usedVectorSearch: res.usedVectorSearch,
           totalCandidates: res.totalCandidates,
