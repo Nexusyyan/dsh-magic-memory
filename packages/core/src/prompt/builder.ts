@@ -53,7 +53,7 @@ const BASELINE_FOOTER =
   '<!-- Only high-priority rules/constraints are preloaded above. Call `ctx_search` for architecture, config, or historical details. If any `[#id]` memory above is outdated, wrong, or duplicated, immediately call `ctx_memory` (`action: "update" | "archive" | "merge"`). -->'
 
 const GLOBAL_ONLY_BASELINE_FOOTER =
-  '<!-- No active workspace detected (global-only mode): only global user profile is loaded. Pass `project_id: "__global__"` (and `scope: "global"` when writing user preferences) on `ctx_search` / `ctx_memory` calls unless targeting a specific project path via `cwd`. -->'
+  '<!-- No active workspace detected (global-only mode): only global user profile is preloaded. Call `ctx_search` with `all_projects: true` (or `project_id: "*"`) to search memories/episodes across all projects, or pass `cwd` for a specific workspace; use `project_id: "__global__"` and `scope: "global"` when writing cross-session user preferences. -->'
 
 export const STATIC_MEMORY_SYSTEM_PROMPT = [
   '## Cross-Session Magic Memory',
@@ -349,14 +349,20 @@ export function renderAutoSearchHint(
   const qualified = hits.filter(h => h.score >= scoreThreshold)
   if (qualified.length === 0) return null
 
+  const hasCrossProject = qualified.some(h => Boolean(h.projectName))
   const hintLines = qualified.map(h => {
     const snippet = h.content.replace(/\s+/g, ' ').slice(0, 120)
-    return `- (${h.source} #${h.id}, score=${h.score.toFixed(2)}) ${h.title}: ${snippet}`
+    const projectTag = h.projectName ? `, project=${h.projectName}` : ''
+    return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}) ${h.title}: ${snippet}`
   })
+
+  const guidance = hasCrossProject
+    ? 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` (pass `all_projects: true` for cross-project items) for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'
+    : 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'
 
   const text = [
     '<memory-recall-hint>',
-    'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:',
+    guidance,
     ...hintLines,
     '</memory-recall-hint>',
   ].join('\n')

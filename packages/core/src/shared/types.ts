@@ -37,6 +37,7 @@ export const CATEGORY_PRIORITY: Readonly<Record<MemoryCategory, number>> = {
 }
 
 export const GLOBAL_PROJECT_ID = '__global__'
+export const ALL_PROJECTS_SCOPE = '*'
 
 export const HARNESS_IDS = ['dsh', 'agy', 'pi', 'mcp', 'cli', 'unknown'] as const
 export type HarnessId = (typeof HARNESS_IDS)[number]
@@ -208,6 +209,7 @@ export type SearchSource = 'memory' | 'episode' | 'note' | 'session'
 export interface UnifiedSearchRequest {
   readonly query: string
   readonly projectId: string
+  readonly allProjects?: boolean
   readonly sessionId?: string
   readonly sources?: readonly SearchSource[]
   readonly categories?: readonly MemoryCategory[]
@@ -230,6 +232,7 @@ export interface UnifiedSearchHit {
   readonly category?: MemoryCategory
   readonly scope?: MemoryScope
   readonly projectId: string
+  readonly projectName?: string
   readonly workspaceLabel?: string
   readonly sessionId?: string | null
   readonly sourceHarness?: HarnessId

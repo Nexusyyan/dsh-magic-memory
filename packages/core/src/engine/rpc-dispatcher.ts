@@ -7,6 +7,7 @@
 
 import { isEmbeddingProviderMode } from '../config.js'
 import {
+  ALL_PROJECTS_SCOPE,
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
@@ -87,6 +88,20 @@ async function resolveProjectFromPayload(
     }
   }
 
+  if (resolvers?.fallbackProjectId === GLOBAL_PROJECT_ID) {
+    const latestSession = engine.getLatestSessionState({
+      sourceHarness: resolvers.defaultHarness,
+      excludeSubagents: true,
+    })
+    if (latestSession?.projectId) {
+      return {
+        projectId: latestSession.projectId,
+        sessionId: sessionId ?? latestSession.sessionId,
+      }
+    }
+    return { projectId: GLOBAL_PROJECT_ID, sessionId }
+  }
+
   const projects = engine.listProjects()
   if (projects.length > 0) {
     return { projectId: projects[0]!.projectId, sessionId }
@@ -120,7 +135,7 @@ export async function dispatchMagicMemoryAction(
         const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         return ok({
           overview: engine.getOverview(projectId, sessionId),
-          projects: engine.listProjects(),
+          projects: engine.listProjects({ includeGlobal: true }),
         })
       }
 
@@ -139,7 +154,18 @@ export async function dispatchMagicMemoryAction(
       }
 
       case 'memories.search': {
-        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const rawProjectId = typeof body['projectId'] === 'string' ? body['projectId'].trim() : ''
+        const allProjects = body['allProjects'] === true || rawProjectId === ALL_PROJECTS_SCOPE
+        const { projectId, sessionId } =
+          rawProjectId === ALL_PROJECTS_SCOPE
+            ? {
+                projectId: ALL_PROJECTS_SCOPE,
+                sessionId:
+                  typeof body['sessionId'] === 'string' && body['sessionId'].trim().length > 0
+                    ? body['sessionId'].trim()
+                    : undefined,
+              }
+            : await resolveProjectFromPayload(engine, body, extraResolvers)
         const query = typeof body['query'] === 'string' ? body['query'] : ''
         const sources = Array.isArray(body['sources'])
           ? (body['sources'].filter((s): s is SearchSource => typeof s === 'string'))
@@ -152,6 +178,7 @@ export async function dispatchMagicMemoryAction(
           {
             query,
             projectId,
+            allProjects,
             sessionId,
             sources,
             categories,

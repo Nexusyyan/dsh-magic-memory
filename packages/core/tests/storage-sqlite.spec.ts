@@ -300,7 +300,7 @@ describe('ProjectIdentityResolver (cross-platform paths & Git worktrees)', () =>
     mkdirSync(subDir, { recursive: true })
 
     execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: repoDir, stdio: 'ignore' })
     execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
     writeFileSync(join(repoDir, 'README.md'), '# hello\n')
     execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })

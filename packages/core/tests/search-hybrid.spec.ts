@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
+import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID } from '../src/shared/types.js'
 import {
   resolveGeminiEmbedEndpoint,
   type FetchLike,
@@ -726,5 +727,96 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     })
     expect(combinedRes.hits.some(h => h.source === 'memory' && h.id === mem.id)).toBe(true)
     expect(combinedRes.hits.some(h => h.source === 'session')).toBe(true)
+  })
+
+  it('supports cross-project search via allProjects=true and projectId="*" with projectName provenance', async () => {
+    const engine = createTestEngine()
+    engine.upsertProject('proj-alpha', 'AlphaLab', '/alpha')
+    engine.upsertProject('proj-beta', 'BetaTools', '/beta')
+
+    const globalMem = engine.writeMemory({
+      projectId: GLOBAL_PROJECT_ID,
+      scope: 'global',
+      category: 'USER_PROFILE',
+      content: 'Always keep GPU quota checks fast-fail before provisioning.',
+      importance: 90,
+    }).memory
+    const alphaMem = engine.writeMemory({
+      projectId: 'proj-alpha',
+      category: 'CONSTRAINTS',
+      content: 'Remote GPU runner uses fast-fail probing with GPU_ASSIGN_RETRIES=1.',
+      importance: 85,
+    }).memory
+    const betaEp = engine.recordEpisode({
+      sessionId: 'sess-beta',
+      projectId: 'proj-beta',
+      sourceHarness: 'agy',
+      startSeq: 0,
+      endSeq: 2,
+      title: 'Remote GPU runner quota benchmark',
+      summary: 'Benchmarked remote GPU runner allocation latency across compute tiers.',
+      importance: 80,
+    })
+    const alphaNote = engine.addNote({
+      projectId: 'proj-alpha',
+      title: 'Remote GPU runner reminder',
+      content: 'Check remote GPU runner compute unit balance before running long jobs.',
+    })
+    engine.recordSessionHighlight(
+      'sess-beta',
+      'proj-beta',
+      1,
+      'assistant',
+      'Confirmed remote GPU runner binary works from local PATH.',
+      'agy',
+    )
+
+    // Global-only search without allProjects only sees __global__
+    const scopedGlobal = await engine.search({
+      query: 'Remote GPU runner',
+      projectId: GLOBAL_PROJECT_ID,
+      sources: ['memory', 'episode', 'note'],
+    })
+    expect(scopedGlobal.hits.some(h => h.source === 'memory' && h.id === alphaMem.id)).toBe(false)
+    expect(scopedGlobal.hits.some(h => h.source === 'episode' && h.id === betaEp.id)).toBe(false)
+
+    // Cross-project search via allProjects: true finds memories, episodes, notes across projects
+    const crossRes = await engine.search({
+      query: 'Remote GPU runner',
+      projectId: GLOBAL_PROJECT_ID,
+      allProjects: true,
+      sources: ['memory', 'episode', 'note'],
+      limit: 10,
+    })
+    const memHit = crossRes.hits.find(h => h.source === 'memory' && h.id === alphaMem.id)
+    const epHit = crossRes.hits.find(h => h.source === 'episode' && h.id === betaEp.id)
+    const noteHit = crossRes.hits.find(h => h.source === 'note' && h.id === alphaNote.id)
+    expect(memHit?.projectName).toBe('AlphaLab')
+    expect(epHit?.projectName).toBe('BetaTools')
+    expect(noteHit?.projectName).toBe('AlphaLab')
+
+    // Wildcard projectId: "*" also activates cross-project search (including session highlights when requested)
+    const wildcardRes = await engine.search({
+      query: 'Remote GPU runner',
+      projectId: ALL_PROJECTS_SCOPE,
+      sources: ['memory', 'session'],
+      limit: 10,
+    })
+    expect(wildcardRes.hits.some(h => h.source === 'memory' && h.id === alphaMem.id)).toBe(true)
+    expect(wildcardRes.hits.some(h => h.source === 'session' && h.projectName === 'BetaTools')).toBe(true)
+
+    // Context-visible global memory stays suppressed when includeVisible=false
+    engine.updateSessionState('sess-global-check', GLOBAL_PROJECT_ID, false, {
+      injectedMemoryIds: [globalMem.id],
+    })
+    const suppressedCross = await engine.search({
+      query: 'GPU quota fast-fail',
+      projectId: GLOBAL_PROJECT_ID,
+      allProjects: true,
+      sessionId: 'sess-global-check',
+      sources: ['memory'],
+    })
+    expect(suppressedCross.hits.some(h => h.id === globalMem.id)).toBe(false)
+    expect(suppressedCross.suppressedCount).toBe(1)
   })
 })

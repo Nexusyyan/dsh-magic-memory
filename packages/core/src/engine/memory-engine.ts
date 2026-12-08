@@ -968,11 +968,18 @@ export class MemoryEngine {
     return row ? mapProjectRow(row) : null
   }
 
-  listProjects(): ProjectRecord[] {
+  listProjects(options: { readonly includeGlobal?: boolean } = {}): ProjectRecord[] {
     const rows = this.storage.db
       .prepare('SELECT * FROM projects WHERE project_id != ? ORDER BY last_active_at DESC')
       .all(GLOBAL_PROJECT_ID) as unknown as ProjectRow[]
-    return rows.map(mapProjectRow)
+    const projects = rows.map(mapProjectRow)
+    if (options.includeGlobal) {
+      const globalProj = this.getProject(GLOBAL_PROJECT_ID)
+      if (globalProj) {
+        return [globalProj, ...projects]
+      }
+    }
+    return projects
   }
 
   /**
@@ -1957,6 +1964,26 @@ export class MemoryEngine {
     return row ? mapSessionStateRow(row) : null
   }
 
+  getLatestSessionState(options: {
+    readonly sourceHarness?: HarnessId
+    readonly excludeSubagents?: boolean
+  } = {}): SessionTelemetryState | null {
+    const where: string[] = []
+    const params: (string | number)[] = []
+    if (options.sourceHarness) {
+      where.push('source_harness = ?')
+      params.push(options.sourceHarness)
+    }
+    if (options.excludeSubagents !== false) {
+      where.push('is_subagent = 0')
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+    const row = this.storage.db
+      .prepare(`SELECT * FROM session_memory_state ${clause} ORDER BY updated_at DESC LIMIT 1`)
+      .get(...params) as SessionStateRow | undefined
+    return row ? mapSessionStateRow(row) : null
+  }
+
   ensureSessionState(
     sessionId: string,
     projectId: string,
@@ -1973,6 +2000,11 @@ export class MemoryEngine {
            VALUES (?, ?, ?, ?, ?)`,
         )
         .run(sessionId, projectId, harness, isSubagent ? 1 : 0, now)
+      if (projectId === GLOBAL_PROJECT_ID) {
+        this.storage.db
+          .prepare('UPDATE projects SET last_active_at = ? WHERE project_id = ?')
+          .run(now, GLOBAL_PROJECT_ID)
+      }
       return this.getSessionState(sessionId)!
     })
   }
@@ -2058,6 +2090,11 @@ export class MemoryEngine {
           now,
           sessionId,
         )
+      if (projectId === GLOBAL_PROJECT_ID) {
+        this.storage.db
+          .prepare('UPDATE projects SET last_active_at = ? WHERE project_id = ?')
+          .run(now, GLOBAL_PROJECT_ID)
+      }
       return this.getSessionState(sessionId)!
     })
   }
@@ -2114,8 +2151,10 @@ export class MemoryEngine {
       .prepare('SELECT * FROM dream_task_schedule WHERE project_id IN (?, ?)')
       .all(projectId, GLOBAL_PROJECT_ID) as unknown as DreamScheduleRow[]
     const byKey = new Map(schedRows.map(r => [`${r.project_id}:${r.task_name}`, r]))
+    const applicableTasks: readonly DreamTaskName[] =
+      projectId === GLOBAL_PROJECT_ID ? ['review-user-memories'] : DREAM_TASK_NAMES
 
-    return DREAM_TASK_NAMES.map(taskName => {
+    return applicableTasks.map(taskName => {
       const targetProj = taskName === 'review-user-memories' ? GLOBAL_PROJECT_ID : projectId
       const row = byKey.get(`${targetProj}:${taskName}`)
       const intervalMinutes = getDreamTaskIntervalMinutes(cfg, taskName)
@@ -2228,19 +2267,21 @@ export class MemoryEngine {
       USER_PROFILE: 0,
     }
 
-    const activeRows = this.storage.db
-      .prepare(
-        `SELECT category, COUNT(*) AS cnt FROM memories
-         WHERE project_id = ? AND status = 'active'
-         GROUP BY category`,
-      )
-      .all(projectId) as { category: string; cnt: number }[]
-
     let activeMemoryCount = 0
-    for (const r of activeRows) {
-      if (r.category in countsByCategory) {
-        countsByCategory[r.category as MemoryCategory] = Number(r.cnt)
-        activeMemoryCount += Number(r.cnt)
+    if (projectId !== GLOBAL_PROJECT_ID) {
+      const activeRows = this.storage.db
+        .prepare(
+          `SELECT category, COUNT(*) AS cnt FROM memories
+           WHERE project_id = ? AND status = 'active'
+           GROUP BY category`,
+        )
+        .all(projectId) as { category: string; cnt: number }[]
+
+      for (const r of activeRows) {
+        if (r.category in countsByCategory) {
+          countsByCategory[r.category as MemoryCategory] = Number(r.cnt)
+          activeMemoryCount += Number(r.cnt)
+        }
       }
     }
 

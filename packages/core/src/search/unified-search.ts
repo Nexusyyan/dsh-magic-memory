@@ -9,6 +9,7 @@
 
 import type { ResolvedConfig } from '../config.js'
 import {
+  ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
   type EpisodeStatus,
   type HarnessId,
@@ -161,6 +162,8 @@ export class UnifiedSearchEngine {
     signal?: AbortSignal,
   ): Promise<UnifiedSearchResponse> {
     const now = Date.now()
+    const searchAllProjects = req.allProjects === true || req.projectId === ALL_PROJECTS_SCOPE
+    const projectNames = searchAllProjects ? this.loadProjectDisplayNames() : null
     const sources = new Set<SearchSource>(
       req.sources && req.sources.length > 0 ? req.sources : DEFAULT_SEARCH_SOURCES,
     )
@@ -210,6 +213,8 @@ export class UnifiedSearchEngine {
     if (sources.has('memory')) {
       const memRes = this.searchMemories(
         req,
+        searchAllProjects,
+        projectNames,
         ftsExpr,
         queryTermCount,
         queryVector,
@@ -227,18 +232,53 @@ export class UnifiedSearchEngine {
 
     if (sources.has('episode')) {
       candidates.push(
-        ...this.searchEpisodes(req, ftsExpr, queryTermCount, queryVector, epVecMap, vectorCalibration, fromMs, toMs, now),
+        ...this.searchEpisodes(
+          req,
+          searchAllProjects,
+          projectNames,
+          ftsExpr,
+          queryTermCount,
+          queryVector,
+          epVecMap,
+          vectorCalibration,
+          fromMs,
+          toMs,
+          now,
+        ),
       )
     }
 
     if (sources.has('note')) {
       candidates.push(
-        ...this.searchNotes(req, ftsExpr, queryTermCount, queryVector, noteVecMap, vectorCalibration, fromMs, toMs, now),
+        ...this.searchNotes(
+          req,
+          searchAllProjects,
+          projectNames,
+          ftsExpr,
+          queryTermCount,
+          queryVector,
+          noteVecMap,
+          vectorCalibration,
+          fromMs,
+          toMs,
+          now,
+        ),
       )
     }
 
     if (sources.has('session')) {
-      candidates.push(...this.searchSessionHighlights(req, ftsExpr, queryTermCount, fromMs, toMs, now))
+      candidates.push(
+        ...this.searchSessionHighlights(
+          req,
+          searchAllProjects,
+          projectNames,
+          ftsExpr,
+          queryTermCount,
+          fromMs,
+          toMs,
+          now,
+        ),
+      )
     }
 
     candidates.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || b.id - a.id)
@@ -264,6 +304,19 @@ export class UnifiedSearchEngine {
       usedVectorSearch,
       totalCandidates: candidates.length,
     }
+  }
+
+  private loadProjectDisplayNames(): Map<string, string> {
+    const rows = this.storage.db
+      .prepare('SELECT project_id, display_name FROM projects')
+      .all() as { project_id: string; display_name: string }[]
+    const map = new Map<string, string>()
+    for (const row of rows) {
+      if (row.display_name && row.display_name.trim().length > 0) {
+        map.set(row.project_id, row.display_name.trim())
+      }
+    }
+    return map
   }
 
   private getWorkspaceSiblings(projectId: string): Map<string, WorkspaceShareInfo> {
@@ -304,6 +357,8 @@ export class UnifiedSearchEngine {
 
   private searchMemories(
     req: UnifiedSearchRequest,
+    searchAllProjects: boolean,
+    projectNames: ReadonlyMap<string, string> | null,
     ftsExpr: string | null,
     queryTermCount: number,
     queryVector: Float32Array | null,
@@ -315,7 +370,9 @@ export class UnifiedSearchEngine {
     injectedMemoryIds: ReadonlySet<number>,
     now: number,
   ): { hits: UnifiedSearchHit[]; suppressed: number } {
-    const siblings = this.getWorkspaceSiblings(req.projectId)
+    const siblings = searchAllProjects
+      ? new Map<string, WorkspaceShareInfo>()
+      : this.getWorkspaceSiblings(req.projectId)
     const allowedProjects = new Set<string>([req.projectId, GLOBAL_PROJECT_ID, ...siblings.keys()])
     const bm25ById = new Map<number, number>()
 
@@ -375,11 +432,14 @@ export class UnifiedSearchEngine {
     let suppressed = 0
 
     for (const row of rows) {
-      if (!allowedProjects.has(row.project_id)) continue
-      const sibling = siblings.get(row.project_id)
-      if (sibling) {
-        if (row.shareable !== 1) continue
-        if (!sibling.categories.has(row.category as ProjectMemoryCategory)) continue
+      let sibling: WorkspaceShareInfo | undefined
+      if (!searchAllProjects) {
+        if (!allowedProjects.has(row.project_id)) continue
+        sibling = siblings.get(row.project_id)
+        if (sibling) {
+          if (row.shareable !== 1) continue
+          if (!sibling.categories.has(row.category as ProjectMemoryCategory)) continue
+        }
       }
       if (categoryFilter && !categoryFilter.has(row.category as MemoryCategory)) continue
       if (fromMs !== null && row.updated_at < fromMs) continue
@@ -405,6 +465,10 @@ export class UnifiedSearchEngine {
       const combined = computeHybridScore(bm25Score, lexicalScore, calibratedVectorScore, boost)
 
       const projectBonus = row.project_id === req.projectId ? 0.03 : 0
+      const projectName =
+        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
+          ? projectNames?.get(row.project_id)
+          : undefined
 
       hits.push({
         source: 'memory',
@@ -418,6 +482,7 @@ export class UnifiedSearchEngine {
         category: row.category as MemoryCategory,
         scope: row.scope as MemoryScope,
         projectId: row.project_id,
+        ...(projectName ? { projectName } : {}),
         workspaceLabel: sibling?.displayName,
         sourceHarness: (row.source_harness || 'dsh') as HarnessId,
         verificationState: row.verification_state as VerificationState,
@@ -431,6 +496,8 @@ export class UnifiedSearchEngine {
 
   private searchEpisodes(
     req: UnifiedSearchRequest,
+    searchAllProjects: boolean,
+    projectNames: ReadonlyMap<string, string> | null,
     ftsExpr: string | null,
     queryTermCount: number,
     queryVector: Float32Array | null,
@@ -442,15 +509,27 @@ export class UnifiedSearchEngine {
   ): UnifiedSearchHit[] {
     const bm25ById = new Map<number, number>()
     if (ftsExpr !== null) {
-      const ftsRows = this.storage.db
-        .prepare(
-          `SELECT rowid AS id, bm25(episode_fts) AS rank
-           FROM episode_fts
-           WHERE episode_fts MATCH ? AND project_id = ?
-           ORDER BY rank ASC
-           LIMIT 60`,
-        )
-        .all(ftsExpr, req.projectId) as { id: number; rank: number }[]
+      const ftsRows = (
+        searchAllProjects
+          ? this.storage.db
+              .prepare(
+                `SELECT rowid AS id, bm25(episode_fts) AS rank
+                 FROM episode_fts
+                 WHERE episode_fts MATCH ?
+                 ORDER BY rank ASC
+                 LIMIT 80`,
+              )
+              .all(ftsExpr)
+          : this.storage.db
+              .prepare(
+                `SELECT rowid AS id, bm25(episode_fts) AS rank
+                 FROM episode_fts
+                 WHERE episode_fts MATCH ? AND project_id = ?
+                 ORDER BY rank ASC
+                 LIMIT 60`,
+              )
+              .all(ftsExpr, req.projectId)
+      ) as { id: number; rank: number }[]
       for (const row of ftsRows) bm25ById.set(row.id, normalizeBm25(row.rank, queryTermCount))
     }
 
@@ -459,25 +538,46 @@ export class UnifiedSearchEngine {
     const candidateIds = new Set<number>([...bm25ById.keys(), ...calVecById.keys()])
     let rows: EpisodeRowRaw[]
     if (req.query.trim().length === 0 || candidateIds.size === 0) {
-      rows = this.storage.db
-        .prepare(
-          `SELECT id, session_id, project_id, source_harness, status, title, summary, importance, created_at
-           FROM session_episodes
-           WHERE project_id = ?
-           ORDER BY created_at DESC
-           LIMIT 50`,
-        )
-        .all(req.projectId) as unknown as EpisodeRowRaw[]
+      rows = (
+        searchAllProjects
+          ? this.storage.db
+              .prepare(
+                `SELECT id, session_id, project_id, source_harness, status, title, summary, importance, created_at
+                 FROM session_episodes
+                 ORDER BY created_at DESC
+                 LIMIT 60`,
+              )
+              .all()
+          : this.storage.db
+              .prepare(
+                `SELECT id, session_id, project_id, source_harness, status, title, summary, importance, created_at
+                 FROM session_episodes
+                 WHERE project_id = ?
+                 ORDER BY created_at DESC
+                 LIMIT 50`,
+              )
+              .all(req.projectId)
+      ) as unknown as EpisodeRowRaw[]
     } else {
       const ids = Array.from(candidateIds)
       const ph = ids.map(() => '?').join(', ')
-      rows = this.storage.db
-        .prepare(
-          `SELECT id, session_id, project_id, source_harness, status, title, summary, importance, created_at
-           FROM session_episodes
-           WHERE project_id = ? AND id IN (${ph})`,
-        )
-        .all(req.projectId, ...ids) as unknown as EpisodeRowRaw[]
+      rows = (
+        searchAllProjects
+          ? this.storage.db
+              .prepare(
+                `SELECT id, session_id, project_id, source_harness, status, title, summary, importance, created_at
+                 FROM session_episodes
+                 WHERE id IN (${ph})`,
+              )
+              .all(...ids)
+          : this.storage.db
+              .prepare(
+                `SELECT id, session_id, project_id, source_harness, status, title, summary, importance, created_at
+                 FROM session_episodes
+                 WHERE project_id = ? AND id IN (${ph})`,
+              )
+              .all(req.projectId, ...ids)
+      ) as unknown as EpisodeRowRaw[]
     }
 
     const hits: UnifiedSearchHit[] = []
@@ -498,6 +598,10 @@ export class UnifiedSearchEngine {
       const baseScore = computeHybridScore(bm25Score, lexicalScore, calibratedVectorScore, boost)
       const status = (row.status || 'active') as EpisodeStatus
       const weightedScore = baseScore * episodeStatusWeight(status)
+      const projectName =
+        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
+          ? projectNames?.get(row.project_id)
+          : undefined
 
       hits.push({
         source: 'episode',
@@ -509,6 +613,7 @@ export class UnifiedSearchEngine {
         title: row.title,
         content: row.summary,
         projectId: row.project_id,
+        ...(projectName ? { projectName } : {}),
         sessionId: row.session_id,
         sourceHarness: (row.source_harness || 'dsh') as HarnessId,
         episodeStatus: status,
@@ -521,6 +626,8 @@ export class UnifiedSearchEngine {
 
   private searchNotes(
     req: UnifiedSearchRequest,
+    searchAllProjects: boolean,
+    projectNames: ReadonlyMap<string, string> | null,
     ftsExpr: string | null,
     queryTermCount: number,
     queryVector: Float32Array | null,
@@ -532,29 +639,53 @@ export class UnifiedSearchEngine {
   ): UnifiedSearchHit[] {
     const bm25ById = new Map<number, number>()
     if (ftsExpr !== null) {
-      const ftsRows = this.storage.db
-        .prepare(
-          `SELECT rowid AS id, bm25(note_fts) AS rank
-           FROM note_fts
-           WHERE note_fts MATCH ? AND project_id = ?
-           ORDER BY rank ASC
-           LIMIT 40`,
-        )
-        .all(ftsExpr, req.projectId) as { id: number; rank: number }[]
+      const ftsRows = (
+        searchAllProjects
+          ? this.storage.db
+              .prepare(
+                `SELECT rowid AS id, bm25(note_fts) AS rank
+                 FROM note_fts
+                 WHERE note_fts MATCH ?
+                 ORDER BY rank ASC
+                 LIMIT 50`,
+              )
+              .all(ftsExpr)
+          : this.storage.db
+              .prepare(
+                `SELECT rowid AS id, bm25(note_fts) AS rank
+                 FROM note_fts
+                 WHERE note_fts MATCH ? AND project_id = ?
+                 ORDER BY rank ASC
+                 LIMIT 40`,
+              )
+              .all(ftsExpr, req.projectId)
+      ) as { id: number; rank: number }[]
       for (const row of ftsRows) bm25ById.set(row.id, normalizeBm25(row.rank, queryTermCount))
     }
 
     const { rawById: rawVecById } = scoreVectorMap(queryVector, vecMap, calibration)
 
-    const rows = this.storage.db
-      .prepare(
-        `SELECT id, project_id, session_id, title, content, created_at, updated_at
-         FROM notes
-         WHERE project_id = ? AND status != 'dismissed'
-         ORDER BY updated_at DESC
-         LIMIT 60`,
-      )
-      .all(req.projectId) as unknown as NoteRowRaw[]
+    const rows = (
+      searchAllProjects
+        ? this.storage.db
+            .prepare(
+              `SELECT id, project_id, session_id, title, content, created_at, updated_at
+               FROM notes
+               WHERE status != 'dismissed'
+               ORDER BY updated_at DESC
+               LIMIT 80`,
+            )
+            .all()
+        : this.storage.db
+            .prepare(
+              `SELECT id, project_id, session_id, title, content, created_at, updated_at
+               FROM notes
+               WHERE project_id = ? AND status != 'dismissed'
+               ORDER BY updated_at DESC
+               LIMIT 60`,
+            )
+            .all(req.projectId)
+    ) as unknown as NoteRowRaw[]
 
     const hits: UnifiedSearchHit[] = []
     for (const row of rows) {
@@ -572,6 +703,10 @@ export class UnifiedSearchEngine {
       }
       const boost = computeBoost(60, row.updated_at, now)
       const score = computeHybridScore(bm25Score, lexicalScore, calibratedVectorScore, boost)
+      const projectName =
+        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
+          ? projectNames?.get(row.project_id)
+          : undefined
 
       hits.push({
         source: 'note',
@@ -583,6 +718,7 @@ export class UnifiedSearchEngine {
         title: row.title,
         content: row.content,
         projectId: row.project_id,
+        ...(projectName ? { projectName } : {}),
         sessionId: row.session_id,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -593,6 +729,8 @@ export class UnifiedSearchEngine {
 
   private searchSessionHighlights(
     req: UnifiedSearchRequest,
+    searchAllProjects: boolean,
+    projectNames: ReadonlyMap<string, string> | null,
     ftsExpr: string | null,
     queryTermCount: number,
     fromMs: number | null,
@@ -600,27 +738,49 @@ export class UnifiedSearchEngine {
     now: number,
   ): UnifiedSearchHit[] {
     if (ftsExpr === null) return []
-    const ftsRows = this.storage.db
-      .prepare(
-        `SELECT rowid AS id, bm25(session_highlights_fts) AS rank
-         FROM session_highlights_fts
-         WHERE session_highlights_fts MATCH ? AND project_id = ?
-         ORDER BY rank ASC
-         LIMIT 40`,
-      )
-      .all(ftsExpr, req.projectId) as { id: number; rank: number }[]
+    const ftsRows = (
+      searchAllProjects
+        ? this.storage.db
+            .prepare(
+              `SELECT rowid AS id, bm25(session_highlights_fts) AS rank
+               FROM session_highlights_fts
+               WHERE session_highlights_fts MATCH ?
+               ORDER BY rank ASC
+               LIMIT 50`,
+            )
+            .all(ftsExpr)
+        : this.storage.db
+            .prepare(
+              `SELECT rowid AS id, bm25(session_highlights_fts) AS rank
+               FROM session_highlights_fts
+               WHERE session_highlights_fts MATCH ? AND project_id = ?
+               ORDER BY rank ASC
+               LIMIT 40`,
+            )
+            .all(ftsExpr, req.projectId)
+    ) as { id: number; rank: number }[]
     if (ftsRows.length === 0) return []
 
     const bm25ById = new Map(ftsRows.map(r => [r.id, normalizeBm25(r.rank, queryTermCount)]))
     const ids = ftsRows.map(r => r.id)
     const ph = ids.map(() => '?').join(', ')
-    const rows = this.storage.db
-      .prepare(
-        `SELECT id, session_id, project_id, source_harness, seq, role, content, created_at
-         FROM session_highlights
-         WHERE project_id = ? AND id IN (${ph})`,
-      )
-      .all(req.projectId, ...ids) as unknown as HighlightRowRaw[]
+    const rows = (
+      searchAllProjects
+        ? this.storage.db
+            .prepare(
+              `SELECT id, session_id, project_id, source_harness, seq, role, content, created_at
+               FROM session_highlights
+               WHERE id IN (${ph})`,
+            )
+            .all(...ids)
+        : this.storage.db
+            .prepare(
+              `SELECT id, session_id, project_id, source_harness, seq, role, content, created_at
+               FROM session_highlights
+               WHERE project_id = ? AND id IN (${ph})`,
+            )
+            .all(req.projectId, ...ids)
+    ) as unknown as HighlightRowRaw[]
 
     const hits: UnifiedSearchHit[] = []
     for (const row of rows) {
@@ -632,6 +792,10 @@ export class UnifiedSearchEngine {
       if (bm25Score < 0.15 && lexicalScore < 0.15) continue
       const boost = computeBoost(45, row.created_at, now)
       const score = 0.62 * bm25Score + 0.25 * lexicalScore + 0.13 * boost
+      const projectName =
+        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
+          ? projectNames?.get(row.project_id)
+          : undefined
 
       hits.push({
         source: 'session',
@@ -643,6 +807,7 @@ export class UnifiedSearchEngine {
         title: `Session ${row.session_id.slice(0, 8)} #${row.seq} (${row.role})`,
         content: row.content,
         projectId: row.project_id,
+        ...(projectName ? { projectName } : {}),
         sessionId: row.session_id,
         sourceHarness: (row.source_harness || 'dsh') as HarnessId,
         createdAt: row.created_at,
