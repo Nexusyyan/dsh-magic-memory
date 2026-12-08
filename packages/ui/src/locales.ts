@@ -13,6 +13,7 @@ export const EN_DICT = {
   'guide.description': 'Inspect project memories, session episodes, Dreamer tasks, and KV-cache telemetry.',
 
   'header.project': 'Project',
+  'header.globalProjectSublabel': 'Global profile & no-project episodes',
   'header.refresh': 'Refresh',
   'header.loading': 'Loading…',
 
@@ -57,6 +58,8 @@ export const EN_DICT = {
   'episode.status.resolved': 'Resolved',
 
   'memories.searchPlaceholder': 'Search memories, episodes, notes (CJK / English / code)…',
+  'memories.searchAllProjectsPlaceholder': 'Search across all projects & global profile (CJK / English / code)…',
+  'memories.allProjectsBadge': 'All Projects',
   'memories.search': 'Search',
   'memories.clear': 'Clear',
   'memories.add': 'New Memory',
@@ -282,6 +285,7 @@ export const ZH_DICT: Record<MagicMemoryLocaleKey, string> = {
   'guide.description': '管理跨会话项目记忆、会话摘要、Dreamer 自维护任务与 KV Cache 观测指标。',
 
   'header.project': '当前项目',
+  'header.globalProjectSublabel': '全局偏好与无项目会话摘要',
   'header.refresh': '刷新',
   'header.loading': '加载中…',
 
@@ -326,6 +330,8 @@ export const ZH_DICT: Record<MagicMemoryLocaleKey, string> = {
   'episode.status.resolved': '已完结',
 
   'memories.searchPlaceholder': '搜索记忆、会话摘要或笔记（支持中英文与代码标识符）…',
+  'memories.searchAllProjectsPlaceholder': '跨全部项目与全局偏好检索（支持中英文与代码标识符）…',
+  'memories.allProjectsBadge': '跨项目全库',
   'memories.search': '搜索',
   'memories.clear': '清除',
   'memories.add': '新建记忆',

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import {
+  GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
   PROJECT_MEMORY_CATEGORIES,
   type MemoryCategory,
@@ -86,7 +87,12 @@ export function MemoriesTab({
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [saving, setSaving] = useState(false)
 
+  const isGlobalProject = projectId === GLOBAL_PROJECT_ID
   const hasActiveFilter = scope !== 'all' || status !== 'active' || category !== 'ALL'
+
+  useEffect(() => {
+    setSearchHits(null)
+  }, [projectId])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -140,6 +146,7 @@ export function MemoriesTab({
     try {
       const res = await api.searchMemories({
         projectId,
+        allProjects: isGlobalProject,
         sessionId,
         query: trimmed,
         categories: category === 'ALL' ? undefined : [category],
@@ -155,11 +162,12 @@ export function MemoriesTab({
   }
 
   const openCreateModal = () => {
+    const defaultGlobal = isGlobalProject || scope === 'global'
     setEditor({
       mode: 'create',
-      scope: scope === 'global' ? 'global' : 'project',
+      scope: defaultGlobal ? 'global' : 'project',
       category:
-        scope === 'global'
+        defaultGlobal
           ? 'USER_PROFILE'
           : category === 'ALL' || category === 'USER_PROFILE'
             ? 'PROJECT_RULES'
@@ -256,7 +264,7 @@ export function MemoriesTab({
               type="search"
               className="dmm-input"
               aria-label={t('memories.search')}
-              placeholder={t('memories.searchPlaceholder')}
+              placeholder={isGlobalProject ? t('memories.searchAllProjectsPlaceholder') : t('memories.searchPlaceholder')}
               value={query}
               onChange={e => {
                 setQuery(e.target.value)
@@ -352,9 +360,14 @@ export function MemoriesTab({
             <h3 className="dmm-section-title">
               {t('memories.searchResults', { count: searchHits.length })}
             </h3>
-            <span className="dmm-badge">
-              {searchUsedVector ? t('memories.vectorActive') : t('memories.ftsOnly')}
-            </span>
+            <div className="dmm-row">
+              {isGlobalProject && (
+                <span className="dmm-badge dmm-badge-accent">{t('memories.allProjectsBadge')}</span>
+              )}
+              <span className="dmm-badge">
+                {searchUsedVector ? t('memories.vectorActive') : t('memories.ftsOnly')}
+              </span>
+            </div>
           </div>
           {searchHits.length === 0 ? (
             <div className="dmm-empty">
@@ -376,6 +389,7 @@ export function MemoriesTab({
                       </span>
                     )}
                     <HarnessBadge harness={hit.sourceHarness} t={t} />
+                    {hit.projectName && <span className="dmm-badge">{hit.projectName}</span>}
                     {hit.workspaceLabel && <span className="dmm-badge">WS: {hit.workspaceLabel}</span>}
                   </div>
                   <span className="dmm-id-tag">score {hit.score.toFixed(2)}</span>
@@ -487,10 +501,14 @@ export function MemoriesTab({
                     id="dmm-scope"
                     ariaLabel={t('modal.scope')}
                     value={editor.scope}
-                    options={[
-                      { value: 'project', label: t('memories.scopeProject') },
-                      { value: 'global', label: t('memories.scopeGlobal') },
-                    ]}
+                    options={
+                      isGlobalProject
+                        ? [{ value: 'global', label: t('memories.scopeGlobal') }]
+                        : [
+                            { value: 'project', label: t('memories.scopeProject') },
+                            { value: 'global', label: t('memories.scopeGlobal') },
+                          ]
+                    }
                     onChange={val => {
                       const nextScope = val as MemoryScope
                       setEditor({

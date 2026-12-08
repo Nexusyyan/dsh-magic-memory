@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import type { MagicMemoryOverview, ProjectRecord } from '@magic-memory/core/types'
+import { GLOBAL_PROJECT_ID, type MagicMemoryOverview, type ProjectRecord } from '@magic-memory/core/types'
 import type { MagicMemoryApi } from '../api.js'
 import { createFallbackTranslator, type TranslateFn } from '../locales.js'
 import { ensureMagicMemoryStyles } from '../styles.js'
@@ -144,7 +144,10 @@ export function MemoryPanel({
               options={projects.map(p => ({
                 value: p.projectId,
                 label: p.displayName,
-                sublabel: p.canonicalRoot || undefined,
+                sublabel:
+                  p.projectId === GLOBAL_PROJECT_ID
+                    ? t('header.globalProjectSublabel')
+                    : p.canonicalRoot || undefined,
               }))}
               onChange={val => setSelectedProjectId(val)}
             />

@@ -308,6 +308,7 @@ export class MagicMemoryApi {
   searchMemories(
     params: {
       projectId?: string
+      allProjects?: boolean
       sessionId?: string
       query: string
       sources?: SearchSource[]

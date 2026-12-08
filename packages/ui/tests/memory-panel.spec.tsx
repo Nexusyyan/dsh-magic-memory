@@ -902,4 +902,90 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
+
+  it('exposes Global User Profile (__global__) in the project selector with global episodes and cross-project search', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'magic-memory-ui-global-'))
+    const dbPath = join(tempDir, 'memory.db')
+    const engine = new MemoryEngine({ dbPath })
+    try {
+      const proj = engine.upsertProject('proj-lab', 'ComputeLab', tempDir)
+      engine.writeMemory({
+        projectId: '__global__',
+        scope: 'global',
+        category: 'USER_PROFILE',
+        content: 'Global rule: keep responses concise and verify before delivery.',
+        importance: 90,
+        sourceHarness: 'agy',
+      })
+      engine.writeMemory({
+        projectId: proj.projectId,
+        category: 'CONSTRAINTS',
+        content: 'Batch GPU runner probes fast-fail with GPU_ASSIGN_RETRIES=1.',
+        importance: 85,
+        sourceHarness: 'agy',
+      })
+      engine.recordEpisode({
+        sessionId: 'sess-global-ep',
+        projectId: '__global__',
+        sourceHarness: 'agy',
+        startSeq: 0,
+        endSeq: 2,
+        title: 'Weekly environment version audit',
+        summary: 'Audited toolchain versions across test workstations in no-project mode.',
+        importance: 80,
+      })
+
+      const liveTransport: MagicMemoryTransport = (op, payload, signal) =>
+        dispatchMagicMemoryAction(engine, op, payload, signal ?? new AbortController().signal, {
+          defaultHarness: 'agy',
+        })
+      const liveApi = new MagicMemoryApi(liveTransport)
+
+      render(React.createElement(MemoryPanel, { api: liveApi, variant: 'page' }))
+
+      await waitFor(() => {
+        expect(screen.getByText(/Batch GPU runner probes fast-fail/)).toBeTruthy()
+      })
+
+      // Open project selector and switch to Global User Profile (__global__)
+      fireEvent.click(screen.getByRole('combobox', { name: 'Project' }))
+      const globalOpt = screen.getByRole('option', { name: /Global User Profile/i })
+      expect(globalOpt).toBeTruthy()
+      fireEvent.click(globalOpt)
+
+      // Memories tab shows global profile count without double-counting (1, not 2)
+      await waitFor(() => {
+        const memTab = screen.getByRole('tab', { name: /Memories/i })
+        expect(memTab.textContent).toContain('1')
+        expect(memTab.textContent).not.toContain('2')
+      })
+
+      // Searching while on Global User Profile searches across all projects and shows project badge
+      const searchInput = screen.getByLabelText('Search')
+      fireEvent.change(searchInput, { target: { value: 'Batch GPU runner' } })
+      fireEvent.submit(searchInput.closest('form')!)
+
+      await waitFor(() => {
+        expect(screen.getByText('All Projects')).toBeTruthy()
+        expect(screen.getByText('ComputeLab')).toBeTruthy()
+        expect(screen.getByText(/Batch GPU runner probes fast-fail/)).toBeTruthy()
+      })
+
+      // Episodes & Notes tab shows __global__ episodes
+      fireEvent.click(screen.getByRole('tab', { name: /Episodes & Notes/i }))
+      await waitFor(() => {
+        expect(screen.getByText('Weekly environment version audit')).toBeTruthy()
+      })
+
+      // Dreamer tab shows only review-user-memories for __global__
+      fireEvent.click(screen.getByRole('tab', { name: /Dreamer/i }))
+      await waitFor(() => {
+        expect(screen.getByText('review-user-memories')).toBeTruthy()
+      })
+      expect(screen.queryByText('map-memories')).toBeNull()
+    } finally {
+      engine.dispose()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
 })

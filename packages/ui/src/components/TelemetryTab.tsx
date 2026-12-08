@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
+  GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
   type DoctorCheckResult,
   type MagicMemoryOverview,
@@ -467,7 +468,8 @@ export function TelemetryTab({
         <div className="dmm-stat-card">
           <div className="dmm-stat-label">{t('telemetry.embeddingCoverage')}</div>
           <div className="dmm-stat-value">
-            {overview.embeddedMemoryCount} / {overview.activeMemoryCount}
+            {overview.embeddedMemoryCount} /{' '}
+            {projectId === GLOBAL_PROJECT_ID ? overview.globalProfileCount : overview.activeMemoryCount}
           </div>
         </div>
       </div>
