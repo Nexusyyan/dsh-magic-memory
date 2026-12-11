@@ -122,41 +122,52 @@ export class CompositeLlmAdapter implements AuxiliaryLlmAdapter {
       }
     }
 
+    let primaryFailure: AuxiliaryLlmFailure | null = null
     let lastFailure: AuxiliaryLlmFailure | null = null
+    let activeParams = params
 
     for (const adapter of this.adapters) {
-      if (params.signal?.aborted) {
+      if (activeParams.signal?.aborted) {
         return {
           ok: false,
           failureClass: 'aborted',
           message: 'Auxiliary completion cancelled by caller',
-          route: params.route,
+          route: activeParams.route,
         }
       }
 
       const routeForAdapter =
-        params.route ?? (await adapter.resolveRoute(undefined, { sessionId: params.sessionId }))
+        activeParams.route ?? (await adapter.resolveRoute(undefined, { sessionId: activeParams.sessionId }))
 
       // When a caller passed an explicit route that this adapter cannot satisfy (no_models),
-      // let the next adapter resolve or handle it.
+      // let the next adapter resolve or handle it without clobbering a prior substantive failure.
       const outcome = await adapter.complete({
-        ...params,
+        ...activeParams,
         route: routeForAdapter,
       })
       if (outcome.ok) return outcome
       if (outcome.failureClass === 'aborted') return outcome
 
+      if (outcome.failureClass !== 'no_models' && primaryFailure === null) {
+        primaryFailure = outcome
+      }
       lastFailure = outcome
 
-      // If caller passed a specific route from an earlier adapter and it failed with no_models,
-      // clear route so fallback adapters can resolve their own default route.
-      if (outcome.failureClass === 'no_models' && params.route) {
-        params = { ...params, route: null }
+      // Clear an adapter-specific route before trying subsequent fallback adapters so a downstream
+      // adapter can resolve its own default route (or cleanly reject under fail-closed modes).
+      if (activeParams.route) {
+        if (outcome.failureClass !== 'no_models') {
+          activeParams = { ...activeParams, route: null }
+        } else if (primaryFailure !== null) {
+          activeParams = { ...activeParams, route: null }
+        }
       }
     }
 
     return (
-      lastFailure ?? {
+      primaryFailure
+      ?? lastFailure
+      ?? {
         ok: false,
         failureClass: 'no_models',
         message: 'No configured LLM adapter could complete the request',

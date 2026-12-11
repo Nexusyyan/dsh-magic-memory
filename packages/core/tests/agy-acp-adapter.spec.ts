@@ -344,4 +344,49 @@ describe('AgyAcpLlmAdapter', () => {
       engine.dispose()
     }
   })
+
+  it('preserves substantive agy-acp failure instead of clobbering it with downstream HTTP no_models error', async () => {
+    const fake = createFakeAcpSpawner((msg, emit) => {
+      if (msg.method === 'initialize') {
+        emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+      } else if (msg.method === 'session/new') {
+        emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'ACP upstream overloaded' } })
+      }
+    })
+
+    const cfg = baseCfg({
+      mode: 'agy-acp',
+      endpoint: 'http://127.0.0.1:9090/v1',
+      model: 'deepseek-v4.1-flash',
+      acpModel: 'gemini-4-hydrogen-low',
+    })
+    const adapter = createDefaultLlmAdapter(() => cfg, {
+      acpOptions: {
+        spawnImpl: fake.spawnImpl,
+        resolveBinaryImpl: () => '/usr/local/bin/agy',
+      },
+    })
+
+    try {
+      const route = await adapter.resolveRoute({ provider: 'agy-acp', model: 'gemini-4-hydrogen-low' })
+      expect(route).toEqual({ provider: 'agy-acp', model: 'gemini-4-hydrogen-low' })
+
+      const outcome = await adapter.complete({
+        route,
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxTokens: 64,
+        timeoutMs: 10_000,
+        purpose: 'test-preserve-error',
+      })
+      expect(outcome.ok).toBe(false)
+      if (!outcome.ok) {
+        expect(outcome.failureClass).toBe('provider_error')
+        expect(outcome.message).toContain('ACP upstream overloaded')
+        expect(outcome.message).not.toContain('HTTP adapter cannot serve provider')
+      }
+    } finally {
+      adapter.dispose?.()
+    }
+  })
 })
