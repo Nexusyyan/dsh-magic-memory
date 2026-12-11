@@ -113,9 +113,9 @@ export interface ResolvedConfig {
 
 export const DEFAULT_AUTO_SEARCH: AutoSearchConfig = {
   enabled: true,
-  scoreThreshold: 0.42,
+  scoreThreshold: 0.5,
   maxHints: 4,
-  minPromptChars: 10,
+  minPromptChars: 13,
 }
 
 export const DEFAULT_EMBEDDING: EmbeddingConfig = {

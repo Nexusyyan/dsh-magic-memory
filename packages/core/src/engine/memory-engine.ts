@@ -71,6 +71,7 @@ import {
   type MemorySourceKind,
   type MemoryStatus,
   type MergeMemoriesInput,
+  type MergeProjectResult,
   type NoteRecord,
   type ProjectMemoryCategory,
   type ProjectRecord,
@@ -939,7 +940,27 @@ export class MemoryEngine {
   async resolveAndRegisterProject(cwd: string): Promise<ResolvedProjectIdentity> {
     const resolved = await this.projectResolver.resolve(cwd)
     if (!this.storage.readOnly) {
+      const existedBefore = this.getProject(resolved.projectId) !== null
+      const priorAtSameRoot =
+        !existedBefore && resolved.isGitRepo && resolved.canonicalRoot.length > 0
+          ? (
+              this.storage.db
+                .prepare(
+                  `SELECT project_id FROM projects
+                   WHERE canonical_root = ? AND project_id != ? AND project_id != ?
+                   ORDER BY last_active_at DESC`,
+                )
+                .all(resolved.canonicalRoot, resolved.projectId, GLOBAL_PROJECT_ID) as { project_id: string }[]
+            ).map(r => r.project_id)
+          : []
+
       this.upsertProject(resolved.projectId, resolved.displayName, resolved.canonicalRoot)
+
+      // Auto-reconcile when a repo's git root commit changes (history rewrite / squash)
+      // or when an existing dir:<hash> folder is initialized as a git repo at the same root.
+      for (const priorId of priorAtSameRoot) {
+        this.mergeProject(priorId, resolved.projectId)
+      }
     }
     return resolved
   }
@@ -1086,6 +1107,248 @@ export class MemoryEngine {
         highlightsDeleted,
         sessionsDeleted,
         turnsDeleted,
+      }
+    })
+  }
+
+  /**
+   * Atomically merge all records from `fromProjectId` into `toProjectId`, deduplicating
+   * identical active memories, preserving existing vectors (`memory_embeddings`), rebuilding
+   * moved FTS5 rows, and removing the source project entry.
+   */
+  mergeProject(fromProjectId: string, toProjectId: string): MergeProjectResult {
+    const fromId = fromProjectId.trim()
+    const toId = toProjectId.trim()
+    if (
+      fromId.length === 0
+      || toId.length === 0
+      || fromId === GLOBAL_PROJECT_ID
+      || toId === GLOBAL_PROJECT_ID
+    ) {
+      throw new Error(`Cannot merge reserved or empty project ids ("${fromProjectId}" -> "${toProjectId}")`)
+    }
+    if (fromId === toId) {
+      return {
+        fromProjectId: fromId,
+        toProjectId: toId,
+        merged: false,
+        memoriesMoved: 0,
+        memoriesDeduplicated: 0,
+        episodesMoved: 0,
+        notesMoved: 0,
+        highlightsMoved: 0,
+        sessionsMoved: 0,
+        turnsMoved: 0,
+      }
+    }
+
+    return this.storage.transaction(() => {
+      const fromProj = this.getProject(fromId)
+      if (!fromProj) {
+        return {
+          fromProjectId: fromId,
+          toProjectId: toId,
+          merged: false,
+          memoriesMoved: 0,
+          memoriesDeduplicated: 0,
+          episodesMoved: 0,
+          notesMoved: 0,
+          highlightsMoved: 0,
+          sessionsMoved: 0,
+          turnsMoved: 0,
+        }
+      }
+
+      const toProj = this.getProject(toId)
+      const now = Date.now()
+      if (!toProj) {
+        this.upsertProject(toId, fromProj.displayName, fromProj.canonicalRoot)
+      }
+
+      // 1. Move or deduplicate memories & keep memory_fts synchronized
+      const srcMemories = this.storage.db
+        .prepare(
+          `SELECT id, category, content_hash, search_tokens, importance, status, retrieval_count, pinned
+           FROM memories WHERE project_id = ?`,
+        )
+        .all(fromId) as {
+        id: number
+        category: string
+        content_hash: string
+        search_tokens: string
+        importance: number
+        status: string
+        retrieval_count: number
+        pinned: number
+      }[]
+
+      const findActiveDup = this.storage.db.prepare(
+        `SELECT id, importance, retrieval_count, pinned
+         FROM memories
+         WHERE project_id = ? AND category = ? AND content_hash = ? AND status = 'active'
+         LIMIT 1`,
+      )
+      const mergeDupTarget = this.storage.db.prepare(
+        `UPDATE memories
+         SET importance = ?, pinned = ?, retrieval_count = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      const deleteMem = this.storage.db.prepare('DELETE FROM memories WHERE id = ?')
+      const moveMem = this.storage.db.prepare('UPDATE memories SET project_id = ? WHERE id = ?')
+      const delMemFts = this.storage.db.prepare('DELETE FROM memory_fts WHERE rowid = ?')
+      const insMemFts = this.storage.db.prepare(
+        'INSERT INTO memory_fts (rowid, search_tokens, category, project_id) VALUES (?, ?, ?, ?)',
+      )
+      const delEmbed = this.storage.db.prepare(
+        'DELETE FROM memory_embeddings WHERE target_kind = ? AND target_id = ?',
+      )
+      const delVecJob = this.storage.db.prepare(
+        'DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?',
+      )
+
+      let memoriesMoved = 0
+      let memoriesDeduplicated = 0
+
+      for (const mem of srcMemories) {
+        if (mem.status === 'active') {
+          const dup = findActiveDup.get(toId, mem.category, mem.content_hash) as
+            | { id: number; importance: number; retrieval_count: number; pinned: number }
+            | undefined
+          if (dup) {
+            mergeDupTarget.run(
+              Math.max(Number(dup.importance), Number(mem.importance)),
+              Math.max(Number(dup.pinned), Number(mem.pinned)),
+              Number(dup.retrieval_count) + Number(mem.retrieval_count),
+              now,
+              dup.id,
+            )
+            delMemFts.run(mem.id)
+            delEmbed.run('memory', mem.id)
+            delVecJob.run('memory', mem.id)
+            deleteMem.run(mem.id)
+            memoriesDeduplicated += 1
+            continue
+          }
+        }
+
+        moveMem.run(toId, mem.id)
+        delMemFts.run(mem.id)
+        if (mem.status === 'active') {
+          insMemFts.run(mem.id, mem.search_tokens, mem.category, toId)
+        }
+        memoriesMoved += 1
+      }
+
+      // 2. Move episodes & re-tag episode_fts
+      const srcEpisodes = this.storage.db
+        .prepare('SELECT id, search_tokens FROM session_episodes WHERE project_id = ?')
+        .all(fromId) as { id: number; search_tokens: string }[]
+      const moveEp = this.storage.db.prepare('UPDATE session_episodes SET project_id = ? WHERE id = ?')
+      const delEpFts = this.storage.db.prepare('DELETE FROM episode_fts WHERE rowid = ?')
+      const insEpFts = this.storage.db.prepare(
+        'INSERT INTO episode_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)',
+      )
+      for (const ep of srcEpisodes) {
+        moveEp.run(toId, ep.id)
+        delEpFts.run(ep.id)
+        insEpFts.run(ep.id, ep.search_tokens, toId)
+      }
+
+      // 3. Move notes & re-tag note_fts
+      const srcNotes = this.storage.db
+        .prepare('SELECT id, status, search_tokens FROM notes WHERE project_id = ?')
+        .all(fromId) as { id: number; status: string; search_tokens: string }[]
+      const moveNote = this.storage.db.prepare('UPDATE notes SET project_id = ? WHERE id = ?')
+      const delNoteFts = this.storage.db.prepare('DELETE FROM note_fts WHERE rowid = ?')
+      const insNoteFts = this.storage.db.prepare(
+        'INSERT INTO note_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)',
+      )
+      for (const note of srcNotes) {
+        moveNote.run(toId, note.id)
+        delNoteFts.run(note.id)
+        if (note.status !== 'dismissed') {
+          insNoteFts.run(note.id, note.search_tokens, toId)
+        }
+      }
+
+      // 4. Move session highlights & re-tag session_highlights_fts
+      const srcHighlights = this.storage.db
+        .prepare('SELECT id, search_tokens FROM session_highlights WHERE project_id = ?')
+        .all(fromId) as { id: number; search_tokens: string }[]
+      const moveHl = this.storage.db.prepare('UPDATE session_highlights SET project_id = ? WHERE id = ?')
+      const delHlFts = this.storage.db.prepare('DELETE FROM session_highlights_fts WHERE rowid = ?')
+      const insHlFts = this.storage.db.prepare(
+        'INSERT INTO session_highlights_fts (rowid, search_tokens, project_id) VALUES (?, ?, ?)',
+      )
+      for (const hl of srcHighlights) {
+        moveHl.run(toId, hl.id)
+        delHlFts.run(hl.id)
+        insHlFts.run(hl.id, hl.search_tokens, toId)
+      }
+
+      // Defensive sweep for any lingering FTS rows referencing fromId
+      this.storage.db.prepare('DELETE FROM memory_fts WHERE project_id = ?').run(fromId)
+      this.storage.db.prepare('DELETE FROM episode_fts WHERE project_id = ?').run(fromId)
+      this.storage.db.prepare('DELETE FROM note_fts WHERE project_id = ?').run(fromId)
+      this.storage.db.prepare('DELETE FROM session_highlights_fts WHERE project_id = ?').run(fromId)
+
+      // 5. Move remaining project-scoped telemetry, queue, Dreamer, and workspace links
+      this.storage.db
+        .prepare('UPDATE memory_mutation_log SET project_id = ? WHERE project_id = ?')
+        .run(toId, fromId)
+      const sessionsMoved = Number(
+        this.storage.db
+          .prepare('UPDATE session_memory_state SET project_id = ? WHERE project_id = ?')
+          .run(toId, fromId).changes,
+      )
+      const turnsMoved = Number(
+        this.storage.db
+          .prepare('UPDATE turn_queue SET project_id = ? WHERE project_id = ?')
+          .run(toId, fromId).changes,
+      )
+      this.storage.db
+        .prepare('UPDATE dream_runs SET project_id = ? WHERE project_id = ?')
+        .run(toId, fromId)
+      this.storage.db
+        .prepare(
+          `INSERT OR IGNORE INTO dream_task_schedule
+             (project_id, task_name, last_run_at, next_due_at, consecutive_failures, last_status, last_error, updated_at)
+           SELECT ?, task_name, last_run_at, next_due_at, consecutive_failures, last_status, last_error, updated_at
+           FROM dream_task_schedule WHERE project_id = ?`,
+        )
+        .run(toId, fromId)
+      this.storage.db.prepare('DELETE FROM dream_task_schedule WHERE project_id = ?').run(fromId)
+      this.storage.db
+        .prepare(
+          `INSERT OR IGNORE INTO workspace_members (workspace_id, project_id, added_at)
+           SELECT workspace_id, ?, added_at FROM workspace_members WHERE project_id = ?`,
+        )
+        .run(toId, fromId)
+      this.storage.db.prepare('DELETE FROM workspace_members WHERE project_id = ?').run(fromId)
+
+      const mergedLastActive = Math.max(now, fromProj.lastActiveAt, toProj?.lastActiveAt ?? 0)
+      this.storage.db
+        .prepare(
+          `UPDATE projects
+           SET last_active_at = ?,
+               canonical_root = CASE WHEN canonical_root = '' THEN ? ELSE canonical_root END,
+               display_name = CASE WHEN display_name = '' THEN ? ELSE display_name END
+           WHERE project_id = ?`,
+        )
+        .run(mergedLastActive, fromProj.canonicalRoot, fromProj.displayName, toId)
+      this.storage.db.prepare('DELETE FROM projects WHERE project_id = ?').run(fromId)
+
+      return {
+        fromProjectId: fromId,
+        toProjectId: toId,
+        merged: true,
+        memoriesMoved,
+        memoriesDeduplicated,
+        episodesMoved: srcEpisodes.length,
+        notesMoved: srcNotes.length,
+        highlightsMoved: srcHighlights.length,
+        sessionsMoved,
+        turnsMoved,
       }
     })
   }
@@ -1665,10 +1928,20 @@ export class MemoryEngine {
 
   async search(req: UnifiedSearchRequest, signal?: AbortSignal): Promise<UnifiedSearchResponse> {
     const cfg = this.getConfig()
-    const injected = req.sessionId
-      ? new Set(this.getSessionState(req.sessionId)?.injectedMemoryIds ?? [])
-      : new Set<number>()
-    return this.searchEngine.search(req, cfg, injected, signal)
+    const sessState = req.sessionId ? this.getSessionState(req.sessionId) : null
+    const injected = new Set(sessState?.injectedMemoryIds ?? [])
+    const sessionVisibleSinceMs =
+      req.sessionVisibleSinceMs !== undefined
+        ? req.sessionVisibleSinceMs
+        : sessState && sessState.reanchorCount > 0 && sessState.baselineInjectedAt !== null
+          ? sessState.baselineInjectedAt
+          : undefined
+    return this.searchEngine.search(
+      sessionVisibleSinceMs !== undefined ? { ...req, sessionVisibleSinceMs } : req,
+      cfg,
+      injected,
+      signal,
+    )
   }
 
   // ── Episodes, Notes, Highlights & User Observations ─────────────────────────
@@ -2020,6 +2293,7 @@ export class MemoryEngine {
       baselineMaxMutationId?: number
       baselineProfileVersion?: number
       injectedMemoryIds?: readonly number[]
+      hintedKeys?: readonly string[]
       lastCompactionSeq?: number
       lastExtractedSeq?: number
       lastUserInputHash?: string | null
@@ -2040,6 +2314,8 @@ export class MemoryEngine {
       const nextMaxMut = patch.baselineMaxMutationId ?? current.baselineMaxMutationId
       const nextProfVer = patch.baselineProfileVersion ?? current.baselineProfileVersion
       const nextInjected = patch.injectedMemoryIds ?? current.injectedMemoryIds
+      const nextHintedRaw = patch.hintedKeys ?? current.hintedKeys
+      const nextHinted = nextHintedRaw.length > 200 ? nextHintedRaw.slice(-200) : nextHintedRaw
       const nextCompSeq = patch.lastCompactionSeq ?? current.lastCompactionSeq
       const nextExtSeq = patch.lastExtractedSeq ?? current.lastExtractedSeq
       const nextUserHash = patch.lastUserInputHash !== undefined ? patch.lastUserInputHash : current.lastUserInputHash
@@ -2057,6 +2333,7 @@ export class MemoryEngine {
                baseline_max_mutation_id = ?,
                baseline_profile_version = ?,
                injected_memory_ids_json = ?,
+               hinted_keys_json = ?,
                last_compaction_seq = ?,
                last_extracted_seq = ?,
                last_user_input_hash = ?,
@@ -2078,6 +2355,7 @@ export class MemoryEngine {
           nextMaxMut,
           nextProfVer,
           JSON.stringify(nextInjected),
+          JSON.stringify(nextHinted),
           nextCompSeq,
           nextExtSeq,
           nextUserHash,
@@ -2649,6 +2927,7 @@ interface SessionStateRow {
   baseline_max_mutation_id: number
   baseline_profile_version: number
   injected_memory_ids_json: string
+  hinted_keys_json?: string
   last_compaction_seq: number
   last_extracted_seq: number
   last_user_input_hash: string | null
@@ -2793,6 +3072,7 @@ function mapSessionStateRow(row: SessionStateRow): SessionTelemetryState {
     baselineMaxMutationId: row.baseline_max_mutation_id,
     baselineProfileVersion: row.baseline_profile_version,
     injectedMemoryIds: safeParseNumberArray(row.injected_memory_ids_json),
+    hintedKeys: safeParseStringArray(row.hinted_keys_json ?? '[]'),
     lastCompactionSeq: row.last_compaction_seq,
     lastExtractedSeq: row.last_extracted_seq,
     lastUserInputHash: row.last_user_input_hash ?? null,

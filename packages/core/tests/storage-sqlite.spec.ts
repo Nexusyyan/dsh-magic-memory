@@ -318,6 +318,94 @@ describe('ProjectIdentityResolver (cross-platform paths & Git worktrees)', () =>
     expect(idWt.projectId).toBe(idMain.projectId)
     expect(realpathSync(idMain.canonicalRoot)).toBe(realpathSync(repoDir))
   })
+
+  it('auto-reconciles split git project IDs after root-commit history rewrite and supports atomic mergeProject()', async () => {
+    const root = makeTempDir('dmm-git-rewrite-')
+    const repoDir = join(root, 'demo-app')
+    const dbPath = join(root, 'memory.db')
+    mkdirSync(repoDir, { recursive: true })
+
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: repoDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
+    writeFileSync(join(repoDir, 'README.md'), '# v1\n')
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: repoDir, stdio: 'ignore' })
+
+    const engine = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    try {
+      const firstProj = await engine.resolveAndRegisterProject(repoDir)
+      const memA = engine.writeMemory({
+        projectId: firstProj.projectId,
+        category: 'PROJECT_RULES',
+        content: 'Preserve zero-downtime hot reload for demo-app router.',
+        importance: 90,
+        pinned: true,
+      }).memory
+      engine.recordEpisode({
+        sessionId: 'sess-before-rewrite',
+        projectId: firstProj.projectId,
+        startSeq: 0,
+        endSeq: 2,
+        importance: 80,
+        title: 'Configured demo-app router hot reload',
+        summary: 'Verified atomic reload of demo-app router rules.',
+      })
+
+      // Simulate history rewrite creating a brand-new orphan root commit at the same canonicalRoot
+      execFileSync('git', ['checkout', '--orphan', 'clean-main'], { cwd: repoDir, stdio: 'ignore' })
+      writeFileSync(join(repoDir, 'README.md'), '# v1 clean\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'rewritten clean root'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['branch', '-M', 'clean-main', 'main'], { cwd: repoDir, stdio: 'ignore' })
+
+      // Fresh engine resolves the rewritten repo and auto-migrates old project into the new git:<hash>
+      const engine2 = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+      try {
+        const rewrittenProj = await engine2.resolveAndRegisterProject(repoDir)
+        expect(rewrittenProj.projectId).not.toBe(firstProj.projectId)
+        expect(engine2.getProject(firstProj.projectId)).toBeNull()
+
+        const migratedMems = engine2.listMemories({ projectId: rewrittenProj.projectId })
+        expect(migratedMems.map(m => m.id)).toContain(memA.id)
+        expect(engine2.listEpisodes(rewrittenProj.projectId)).toHaveLength(1)
+
+        // FTS5 search works immediately under the new project ID
+        const searchRes = await engine2.search({
+          query: 'zero-downtime hot reload',
+          projectId: rewrittenProj.projectId,
+          sources: ['memory', 'episode'],
+        })
+        expect(searchRes.hits.some(h => h.source === 'memory' && h.id === memA.id)).toBe(true)
+
+        // Explicit mergeProject deduplicates exact active duplicates and passes runDoctor()
+        engine2.upsertProject('git:legacy0000000000', 'demo-app', rewrittenProj.canonicalRoot)
+        engine2.writeMemory({
+          projectId: 'git:legacy0000000000',
+          category: 'PROJECT_RULES',
+          content: 'Preserve zero-downtime hot reload for demo-app router.',
+          importance: 95,
+          pinned: true,
+        })
+        engine2.writeMemory({
+          projectId: 'git:legacy0000000000',
+          category: 'CONFIG_VALUES',
+          content: 'Unique legacy port 19456 for demo-app.',
+          importance: 75,
+        })
+        const mergeRes = engine2.mergeProject('git:legacy0000000000', rewrittenProj.projectId)
+        expect(mergeRes.merged).toBe(true)
+        expect(mergeRes.memoriesDeduplicated).toBe(1)
+        expect(mergeRes.memoriesMoved).toBe(1)
+        expect(engine2.getProject('git:legacy0000000000')).toBeNull()
+        expect(engine2.runDoctor().ok).toBe(true)
+      } finally {
+        engine2.dispose()
+      }
+    } finally {
+      engine.dispose()
+    }
+  })
 })
 
 describe('LeaseManager (multi-process contention, dead-PID takeover, guarded writes)', () => {

@@ -217,6 +217,8 @@ export interface UnifiedSearchRequest {
   readonly to?: string
   readonly limit?: number
   readonly includeVisible?: boolean
+  readonly excludeKeys?: readonly string[]
+  readonly sessionVisibleSinceMs?: number
   readonly recordRetrieval?: boolean
 }
 
@@ -259,6 +261,7 @@ export interface SessionTelemetryState {
   readonly baselineMaxMutationId: number
   readonly baselineProfileVersion: number
   readonly injectedMemoryIds: readonly number[]
+  readonly hintedKeys: readonly string[]
   readonly lastCompactionSeq: number
   readonly lastExtractedSeq: number
   readonly lastUserInputHash: string | null
@@ -269,6 +272,19 @@ export interface SessionTelemetryState {
   readonly reanchorCount: number
   readonly autoSearchHits: number
   readonly updatedAt: number
+}
+
+export interface MergeProjectResult {
+  readonly fromProjectId: string
+  readonly toProjectId: string
+  readonly merged: boolean
+  readonly memoriesMoved: number
+  readonly memoriesDeduplicated: number
+  readonly episodesMoved: number
+  readonly notesMoved: number
+  readonly highlightsMoved: number
+  readonly sessionsMoved: number
+  readonly turnsMoved: number
 }
 
 // ── Calm-Memory Turn Queue & WAL Snapshots ───────────────────────────────────

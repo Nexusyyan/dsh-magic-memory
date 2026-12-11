@@ -55,6 +55,48 @@ const BASELINE_FOOTER =
 const GLOBAL_ONLY_BASELINE_FOOTER =
   '<!-- No active workspace detected (global-only mode): only global user profile is preloaded. Call `ctx_search` with `all_projects: true` (or `project_id: "*"`) to search memories/episodes across all projects, or pass `cwd` for a specific workspace; use `project_id: "__global__"` and `scope: "global"` when writing cross-session user preferences. -->'
 
+const CONTAINER_DIR_BASELINE_FOOTER =
+  '<!-- Multi-repo container workspace detected: project-scoped memories are omitted to avoid cross-repo bleed. Call `ctx_search` with `all_projects: true` (or `project_id: "*"`), or pass `cwd` for a specific child repository, to retrieve project memories and episodes. -->'
+
+const MAX_AUTO_SEARCH_QUERY_CHARS = 500
+const LEADING_SLASH_CMD_RE = /^\/[a-z][a-z0-9_-]{0,24}\s+/i
+const QUOTE_MENTION_RE = /@\[Quote\]/gi
+const CONVERSATION_MENTION_RE = /@\[conversation:"([^"]+)"\]/gi
+const GENERIC_MENTION_RE = /@\[(?:file|item):[^\]]+\]/gi
+const SHELL_PROMPT_PREFIX_RE =
+  /^(?:[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n\r]{0,80}?[~$#>]\s+|PS\s+[A-Za-z]:\\[^\n\r>]*>\s+|~\/[^\n\r]{0,80}?\u276f\s+|[A-Za-z]:\\Users\\[^\n\r>]*>\s+)/i
+const GENERIC_POSIX_PATH_RE =
+  /['"]?(?:\/Users\/[^/\s'"]+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^\s'"]+|\/private\/tmp\/[^\s'"]+)['"]?/gi
+const GENERIC_WIN_PATH_RE =
+  /['"]?[A-Za-z]:\\Users\\[^\\\s'"]+\\(?:Downloads|Desktop|Documents|AppData|\.gemini)\\[^\s'"]+['"]?/gi
+
+/**
+ * Strip UI mention tags, shell prompt prefixes, and generic local temp/download file paths
+ * before running PreInvocation Auto-Search so raw paths or terminal paste dumps do not trigger
+ * low-signal false-positive hints.
+ */
+export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
+  let text = rawPrompt.trim()
+  if (text.length === 0) return ''
+
+  text = text
+    .replace(QUOTE_MENTION_RE, ' ')
+    .replace(CONVERSATION_MENTION_RE, ' $1 ')
+    .replace(GENERIC_MENTION_RE, ' ')
+    .replace(GENERIC_POSIX_PATH_RE, ' ')
+    .replace(GENERIC_WIN_PATH_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  text = text.replace(SHELL_PROMPT_PREFIX_RE, '').trim()
+  text = text.replace(LEADING_SLASH_CMD_RE, '').trim()
+
+  if (text.length > MAX_AUTO_SEARCH_QUERY_CHARS) {
+    text = text.slice(0, MAX_AUTO_SEARCH_QUERY_CHARS).trimEnd()
+  }
+  return text
+}
+
 export const STATIC_MEMORY_SYSTEM_PROMPT = [
   '## Cross-Session Magic Memory',
   'You have durable cross-session memory backed by `ctx_memory`, `ctx_search`, and `ctx_note`:',
@@ -233,10 +275,13 @@ export function renderBaselinePayload(params: {
   readonly baselineBudgetTokens: number
   readonly selectionPolicy?: BaselineSelectionPolicy
   readonly globalOnly?: boolean
+  readonly containerDir?: boolean
 }): RenderedBaselinePayload | null {
   const sections: PromptSection[] = []
   const includedIds: number[] = []
   const globalOnly = params.globalOnly === true
+  const containerDir = params.containerDir === true && !globalOnly
+  const skipProjectSection = globalOnly || containerDir
   const policy: Required<BaselineSelectionPolicy> = {
     ...DEFAULT_BASELINE_SELECTION_POLICY,
     ...(params.selectionPolicy ?? {}),
@@ -255,7 +300,7 @@ export function renderBaselinePayload(params: {
     includedIds.push(...profileRendered.includedIds)
   }
 
-  if (!globalOnly) {
+  if (!skipProjectSection) {
     const combinedProject = selectBaselineProjectMemories(
       [...params.projectMemories, ...params.workspaceMemories],
       policy,
@@ -285,10 +330,16 @@ export function renderBaselinePayload(params: {
 
   if (sections.length === 0) return null
 
+  const footer = globalOnly
+    ? GLOBAL_ONLY_BASELINE_FOOTER
+    : containerDir
+      ? CONTAINER_DIR_BASELINE_FOOTER
+      : BASELINE_FOOTER
+
   const text = [
     '<magic-memory-baseline>',
     ...sections.map(s => s.text),
-    globalOnly ? GLOBAL_ONLY_BASELINE_FOOTER : BASELINE_FOOTER,
+    footer,
     '</magic-memory-baseline>',
   ].join('\n\n')
 

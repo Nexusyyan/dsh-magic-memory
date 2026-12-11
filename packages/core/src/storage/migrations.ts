@@ -342,6 +342,7 @@ function applyV3Migration(db: DatabaseSync): void {
   addColumnIfMissing(db, 'session_memory_state', 'source_harness', "TEXT NOT NULL DEFAULT 'dsh'")
   addColumnIfMissing(db, 'session_memory_state', 'last_user_input_hash', 'TEXT')
   addColumnIfMissing(db, 'session_memory_state', 'last_transcript_line', 'INTEGER NOT NULL DEFAULT 0')
+  addColumnIfMissing(db, 'session_memory_state', 'hinted_keys_json', "TEXT NOT NULL DEFAULT '[]'")
   db.exec(V3_NEW_TABLES_SQL)
 }
 
@@ -366,6 +367,21 @@ export function ensureSchema(db: DatabaseSync): number {
     throw new SchemaFenceError(current, LATEST_SUPPORTED_VERSION)
   }
   if (current === LATEST_SUPPORTED_VERSION) {
+    if (hasColumn(db, 'session_memory_state', 'hinted_keys_json')) {
+      return current
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      addColumnIfMissing(db, 'session_memory_state', 'hinted_keys_json', "TEXT NOT NULL DEFAULT '[]'")
+      db.exec('COMMIT')
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // Ignore rollback errors if connection already rolled back
+      }
+      throw err
+    }
     return current
   }
 

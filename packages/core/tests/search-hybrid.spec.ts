@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
+import { sanitizeAutoSearchPrompt } from '../src/prompt/builder.js'
 import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID } from '../src/shared/types.js'
 import {
   resolveGeminiEmbedEndpoint,
@@ -818,5 +819,123 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     })
     expect(suppressedCross.hits.some(h => h.id === globalMem.id)).toBe(false)
     expect(suppressedCross.suppressedCount).toBe(1)
+  })
+
+  it('suppresses same-session self-echo memories/episodes and excludeKeys while allowing post-compaction or includeVisible recall', async () => {
+    const engine = createTestEngine()
+    const pid = 'proj-echo'
+    engine.upsertProject(pid, 'EchoProj', '/echo')
+
+    const priorMem = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Quantum telemetry router uses ring buffer size 4096 in prior session.',
+      importance: 85,
+      sourceSessionId: 'sess-old',
+    }).memory
+    const sameMem = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Quantum telemetry router buffer audit discovered live spike in current session.',
+      importance: 90,
+      sourceSessionId: 'sess-live',
+    }).memory
+    const priorEp = engine.recordEpisode({
+      sessionId: 'sess-old',
+      projectId: pid,
+      startSeq: 0,
+      endSeq: 2,
+      importance: 80,
+      title: 'Prior quantum telemetry router tuning',
+      summary: 'Tuned quantum telemetry router ring buffer defaults.',
+    })
+    const sameEp = engine.recordEpisode({
+      sessionId: 'sess-live',
+      projectId: pid,
+      startSeq: 0,
+      endSeq: 2,
+      importance: 90,
+      title: 'Live quantum telemetry router audit',
+      summary: 'Audited quantum telemetry router in current session.',
+    })
+
+    // 1. Normal session suppresses same-session memory & episode self-echoes
+    const res = await engine.search({
+      query: 'quantum telemetry router',
+      projectId: pid,
+      sessionId: 'sess-live',
+      sources: ['memory', 'episode'],
+      includeVisible: false,
+      limit: 10,
+    })
+    expect(res.hits.some(h => h.source === 'memory' && h.id === sameMem.id)).toBe(false)
+    expect(res.hits.some(h => h.source === 'episode' && h.id === sameEp.id)).toBe(false)
+    expect(res.hits.some(h => h.source === 'memory' && h.id === priorMem.id)).toBe(true)
+    expect(res.hits.some(h => h.source === 'episode' && h.id === priorEp.id)).toBe(true)
+    expect(res.suppressedCount).toBe(2)
+
+    // 2. excludeKeys suppresses previously hinted items without blocking normal ctx_search
+    const dedupRes = await engine.search({
+      query: 'quantum telemetry router',
+      projectId: pid,
+      sessionId: 'sess-live',
+      sources: ['memory', 'episode'],
+      includeVisible: false,
+      excludeKeys: [`memory:${priorMem.id}`, `episode:${priorEp.id}`],
+      limit: 10,
+    })
+    expect(dedupRes.hits).toHaveLength(0)
+    expect(dedupRes.suppressedCount).toBe(4)
+
+    // 3. Post-compaction (sessionVisibleSinceMs in the future) re-enables pre-compaction same-session records
+    const postCompactionRes = await engine.search({
+      query: 'quantum telemetry router',
+      projectId: pid,
+      sessionId: 'sess-live',
+      sources: ['memory', 'episode'],
+      includeVisible: false,
+      sessionVisibleSinceMs: Date.now() + 60_000,
+      limit: 10,
+    })
+    expect(postCompactionRes.hits.some(h => h.source === 'memory' && h.id === sameMem.id)).toBe(true)
+    expect(postCompactionRes.hits.some(h => h.source === 'episode' && h.id === sameEp.id)).toBe(true)
+
+    // 4. Explicit includeVisible: true returns same-session and excluded keys
+    const visibleRes = await engine.search({
+      query: 'quantum telemetry router',
+      projectId: pid,
+      sessionId: 'sess-live',
+      sources: ['memory', 'episode'],
+      includeVisible: true,
+      excludeKeys: [`memory:${priorMem.id}`],
+      limit: 10,
+    })
+    expect(visibleRes.hits.some(h => h.source === 'memory' && h.id === sameMem.id)).toBe(true)
+    expect(visibleRes.hits.some(h => h.source === 'memory' && h.id === priorMem.id)).toBe(true)
+  })
+
+  it('sanitizes local download paths, UI mentions, shell prompts, and long dumps for Auto-Search', () => {
+    expect(sanitizeAutoSearchPrompt('/Users/demo/Downloads/proxy-2026-12-08-130836.db')).toBe('')
+    expect(
+      sanitizeAutoSearchPrompt(
+        '/Users/demo/Downloads/incident-flow.jpg /plan Build an alert bot for incident milestones',
+      ),
+    ).toBe('Build an alert bot for incident milestones')
+    expect(
+      sanitizeAutoSearchPrompt(
+        '@[Quote] @[conversation:"Memory Usage Audit"] Why is AppShell memory footprint high?',
+      ),
+    ).toBe('Memory Usage Audit Why is AppShell memory footprint high?')
+    expect(
+      sanitizeAutoSearchPrompt(
+        'user@HOST-01 ~ python C:\\Users\\Admin\\.gemini\\antigravity\\brain\\abc\\scratch\\trace.py burst',
+      ),
+    ).toBe('python burst')
+    // Non-home domain paths (e.g., D:\MediaLab\...) are preserved for domain recall
+    expect(
+      sanitizeAutoSearchPrompt('Render D:\\MediaLab\\RenderEngine\\output\\scene\\sample.png with Blender'),
+    ).toContain('D:\\MediaLab\\RenderEngine\\output\\scene\\sample.png')
+    // Long pasted outputs are capped to <= 500 chars
+    expect(sanitizeAutoSearchPrompt(`Inspect error ${'x'.repeat(1200)}`).length).toBeLessThanOrEqual(500)
   })
 })

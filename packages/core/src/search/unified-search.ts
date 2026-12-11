@@ -209,6 +209,7 @@ export class UnifiedSearchEngine {
 
     const candidates: UnifiedSearchHit[] = []
     let suppressedCount = 0
+    const excludeKeySet = new Set<string>(req.excludeKeys ?? [])
 
     if (sources.has('memory')) {
       const memRes = this.searchMemories(
@@ -224,6 +225,7 @@ export class UnifiedSearchEngine {
         fromMs,
         toMs,
         injectedMemoryIds,
+        excludeKeySet,
         now,
       )
       candidates.push(...memRes.hits)
@@ -231,39 +233,41 @@ export class UnifiedSearchEngine {
     }
 
     if (sources.has('episode')) {
-      candidates.push(
-        ...this.searchEpisodes(
-          req,
-          searchAllProjects,
-          projectNames,
-          ftsExpr,
-          queryTermCount,
-          queryVector,
-          epVecMap,
-          vectorCalibration,
-          fromMs,
-          toMs,
-          now,
-        ),
+      const epRes = this.searchEpisodes(
+        req,
+        searchAllProjects,
+        projectNames,
+        ftsExpr,
+        queryTermCount,
+        queryVector,
+        epVecMap,
+        vectorCalibration,
+        fromMs,
+        toMs,
+        excludeKeySet,
+        now,
       )
+      candidates.push(...epRes.hits)
+      suppressedCount += epRes.suppressed
     }
 
     if (sources.has('note')) {
-      candidates.push(
-        ...this.searchNotes(
-          req,
-          searchAllProjects,
-          projectNames,
-          ftsExpr,
-          queryTermCount,
-          queryVector,
-          noteVecMap,
-          vectorCalibration,
-          fromMs,
-          toMs,
-          now,
-        ),
+      const noteRes = this.searchNotes(
+        req,
+        searchAllProjects,
+        projectNames,
+        ftsExpr,
+        queryTermCount,
+        queryVector,
+        noteVecMap,
+        vectorCalibration,
+        fromMs,
+        toMs,
+        excludeKeySet,
+        now,
       )
+      candidates.push(...noteRes.hits)
+      suppressedCount += noteRes.suppressed
     }
 
     if (sources.has('session')) {
@@ -368,6 +372,7 @@ export class UnifiedSearchEngine {
     fromMs: number | null,
     toMs: number | null,
     injectedMemoryIds: ReadonlySet<number>,
+    excludeKeySet: ReadonlySet<string>,
     now: number,
   ): { hits: UnifiedSearchHit[]; suppressed: number } {
     const siblings = searchAllProjects
@@ -399,7 +404,7 @@ export class UnifiedSearchEngine {
     if (req.query.trim().length === 0) {
       rows = this.storage.db
         .prepare(
-          `SELECT id, project_id, category, content, importance, scope, source_harness, verification_state, shareable, expires_at, created_at, updated_at
+          `SELECT id, project_id, category, content, importance, scope, source_session_id, source_harness, verification_state, shareable, expires_at, created_at, updated_at
            FROM memories
            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)
            ORDER BY pinned DESC, importance DESC, updated_at DESC
@@ -409,7 +414,7 @@ export class UnifiedSearchEngine {
     } else if (candidateIds.size === 0) {
       rows = this.storage.db
         .prepare(
-          `SELECT id, project_id, category, content, importance, scope, source_harness, verification_state, shareable, expires_at, created_at, updated_at
+          `SELECT id, project_id, category, content, importance, scope, source_session_id, source_harness, verification_state, shareable, expires_at, created_at, updated_at
            FROM memories
            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)
            ORDER BY importance DESC, updated_at DESC
@@ -421,7 +426,7 @@ export class UnifiedSearchEngine {
       const placeholders = ids.map(() => '?').join(', ')
       rows = this.storage.db
         .prepare(
-          `SELECT id, project_id, category, content, importance, scope, source_harness, verification_state, shareable, expires_at, created_at, updated_at
+          `SELECT id, project_id, category, content, importance, scope, source_session_id, source_harness, verification_state, shareable, expires_at, created_at, updated_at
            FROM memories
            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND id IN (${placeholders})`,
         )
@@ -445,9 +450,19 @@ export class UnifiedSearchEngine {
       if (fromMs !== null && row.updated_at < fromMs) continue
       if (toMs !== null && row.updated_at > toMs) continue
 
-      if (req.includeVisible !== true && injectedMemoryIds.has(row.id)) {
-        suppressed += 1
-        continue
+      if (req.includeVisible !== true) {
+        if (injectedMemoryIds.has(row.id) || excludeKeySet.has(`memory:${row.id}`)) {
+          suppressed += 1
+          continue
+        }
+        if (
+          req.sessionId
+          && row.source_session_id === req.sessionId
+          && (req.sessionVisibleSinceMs === undefined || row.created_at >= req.sessionVisibleSinceMs)
+        ) {
+          suppressed += 1
+          continue
+        }
       }
 
       const bm25Score = bm25ById.get(row.id) ?? 0
@@ -505,8 +520,9 @@ export class UnifiedSearchEngine {
     calibration: VectorCalibration | null,
     fromMs: number | null,
     toMs: number | null,
+    excludeKeySet: ReadonlySet<string>,
     now: number,
-  ): UnifiedSearchHit[] {
+  ): { hits: UnifiedSearchHit[]; suppressed: number } {
     const bm25ById = new Map<number, number>()
     if (ftsExpr !== null) {
       const ftsRows = (
@@ -581,9 +597,24 @@ export class UnifiedSearchEngine {
     }
 
     const hits: UnifiedSearchHit[] = []
+    let suppressed = 0
     for (const row of rows) {
       if (fromMs !== null && row.created_at < fromMs) continue
       if (toMs !== null && row.created_at > toMs) continue
+      if (req.includeVisible !== true) {
+        if (excludeKeySet.has(`episode:${row.id}`)) {
+          suppressed += 1
+          continue
+        }
+        if (
+          req.sessionId
+          && row.session_id === req.sessionId
+          && (req.sessionVisibleSinceMs === undefined || row.created_at >= req.sessionVisibleSinceMs)
+        ) {
+          suppressed += 1
+          continue
+        }
+      }
       const fullText = `${row.title}\n${row.summary}`
       const bm25Score = bm25ById.get(row.id) ?? 0
       const lexicalScore = req.query.trim().length > 0 ? queryLexicalOverlap(req.query, fullText) : 0.45
@@ -621,7 +652,7 @@ export class UnifiedSearchEngine {
         updatedAt: row.created_at,
       })
     }
-    return hits
+    return { hits, suppressed }
   }
 
   private searchNotes(
@@ -635,8 +666,9 @@ export class UnifiedSearchEngine {
     calibration: VectorCalibration | null,
     fromMs: number | null,
     toMs: number | null,
+    excludeKeySet: ReadonlySet<string>,
     now: number,
-  ): UnifiedSearchHit[] {
+  ): { hits: UnifiedSearchHit[]; suppressed: number } {
     const bm25ById = new Map<number, number>()
     if (ftsExpr !== null) {
       const ftsRows = (
@@ -688,9 +720,14 @@ export class UnifiedSearchEngine {
     ) as unknown as NoteRowRaw[]
 
     const hits: UnifiedSearchHit[] = []
+    let suppressed = 0
     for (const row of rows) {
       if (fromMs !== null && row.updated_at < fromMs) continue
       if (toMs !== null && row.updated_at > toMs) continue
+      if (req.includeVisible !== true && excludeKeySet.has(`note:${row.id}`)) {
+        suppressed += 1
+        continue
+      }
       const fullText = `${row.title}\n${row.content}`
       const bm25Score = bm25ById.get(row.id) ?? 0
       const lexicalScore = req.query.trim().length > 0 ? queryLexicalOverlap(req.query, fullText) : 0.45
@@ -724,7 +761,7 @@ export class UnifiedSearchEngine {
         updatedAt: row.updated_at,
       })
     }
-    return hits
+    return { hits, suppressed }
   }
 
   private searchSessionHighlights(
@@ -825,6 +862,7 @@ interface MemoryRowRaw {
   content: string
   importance: number
   scope: string
+  source_session_id: string | null
   source_harness: string
   verification_state: string
   shareable: number
