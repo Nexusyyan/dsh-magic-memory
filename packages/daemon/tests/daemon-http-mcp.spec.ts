@@ -1148,4 +1148,51 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect(dshDry.dryRun).toBe(true)
     expect(existsSync(join(dir, 'dsh-profile', 'package.json'))).toBe(false)
   })
+
+  it('supports CLI project list and project merge commands end-to-end', async () => {
+    const dir = createTempDir()
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'project-merge-cli.db')
+
+    const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'cli' })
+    seed.upsertProject('git:old0000000000001', 'Alpha', '/tmp/alpha')
+    seed.upsertProject('git:new0000000000002', 'Alpha', '/tmp/alpha')
+    seed.writeMemory({
+      projectId: 'git:old0000000000001',
+      category: 'CONFIG_VALUES',
+      content: 'Alpha listens on port 4011.',
+      importance: 80,
+    })
+    seed.dispose()
+
+    let listOut = ''
+    const listCode = await runCli(['project', 'list', '--db', dbPath], {
+      stdout: s => {
+        listOut += s
+      },
+    })
+    expect(listCode).toBe(0)
+    const listed = JSON.parse(listOut) as { projects: Array<{ projectId: string }> }
+    expect(listed.projects.map(p => p.projectId)).toContain('git:old0000000000001')
+
+    let mergeOut = ''
+    const mergeCode = await runCli(
+      ['project', 'merge', 'git:old0000000000001', 'git:new0000000000002', '--db', dbPath],
+      {
+        stdout: s => {
+          mergeOut += s
+        },
+      },
+    )
+    expect(mergeCode).toBe(0)
+    const merged = JSON.parse(mergeOut) as { merged: boolean; memoriesMoved: number }
+    expect(merged.merged).toBe(true)
+    expect(merged.memoriesMoved).toBe(1)
+
+    const verify = new MemoryEngine({ dbPath })
+    cleanupTasks.push(() => verify.dispose())
+    expect(verify.getProject('git:old0000000000001')).toBeNull()
+    expect(verify.listMemories({ projectId: 'git:new0000000000002' })).toHaveLength(1)
+    expect(verify.runDoctor().ok).toBe(true)
+  })
 })

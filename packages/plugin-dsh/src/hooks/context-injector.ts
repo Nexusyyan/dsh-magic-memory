@@ -16,6 +16,7 @@ import {
   renderAutoSearchHint,
   renderBaselinePayload,
   renderDeltaPayload,
+  sanitizeAutoSearchPrompt,
   type MemoryMutationRecord,
   type MemoryRecord,
   type NoteRecord,
@@ -45,6 +46,7 @@ export function buildBaselineMessage(params: {
   readonly activeNotes: readonly NoteRecord[]
   readonly userProfileBudgetTokens: number
   readonly baselineBudgetTokens: number
+  readonly containerDir?: boolean
 }): { message: UserMessage; includedIds: number[] } | null {
   const rendered = renderBaselinePayload({
     displayName: params.displayName,
@@ -54,6 +56,7 @@ export function buildBaselineMessage(params: {
     activeNotes: params.activeNotes,
     userProfileBudgetTokens: params.userProfileBudgetTokens,
     baselineBudgetTokens: params.baselineBudgetTokens,
+    containerDir: params.containerDir,
   })
   if (!rendered) return null
 
@@ -190,6 +193,7 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
         activeNotes,
         userProfileBudgetTokens: cfg.userProfileBudgetTokens,
         baselineBudgetTokens: cfg.baselineBudgetTokens,
+        containerDir: project.isContainerDir,
       })
 
       if (built) {
@@ -202,6 +206,7 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
           baselineMaxMutationId: baseline.maxMutationId,
           baselineProfileVersion: baseline.profileVersion,
           injectedMemoryIds: built.includedIds,
+          hintedKeys: [],
           lastCompactionSeq: Math.max(state.lastCompactionSeq, latestCompactionSeq),
           pendingSyncRequested: false,
           incTotalSteps: 1,
@@ -214,6 +219,7 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
           baselineMaxMemoryId: baseline.maxMemoryId,
           baselineMaxMutationId: baseline.maxMutationId,
           baselineProfileVersion: baseline.profileVersion,
+          hintedKeys: [],
           lastCompactionSeq: Math.max(state.lastCompactionSeq, latestCompactionSeq),
           pendingSyncRequested: false,
           incTotalSteps: 1,
@@ -264,23 +270,30 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
 
     // D. Tail-only Auto-Search vague recall hint on genuine human prompts (never touches prefix)
     if (cfg.autoSearch.enabled && !isSubagent) {
-      const humanPrompt = extractHumanUserPrompt(messages)
+      const humanPrompt = sanitizeAutoSearchPrompt(extractHumanUserPrompt(messages))
       if (humanPrompt.length >= cfg.autoSearch.minPromptChars) {
         try {
+          const latestState = service.getSessionState(sessionId)
+          const existingHintedKeys = latestState?.hintedKeys ?? []
           const searchRes = await service.search(
             {
               query: humanPrompt,
               projectId: project.projectId,
+              allProjects: project.isContainerDir,
               sessionId,
               sources: ['memory', 'episode', 'note'],
               limit: cfg.autoSearch.maxHints,
               includeVisible: false,
+              excludeKeys: existingHintedKeys,
               recordRetrieval: false,
             },
             signal,
           )
 
-          const hint = renderAutoSearchHint(searchRes.hits, cfg.autoSearch.scoreThreshold)
+          const effectiveThreshold = project.isContainerDir
+            ? Math.min(0.68, cfg.autoSearch.scoreThreshold + 0.06)
+            : cfg.autoSearch.scoreThreshold
+          const hint = renderAutoSearchHint(searchRes.hits, effectiveThreshold)
           if (hint) {
             const recallMsg = createUserMessage({
               content: [{ type: 'text', text: hint.text }],
@@ -293,8 +306,12 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
             })
             workingMessages = [...workingMessages, recallMsg]
             mutated = true
+            const mergedHinted = Array.from(
+              new Set([...existingHintedKeys, ...hint.qualifiedHits.map(h => `${h.source}:${h.id}`)]),
+            )
             service.updateSessionState(sessionId, project.projectId, isSubagent, {
               sourceHarness: 'dsh',
+              hintedKeys: mergedHinted,
               incAutoSearchHits: 1,
             })
           }

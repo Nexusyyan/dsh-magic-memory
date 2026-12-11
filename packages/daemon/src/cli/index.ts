@@ -785,6 +785,8 @@ function printHelp(writeOut: (s: string) => void): void {
       '  magic-memory snapshot create [tag] [--db <path>]',
       '  magic-memory snapshot list [--db <path>]',
       '  magic-memory snapshot restore <filename> [--db <path>]',
+      '  magic-memory project list [--db <path>]',
+      '  magic-memory project merge <from-id> <to-id> [--db <path>]',
       '  magic-memory doctor [--db <path>]',
       '  magic-memory migrate-dsh-db [--dry-run] [--source <path>] [--target <path>]',
       '  magic-memory install agy [--dry-run] [--source <dir>] [--target <dir>]',
@@ -1048,6 +1050,33 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           return 0
         }
         writeErr(`Unknown snapshot subcommand: ${String(sub)}\n`)
+        return 1
+      } finally {
+        engine.dispose()
+      }
+    }
+
+    // -- project ---------------------------------------------------------------
+    if (cmd === 'project') {
+      const engine = new MemoryEngine(dbPath ? { dbPath } : {}, { defaultHarness: 'cli' })
+      try {
+        if (sub === 'list') {
+          const projects = engine.listProjects({ includeGlobal: true })
+          writeOut(`${JSON.stringify({ projects }, null, 2)}\n`)
+          return 0
+        }
+        if (sub === 'merge') {
+          const fromId = positionals[2]
+          const toId = positionals[3]
+          if (!fromId || !toId) {
+            writeErr('Usage: magic-memory project merge <from-id> <to-id> [--db <path>]\n')
+            return 1
+          }
+          const result = engine.mergeProject(fromId, toId)
+          writeOut(`${JSON.stringify(result, null, 2)}\n`)
+          return result.merged ? 0 : 1
+        }
+        writeErr(`Unknown project subcommand: ${String(sub)}\n`)
         return 1
       } finally {
         engine.dispose()

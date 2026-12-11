@@ -845,6 +845,8 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(steps).toHaveLength(1)
     expect(steps[0]?.systemMessage.systemMessage).toContain('<user-profile>')
     expect(steps[0]?.systemMessage.systemMessage).toContain('Global user preference')
+    expect(steps[0]?.systemMessage.systemMessage).toContain('Multi-repo container workspace detected')
+    expect(steps[0]?.systemMessage.systemMessage).toContain('all_projects: true')
     expect(steps[0]?.systemMessage.systemMessage).not.toContain('<project-memory')
     expect(steps[0]?.systemMessage.systemMessage).not.toContain('Polluted repo-a memory')
 
@@ -1089,5 +1091,139 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(queuedGlobal[0]?.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(verify.turnQueue.getRecentTurns(10, repoProj.projectId)).toHaveLength(0)
     verify.dispose()
+  })
+
+  it('deduplicates repeated in-session hints, suppresses same-session self-echoes, and skips raw download-path prompts', async () => {
+    const repo = makeTempGitRepo()
+    const dbDir = makeTempDir()
+    const dbPath = join(dbDir, 'memory.db')
+    const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    const proj = await seed.resolveAndRegisterProject(repo)
+
+    await seed.updateSettings({
+      autoSearch: {
+        enabled: true,
+        scoreThreshold: 0.35,
+        maxHints: 4,
+        minPromptChars: 13,
+      },
+    })
+
+    const priorMem = seed.writeMemory({
+      projectId: proj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Cobalt relay tunnel uses UDP port 51821 with strict firewall allowlist.',
+      importance: 75,
+      sourceSessionId: 'conv-prior-other',
+    }).memory
+    const sameSessMem = seed.writeMemory({
+      projectId: proj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Cobalt relay live capture from current session should never self-echo.',
+      importance: 95,
+      sourceSessionId: 'conv-dedup-1',
+    }).memory
+    // Seed unrelated background memories so SQLite FTS5 BM25 IDF is well-defined
+    for (const content of [
+      'Frontend Vite dev server listens on port 5173 with strictPort enabled.',
+      'Database WAL snapshots use VACUUM INTO followed by integrity_check.',
+      'Release workflow publishes SHA256SUMS.txt alongside macOS DMG artifacts.',
+      'Theme tokens lock dual light and dark contrast ratios inside DESIGN.md.',
+    ]) {
+      seed.writeMemory({
+        projectId: proj.projectId,
+        category: 'ARCHITECTURE',
+        content,
+        importance: 60,
+        sourceSessionId: 'conv-bg-corpus',
+      })
+    }
+    seed.dispose()
+
+    const logsDir = makeTempDir('mm-agy-dedup-logs-')
+    const transcriptPath = join(logsDir, 'transcript.jsonl')
+    const transcriptFullPath = join(logsDir, 'transcript_full.jsonl')
+    const initialLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Check cobalt relay tunnel UDP port 51821 config</USER_REQUEST>',
+      }),
+    ]
+    writeFileSync(transcriptFullPath, `${initialLines.join('\n')}\n`, 'utf8')
+    writeFileSync(transcriptPath, `${initialLines.join('\n')}\n`, 'utf8')
+
+    const startRes = runHookSubprocess(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-dedup-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: 'Check cobalt relay tunnel UDP port 51821 config',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(startRes.status).toBe(0)
+
+    // Turn 1: hints priorMem, suppresses sameSessMem (self-echo)
+    const pre1 = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-dedup-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: 'Check cobalt relay tunnel UDP port 51821 config',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(pre1.status).toBe(0)
+    const pre1Msg = ((pre1.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(pre1Msg).toContain(`memory #${priorMem.id}`)
+    expect(pre1Msg).not.toContain(`memory #${sameSessMem.id}`)
+
+    // Turn 2: different prompt matching the same memory does NOT repeat already-hinted priorMem
+    const pre2 = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-dedup-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: 'Inspect cobalt relay UDP 51821 firewall allowlist again',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(pre2.status).toBe(0)
+    expect(pre2.json['injectSteps']).toBeUndefined()
+
+    // Explicit engine.search (ctx_search) STILL returns priorMem because hintedKeys != injectedMemoryIds
+    const verify = new MemoryEngine({ dbPath })
+    const explicitSearch = await verify.search({
+      query: 'cobalt relay tunnel UDP port 51821',
+      projectId: proj.projectId,
+      sessionId: 'conv-dedup-1',
+      sources: ['memory'],
+      includeVisible: false,
+    })
+    expect(explicitSearch.hits.some(h => h.id === priorMem.id)).toBe(true)
+    expect(explicitSearch.hits.some(h => h.id === sameSessMem.id)).toBe(false)
+    expect(verify.getSessionState('conv-dedup-1')?.hintedKeys).toContain(`memory:${priorMem.id}`)
+    verify.dispose()
+
+    // Turn 3: raw Downloads file path only -> sanitized to empty -> no Auto-Search hint
+    const prePathOnly = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-dedup-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: '/Users/demo/Downloads/cobalt-relay-capture-2026-12-08.db',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(prePathOnly.status).toBe(0)
+    expect(prePathOnly.json['injectSteps']).toBeUndefined()
   })
 })

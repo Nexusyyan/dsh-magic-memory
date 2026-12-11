@@ -23,6 +23,7 @@ import {
   renderBaselinePayload,
   renderDeltaPayload,
   resolveSharedDbPath,
+  sanitizeAutoSearchPrompt,
   type ResolvedConfig,
 } from '@magic-memory/core'
 import { GLOBAL_DISPLAY_NAME, resolveHookProjectDir } from './project-context.js'
@@ -195,6 +196,7 @@ function buildBaselineStep(
     userProfileBudgetTokens: cfg.userProfileBudgetTokens,
     baselineBudgetTokens: cfg.baselineBudgetTokens,
     globalOnly,
+    containerDir: skipProjectMemory && !globalOnly,
   })
 
   return {
@@ -285,6 +287,7 @@ export async function handleHookEvent(
         baselineMaxMutationId: built.maxMutationId,
         baselineProfileVersion: built.profileVersion,
         injectedMemoryIds: built.includedIds,
+        hintedKeys: [],
         lastTranscriptLine: currentLineCount,
         incTotalSteps: 1,
       })
@@ -322,6 +325,7 @@ export async function handleHookEvent(
       const injectSteps: AgyInjectStep[] = []
 
       let activeInjectedIds: readonly number[] = state.injectedMemoryIds
+      let activeHintedKeys: readonly string[] = state.hintedKeys
       let didInitialBaseline = false
       let didReanchor = false
       let nextLastTranscriptLine = state.lastTranscriptLine
@@ -347,6 +351,7 @@ export async function handleHookEvent(
         }
         didInitialBaseline = true
         activeInjectedIds = built.includedIds
+        activeHintedKeys = []
         nextBaselineAt = Date.now()
         nextMaxMemoryId = built.maxMemoryId
         nextMaxMutationId = built.maxMutationId
@@ -375,6 +380,7 @@ export async function handleHookEvent(
             }
             didReanchor = true
             activeInjectedIds = built.includedIds
+            activeHintedKeys = []
             nextBaselineAt = Date.now()
             nextMaxMemoryId = built.maxMemoryId
             nextMaxMutationId = built.maxMutationId
@@ -423,6 +429,7 @@ export async function handleHookEvent(
           baselineMaxMutationId: nextMaxMutationId,
           baselineProfileVersion: nextProfileVersion,
           injectedMemoryIds: activeInjectedIds,
+          hintedKeys: activeHintedKeys,
           lastCompactionSeq: nextLastCompactionSeq,
           lastTranscriptLine: nextLastTranscriptLine,
           pendingSyncRequested: nextPendingSync,
@@ -434,13 +441,14 @@ export async function handleHookEvent(
       }
 
       // 4. Genuine new user input: run structured Auto-Search (`memory`, `episode`, `note` only --
-      //    matching DSH and excluding noisy raw `session` highlights). Skipped in multi-repo
-      //    container dirs to avoid cross-repo recall noise.
+      //    matching DSH and excluding noisy raw `session` highlights). Sanitizes paths/mentions,
+      //    suppresses same-session self-echoes and already-hinted items, and runs cross-project
+      //    with a stricter threshold in global-only and multi-repo container directories.
       let autoSearchHitsInc = 0
+      const autoSearchQuery = sanitizeAutoSearchPrompt(cleanedInput)
       if (
-        !project.isContainerDir &&
-        cfg.autoSearch.enabled &&
-        cleanedInput.length >= cfg.autoSearch.minPromptChars
+        cfg.autoSearch.enabled
+        && autoSearchQuery.length >= cfg.autoSearch.minPromptChars
       ) {
         const HOOK_EMBEDDING_TIMEOUT_MS = 4_000
         const hookSearchConfig: ResolvedConfig = cfg.embedding.provider !== 'off'
@@ -452,27 +460,39 @@ export async function handleHookEvent(
               },
             }
           : cfg
+        const useCrossProjectSearch = project.isGlobalOnly || project.isContainerDir
+        const effectiveReanchorCount = state.reanchorCount + (didReanchor ? 1 : 0)
+        const sessionVisibleSinceMs =
+          effectiveReanchorCount > 0 && nextBaselineAt !== undefined
+            ? nextBaselineAt
+            : undefined
         const searchRes = await engine.searchEngine.search(
           {
-            query: cleanedInput,
+            query: autoSearchQuery,
             projectId: project.projectId,
-            allProjects: project.isGlobalOnly,
+            allProjects: useCrossProjectSearch,
             sessionId,
             sources: ['memory', 'episode', 'note'],
             limit: cfg.autoSearch.maxHints,
             includeVisible: false,
+            excludeKeys: activeHintedKeys,
+            ...(sessionVisibleSinceMs !== undefined ? { sessionVisibleSinceMs } : {}),
             recordRetrieval: false,
           },
           hookSearchConfig,
           new Set(activeInjectedIds),
         )
-        const effectiveThreshold = project.isGlobalOnly
-          ? Math.min(0.65, cfg.autoSearch.scoreThreshold + 0.04)
-          : cfg.autoSearch.scoreThreshold
+        const effectiveThreshold = project.isContainerDir
+          ? Math.min(0.68, cfg.autoSearch.scoreThreshold + 0.06)
+          : project.isGlobalOnly
+            ? Math.min(0.66, cfg.autoSearch.scoreThreshold + 0.04)
+            : cfg.autoSearch.scoreThreshold
         const hint = renderAutoSearchHint(searchRes.hits, effectiveThreshold)
         if (hint) {
           injectSteps.push({ systemMessage: { systemMessage: hint.text } })
           autoSearchHitsInc = hint.hitCount
+          const newKeys = hint.qualifiedHits.map(h => `${h.source}:${h.id}`)
+          activeHintedKeys = Array.from(new Set([...activeHintedKeys, ...newKeys]))
         }
       }
 
@@ -483,6 +503,7 @@ export async function handleHookEvent(
         baselineMaxMutationId: nextMaxMutationId,
         baselineProfileVersion: nextProfileVersion,
         injectedMemoryIds: activeInjectedIds,
+        hintedKeys: activeHintedKeys,
         lastCompactionSeq: nextLastCompactionSeq,
         lastUserInputHash: inputHash,
         lastTranscriptLine: nextLastTranscriptLine,
