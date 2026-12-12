@@ -5,7 +5,7 @@
  * - Instant recursion guard (`AGY_INTERNAL_INVOCATION=1` / `MAGIC_MEMORY_INTERNAL=1`).
  * - Strict fail-open outer boundary: never crashes or blocks AGY; always outputs valid JSON (`{}` on fallback).
  * - Fast execution: reuses cached session project identity, runs structured Auto-Search
- *   (`memory`, `episode`, `note` only — excluding raw `session` chat highlights) with bounded-latency
+ *   (`memory`, `episode`, `note` only -- excluding raw `session` chat highlights) with bounded-latency
  *   remote embeddings (automatic fail-open fallback to offline CJK+FTS5), and zero blocking LLM calls in `Stop`.
  * - 100% KV-cache preservation: SHA-256 `lastUserInput` dedup defers tool-call loops with `{}`.
  */
@@ -90,6 +90,24 @@ interface ResolvedHookProject {
   readonly isGlobalOnly: boolean
 }
 
+function resolveEffectiveContainerDir(
+  engine: MemoryEngine,
+  projectId: string,
+  isContainerDir: boolean,
+): boolean {
+  if (!isContainerDir || projectId === GLOBAL_PROJECT_ID) {
+    return false
+  }
+  return (
+    engine.listMemories({
+      projectId,
+      scope: 'project',
+      status: 'active',
+      limit: 1,
+    }).length === 0
+  )
+}
+
 async function resolveProjectFast(
   engine: MemoryEngine,
   sessionId: string,
@@ -102,13 +120,18 @@ async function resolveProjectFast(
     if (existingSession?.projectId && existingSession.projectId !== GLOBAL_PROJECT_ID) {
       const existingProj = engine.getProject(existingSession.projectId)
       if (existingProj) {
+        const rawContainerDir = existingProj.projectId.startsWith('dir:')
+          ? isMultiRepoContainerDir(existingProj.canonicalRoot)
+          : false
         return {
           projectId: existingProj.projectId,
           displayName: existingProj.displayName,
           canonicalRoot: existingProj.canonicalRoot,
-          isContainerDir: existingProj.projectId.startsWith('dir:')
-            ? isMultiRepoContainerDir(existingProj.canonicalRoot)
-            : false,
+          isContainerDir: resolveEffectiveContainerDir(
+            engine,
+            existingProj.projectId,
+            rawContainerDir,
+          ),
           isGlobalOnly: false,
         }
       }
@@ -132,13 +155,18 @@ async function resolveProjectFast(
         existingProj.canonicalRoot &&
         (normDir === existingProj.canonicalRoot || normDir.startsWith(`${existingProj.canonicalRoot}/`))
       ) {
+        const rawContainerDir = existingProj.projectId.startsWith('dir:')
+          ? isMultiRepoContainerDir(existingProj.canonicalRoot)
+          : false
         return {
           projectId: existingProj.projectId,
           displayName: existingProj.displayName,
           canonicalRoot: existingProj.canonicalRoot,
-          isContainerDir: existingProj.projectId.startsWith('dir:')
-            ? isMultiRepoContainerDir(existingProj.canonicalRoot)
-            : false,
+          isContainerDir: resolveEffectiveContainerDir(
+            engine,
+            existingProj.projectId,
+            rawContainerDir,
+          ),
           isGlobalOnly: false,
         }
       }
@@ -147,13 +175,18 @@ async function resolveProjectFast(
     // Exact canonicalRoot match from previously registered projects avoids spawning `git`
     for (const proj of engine.listProjects()) {
       if (proj.canonicalRoot && normDir === proj.canonicalRoot) {
+        const rawContainerDir = proj.projectId.startsWith('dir:')
+          ? isMultiRepoContainerDir(proj.canonicalRoot)
+          : false
         return {
           projectId: proj.projectId,
           displayName: proj.displayName,
           canonicalRoot: proj.canonicalRoot,
-          isContainerDir: proj.projectId.startsWith('dir:')
-            ? isMultiRepoContainerDir(proj.canonicalRoot)
-            : false,
+          isContainerDir: resolveEffectiveContainerDir(
+            engine,
+            proj.projectId,
+            rawContainerDir,
+          ),
           isGlobalOnly: false,
         }
       }
@@ -165,7 +198,11 @@ async function resolveProjectFast(
     projectId: resolved.projectId,
     displayName: resolved.displayName,
     canonicalRoot: resolved.canonicalRoot,
-    isContainerDir: resolved.isContainerDir,
+    isContainerDir: resolveEffectiveContainerDir(
+      engine,
+      resolved.projectId,
+      resolved.isContainerDir,
+    ),
     isGlobalOnly: false,
   }
 }
@@ -482,11 +519,9 @@ export async function handleHookEvent(
           hookSearchConfig,
           new Set(activeInjectedIds),
         )
-        const effectiveThreshold = project.isContainerDir
-          ? Math.min(0.68, cfg.autoSearch.scoreThreshold + 0.06)
-          : project.isGlobalOnly
-            ? Math.min(0.66, cfg.autoSearch.scoreThreshold + 0.04)
-            : cfg.autoSearch.scoreThreshold
+        const effectiveThreshold = useCrossProjectSearch
+          ? Math.min(0.64, cfg.autoSearch.scoreThreshold + 0.04)
+          : cfg.autoSearch.scoreThreshold
         const hint = renderAutoSearchHint(searchRes.hits, effectiveThreshold)
         if (hint) {
           injectSteps.push({ systemMessage: { systemMessage: hint.text } })

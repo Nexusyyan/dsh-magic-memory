@@ -11,7 +11,8 @@
  */
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -24,6 +25,7 @@ import {
   MemoryEngine,
   createDefaultLlmAdapter,
   dispatchMagicMemoryAction,
+  normalizeCanonicalPath,
   resolveSharedDbPath,
   type AuxiliaryLlmAdapter,
   type DreamTaskName,
@@ -88,21 +90,131 @@ function loadAppHtml(options: CreateMcpServerOptions): string {
   )
 }
 
+export const DEFAULT_MCP_SEARCH_MIN_SCORE = 0.34
+
+export function resolveMcpMinScore(raw: number | undefined): number | undefined {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return DEFAULT_MCP_SEARCH_MIN_SCORE
+  }
+  const clamped = Math.max(0, Math.min(1, raw))
+  return clamped === 0 ? undefined : clamped
+}
+
+function looksLikeFilesystemPath(value: string): boolean {
+  return (
+    value.startsWith('/') ||
+    value.startsWith('~/') ||
+    value.startsWith('~\\') ||
+    value.startsWith('./') ||
+    value.startsWith('../') ||
+    value.startsWith('.\\') ||
+    value.startsWith('..\\') ||
+    value.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.includes('/') ||
+    value.includes('\\')
+  )
+}
+
+function expandHomePath(value: string): string {
+  if (value === '~') return homedir()
+  if (value.startsWith('~/') || value.startsWith('~\\')) {
+    return join(homedir(), value.slice(2))
+  }
+  return value
+}
+
+function matchProjectByDisplayName(
+  engine: MemoryEngine,
+  queryName: string,
+): { readonly projectId: string; readonly displayName: string } | null {
+  const lower = queryName.toLowerCase()
+  const matches = engine
+    .listProjects()
+    .filter(p => p.displayName.trim().toLowerCase() === lower)
+  if (matches.length === 0) return null
+  if (matches.length === 1) {
+    return { projectId: matches[0]!.projectId, displayName: matches[0]!.displayName }
+  }
+
+  const ranked = matches.map(proj => ({
+    proj,
+    activeCount: engine.listMemories({
+      projectId: proj.projectId,
+      scope: 'project',
+      status: 'active',
+      limit: 500,
+    }).length,
+    exactCase: proj.displayName.trim() === queryName ? 1 : 0,
+  }))
+  ranked.sort(
+    (a, b) =>
+      b.activeCount - a.activeCount ||
+      b.exactCase - a.exactCase ||
+      b.proj.lastActiveAt - a.proj.lastActiveAt,
+  )
+  const winner = ranked[0]!.proj
+  return { projectId: winner.projectId, displayName: winner.displayName }
+}
+
 async function resolveTargetProject(
   engine: MemoryEngine,
   params: { readonly project_id?: string; readonly cwd?: string; readonly session_id?: string },
   defaultCwd: string,
   env: NodeJS.ProcessEnv,
+  options: { readonly registerPathIfMissing?: boolean } = {},
 ): Promise<{ readonly projectId: string; readonly displayName: string; readonly sessionId?: string }> {
   const sessionId = params.session_id?.trim() || undefined
 
   if (params.project_id && params.project_id.trim().length > 0) {
     const pid = params.project_id.trim()
+    if (pid === ALL_PROJECTS_SCOPE) {
+      return { projectId: ALL_PROJECTS_SCOPE, displayName: 'All Projects', sessionId }
+    }
     if (pid === GLOBAL_PROJECT_ID) {
       return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
     }
-    const proj = engine.getProject(pid)
-    return { projectId: pid, displayName: proj?.displayName ?? pid, sessionId }
+
+    const exact = engine.getProject(pid)
+    if (exact) {
+      return { projectId: exact.projectId, displayName: exact.displayName, sessionId }
+    }
+
+    if (looksLikeFilesystemPath(pid)) {
+      const expanded = expandHomePath(pid)
+      if (isPluginInstallRoot(expanded, env, import.meta.url)) {
+        return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId }
+      }
+      const normPath = normalizeCanonicalPath(expanded)
+      const isWinPath = /^[a-z]:\//i.test(normPath)
+      const byRoot = engine.listProjects().find(p => {
+        if (!p.canonicalRoot) return false
+        return isWinPath
+          ? p.canonicalRoot.toLowerCase() === normPath.toLowerCase()
+          : p.canonicalRoot === normPath
+      })
+      if (byRoot) {
+        return { projectId: byRoot.projectId, displayName: byRoot.displayName, sessionId }
+      }
+      if (existsSync(expanded)) {
+        const resolved = options.registerPathIfMissing
+          ? await engine.resolveAndRegisterProject(expanded)
+          : await engine.projectResolver.resolve(expanded)
+        const registered = engine.getProject(resolved.projectId)
+        return {
+          projectId: resolved.projectId,
+          displayName: registered?.displayName ?? resolved.displayName,
+          sessionId,
+        }
+      }
+    }
+
+    const byName = matchProjectByDisplayName(engine, pid)
+    if (byName) {
+      return { projectId: byName.projectId, displayName: byName.displayName, sessionId }
+    }
+
+    return { projectId: pid, displayName: pid, sessionId }
   }
 
   if (params.cwd && params.cwd.trim().length > 0) {
@@ -229,7 +341,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 1. Model Tool: ctx_memory ───────────────────────────────────────────────
+  // -- 1. Model Tool: ctx_memory -----------------------------------------------
 
   server.registerTool(
     'ctx_memory',
@@ -265,7 +377,9 @@ export function createMagicMemoryMcpServer(
     async args => {
       try {
         const hasExplicitTarget = Boolean(args.project_id?.trim() || args.cwd?.trim())
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
+        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env, {
+          registerPathIfMissing: args.action === 'write',
+        })
 
         switch (args.action) {
           case 'write': {
@@ -464,7 +578,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 2. Model Tool: ctx_search ───────────────────────────────────────────────
+  // -- 2. Model Tool: ctx_search -----------------------------------------------
 
   server.registerTool(
     'ctx_search',
@@ -484,6 +598,14 @@ export function createMagicMemoryMcpServer(
         from: z.string().optional(),
         to: z.string().optional(),
         limit: z.number().int().min(1).max(50).optional(),
+        min_score: z
+          .number()
+          .min(0)
+          .max(1)
+          .optional()
+          .describe(
+            'Minimum relevance score floor (0..1). Defaults to 0.34 to filter low-confidence tail noise; pass 0 to disable.',
+          ),
         includeVisible: z.boolean().optional(),
         all_projects: z
           .boolean()
@@ -492,7 +614,12 @@ export function createMagicMemoryMcpServer(
             'When true (or when project_id is "*"), search memories/episodes/notes across all registered projects and global user profile.',
           ),
         cwd: z.string().optional(),
-        project_id: z.string().optional(),
+        project_id: z
+          .string()
+          .optional()
+          .describe(
+            'Project ID (e.g. git:...), registered project display name (case-insensitive), filesystem path, "__global__", or "*" for all projects.',
+          ),
         session_id: z.string().optional(),
       },
     },
@@ -510,6 +637,13 @@ export function createMagicMemoryMcpServer(
         const allProjects =
           explicitAllProjects ||
           (!hasExplicitScope && args.all_projects !== false && projectId === GLOBAL_PROJECT_ID)
+        const minScore = resolveMcpMinScore(
+          args.min_score !== undefined
+            ? args.min_score
+            : args.query.trim().length > 0
+              ? undefined
+              : 0,
+        )
         const res = await engine.search({
           query: args.query,
           projectId: explicitAllProjects ? ALL_PROJECTS_SCOPE : projectId,
@@ -523,13 +657,15 @@ export function createMagicMemoryMcpServer(
           includeVisible: args.includeVisible ?? false,
           recordRetrieval: true,
         })
+        const hits =
+          minScore !== undefined ? res.hits.filter(h => h.score >= minScore) : res.hits
 
         const lines =
-          res.hits.length === 0
+          hits.length === 0
             ? [`No hits for "${args.query}" (suppressed visible=${res.suppressedCount}).`]
             : [
-                `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${allProjects ? ', scope=all_projects' : ''}):`,
-                ...res.hits.map(h => {
+                `Found ${hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${allProjects ? ', scope=all_projects' : ''}):`,
+                ...hits.map(h => {
                   const projectTag = h.projectName ? `, project=${h.projectName}` : ''
                   return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`
                 }),
@@ -538,6 +674,7 @@ export function createMagicMemoryMcpServer(
           projectId: allProjects ? ALL_PROJECTS_SCOPE : projectId,
           allProjects,
           ...res,
+          hits,
         })
       } catch (err: unknown) {
         return jsonTextResult(
@@ -549,7 +686,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 3. Model Tool: ctx_note ─────────────────────────────────────────────────
+  // -- 3. Model Tool: ctx_note -------------------------------------------------
 
   server.registerTool(
     'ctx_note',
@@ -570,7 +707,9 @@ export function createMagicMemoryMcpServer(
     },
     async args => {
       try {
-        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env)
+        const { projectId, sessionId } = await resolveTargetProject(engine, args, defaultCwd, env, {
+          registerPathIfMissing: args.action === 'add',
+        })
         switch (args.action) {
           case 'add': {
             if (!args.title?.trim() || !args.content?.trim()) {
@@ -623,7 +762,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 4. Model Tool: ctx_status ───────────────────────────────────────────────
+  // -- 4. Model Tool: ctx_status -----------------------------------------------
 
   server.registerTool(
     'ctx_status',
@@ -644,7 +783,7 @@ export function createMagicMemoryMcpServer(
         const doctor = args.runDoctor ? engine.runDoctor() : undefined
         const q = overview.queueStats
         const summary = [
-          `Magic Memory — ${displayName} (${projectId})`,
+          `Magic Memory -- ${displayName} (${projectId})`,
           `- DB: ${overview.dbPath} (schema v${overview.schemaVersion}, ${overview.dbSizeBytes} bytes)`,
           `- Memories: ${overview.activeMemoryCount} active, ${overview.archivedMemoryCount} archived, ${overview.globalProfileCount} global profile`,
           `- Episodes: ${overview.episodeCount} | Active notes: ${overview.activeNoteCount} | Pending observations: ${overview.pendingObservationCount}`,
@@ -667,7 +806,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 5. Model Tool: ctx_extract ──────────────────────────────────────────────
+  // -- 5. Model Tool: ctx_extract ----------------------------------------------
 
   server.registerTool(
     'ctx_extract',
@@ -706,7 +845,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 6. Model Tool: ctx_dream ────────────────────────────────────────────────
+  // -- 6. Model Tool: ctx_dream ------------------------------------------------
 
   server.registerTool(
     'ctx_dream',
@@ -730,7 +869,7 @@ export function createMagicMemoryMcpServer(
             : runs
                 .map(
                   r =>
-                    `- ${r.taskName}: ${r.status} (processed=${r.itemsProcessed}, mutations=${r.mutationsApplied}) — ${r.summary}`,
+                    `- ${r.taskName}: ${r.status} (processed=${r.itemsProcessed}, mutations=${r.mutationsApplied}) -- ${r.summary}`,
                 )
                 .join('\n')
         return jsonTextResult(summary, { projectId, runs })
@@ -744,7 +883,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 7. MCP App Entrypoint Tool: open_magic_memory ───────────────────────────
+  // -- 7. MCP App Entrypoint Tool: open_magic_memory ---------------------------
 
   server.registerTool(
     'open_magic_memory',
@@ -796,7 +935,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 8. App-Only RPC Tool: magic_memory_rpc ──────────────────────────────────
+  // -- 8. App-Only RPC Tool: magic_memory_rpc ----------------------------------
 
   server.registerTool(
     'magic_memory_rpc',
@@ -839,7 +978,7 @@ export function createMagicMemoryMcpServer(
     },
   )
 
-  // ── 9. UI Resource: ui://magic-memory/app.html ──────────────────────────────
+  // -- 9. UI Resource: ui://magic-memory/app.html ------------------------------
 
   server.registerResource(
     'magic-memory-app',

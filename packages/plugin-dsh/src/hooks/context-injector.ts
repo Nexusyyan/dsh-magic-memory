@@ -167,6 +167,14 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
 
     const cwd = await resolveAgentCwd(ctx, agent, signal)
     const project = await service.resolveAndRegisterProject(cwd)
+    const effectiveContainerDir =
+      project.isContainerDir
+      && service.listMemories({
+        projectId: project.projectId,
+        scope: 'project',
+        status: 'active',
+        limit: 1,
+      }).length === 0
     const sessionId = String(agent.session.id)
     const state = service.ensureSessionState(sessionId, project.projectId, isSubagent, 'dsh')
 
@@ -183,17 +191,17 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
     // A. Baseline or Post-Compaction Re-Anchor
     if (needsFirstBaseline || needsPostCompactionReanchor) {
       const baseline = service.getBaselineMemories(project.projectId)
-      const activeNotes = project.isContainerDir ? [] : service.listNotes(project.projectId, false)
+      const activeNotes = effectiveContainerDir ? [] : service.listNotes(project.projectId, false)
       const built = buildBaselineMessage({
         projectId: project.projectId,
         displayName: project.displayName,
         userProfile: baseline.userProfile,
-        projectMemories: project.isContainerDir ? [] : baseline.projectMemories,
-        workspaceMemories: project.isContainerDir ? [] : baseline.workspaceMemories,
+        projectMemories: effectiveContainerDir ? [] : baseline.projectMemories,
+        workspaceMemories: effectiveContainerDir ? [] : baseline.workspaceMemories,
         activeNotes,
         userProfileBudgetTokens: cfg.userProfileBudgetTokens,
         baselineBudgetTokens: cfg.baselineBudgetTokens,
-        containerDir: project.isContainerDir,
+        containerDir: effectiveContainerDir,
       })
 
       if (built) {
@@ -279,7 +287,7 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
             {
               query: humanPrompt,
               projectId: project.projectId,
-              allProjects: project.isContainerDir,
+              allProjects: effectiveContainerDir,
               sessionId,
               sources: ['memory', 'episode', 'note'],
               limit: cfg.autoSearch.maxHints,
@@ -290,8 +298,8 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
             signal,
           )
 
-          const effectiveThreshold = project.isContainerDir
-            ? Math.min(0.68, cfg.autoSearch.scoreThreshold + 0.06)
+          const effectiveThreshold = effectiveContainerDir
+            ? Math.min(0.64, cfg.autoSearch.scoreThreshold + 0.04)
             : cfg.autoSearch.scoreThreshold
           const hint = renderAutoSearchHint(searchRes.hits, effectiveThreshold)
           if (hint) {

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -259,7 +260,7 @@ function createV2SourceDb(dbPath: string): void {
   }
 }
 
-describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launchd & Migration', () => {
+describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd & Migration', () => {
   const tempDirs: string[] = []
   const cleanupTasks: Array<() => Promise<void> | void> = []
 
@@ -319,7 +320,7 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     return { dir, dbPath, tokenPath, engine, worker, server, address }
   }
 
-  // ── 1. Security & Auth (401 without token leakage + Host/Origin validation) ─
+  // -- 1. Security & Auth (401 without token leakage + Host/Origin validation) -
 
   it('auto-generates 256-bit 0600 token and rejects unauthenticated GET /, POST /api/magic-memory, and /mcp with 401 and zero token leakage', async () => {
     const { tokenPath, server, address } = await startTestDaemon()
@@ -434,7 +435,7 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect(favRes.status).toBe(204)
   })
 
-  // ── 2. Authenticated /api/magic-memory CRUD, Search, Snapshots, Queue ──────
+  // -- 2. Authenticated /api/magic-memory CRUD, Search, Snapshots, Queue ------
 
   it('handles authenticated /api/magic-memory CRUD, search, snapshots, and queue status/process', async () => {
     const fakeLlm: AuxiliaryLlmAdapter = {
@@ -531,7 +532,7 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect((qStatusAfter.value?.['stats'] as { processed: number }).processed).toBe(1)
   })
 
-  // ── 3. Authenticated Streamable HTTP /mcp Client Call ──────────────────────
+  // -- 3. Authenticated Streamable HTTP /mcp Client Call ----------------------
 
   it('serves Streamable HTTP /mcp client calls for ctx_memory write, ctx_search, and ctx_bootstrap', async () => {
     const { dir, engine, server, address } = await startTestDaemon()
@@ -595,6 +596,23 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
       'Verbatim prior transcript about Streamable HTTP Bearer token verification.',
       'mcp',
     )
+    // Seed unrelated background highlights so SQLite FTS5 BM25 IDF is well-defined
+    engine.recordSessionHighlight(
+      'mcp-prior-bg-1',
+      writeJson.projectId,
+      1,
+      'assistant',
+      'Reviewed Vite CSS tokens and light theme contrast ratios in UI package.',
+      'mcp',
+    )
+    engine.recordSessionHighlight(
+      'mcp-prior-bg-2',
+      writeJson.projectId,
+      1,
+      'assistant',
+      'Prepared macOS launchd plist dry-run verification checklist.',
+      'mcp',
+    )
     const searchRes = await client.callTool({
       name: 'ctx_search',
       arguments: {
@@ -654,7 +672,7 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect(bootJson.includedIds).toContain(writeJson.memory.id)
   })
 
-  // ── 4. HttpOpenAiLlmAdapter Model Discovery & Zero CLI Fallback ────────────
+  // -- 4. HttpOpenAiLlmAdapter Model Discovery & Zero CLI Fallback ------------
 
   it('discovers HTTP OpenAI-compatible GET /models and exposes settings.listHttpModels over daemon RPC', async () => {
     const requestedUrls: string[] = []
@@ -724,7 +742,7 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect(requestedUrls.filter(u => u.endsWith('/models')).length).toBeGreaterThanOrEqual(2)
   })
 
-  // ── 5. QueueWorker E2E: Debounce -> Claim -> Extract -> batch_receipts Idempotency -> Ack
+  // -- 5. QueueWorker E2E: Debounce -> Claim -> Extract -> batch_receipts Idempotency -> Ack
 
   it('drains turn queue E2E with Calm-Memory debounce, HttpOpenAiLlmAdapter, and batch_receipts idempotency', async () => {
     const dir = createTempDir()
@@ -809,7 +827,7 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect(engine.listMemories({ projectId: 'proj-worker' })).toHaveLength(2)
   })
 
-  // ── 6. install-launchd Dry-Run Plist XML & migrate-dsh-db Dry-Run + Apply ──
+  // -- 6. install-launchd Dry-Run Plist XML & migrate-dsh-db Dry-Run + Apply --
 
   it('renders valid macOS launchd plist XML in dry-run mode without invoking launchctl', async () => {
     const dir = createTempDir()
@@ -1194,5 +1212,169 @@ describe('@magic-memory/daemon — HTTP, Auth, MCP, CLI Fallback, Worker, Launch
     expect(verify.getProject('git:old0000000000001')).toBeNull()
     expect(verify.listMemories({ projectId: 'git:new0000000000002' })).toHaveLength(1)
     expect(verify.runDoctor().ok).toBe(true)
+  })
+
+  it('resolves MCP project_id by display_name and path without creating ghost projects, and filters via min_score', async () => {
+    const { engine, server, address } = await startTestDaemon()
+
+    const repoRoot = createTempDir('mm-daemon-deskex-')
+    tempDirs.push(repoRoot)
+    const deskexDir = join(repoRoot, 'deskex')
+    mkdirSync(deskexDir, { recursive: true })
+    execFileSync('git', ['init', '-b', 'main', deskexDir], { stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: deskexDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: deskexDir, stdio: 'ignore' })
+    writeFileSync(join(deskexDir, 'README.md'), '# deskex\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: deskexDir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: deskexDir, stdio: 'ignore' })
+
+    const deskexProj = await engine.resolveAndRegisterProject(deskexDir)
+    const mem = engine.writeMemory({
+      projectId: deskexProj.projectId,
+      category: 'ARCHITECTURE',
+      content: 'Deskex pointer tunnel relays hidpi cursor events across macOS and Windows.',
+      importance: 92,
+    }).memory
+    engine.writeMemory({
+      projectId: deskexProj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Background retry queue uses tunnel log marker with low priority.',
+      importance: 10,
+    })
+    for (const filler of [
+      'Installer builds signed MSIX bundles for Windows release workflows.',
+      'Clipboard sync ignores binary images larger than 20 MiB.',
+      'Tray icon uses monochrome template glyph on macOS.',
+      'Audio loopback stream defaults to 48 kHz stereo PCM.',
+      'Settings modal stores theme preference in local JSON.',
+    ]) {
+      engine.writeMemory({
+        projectId: deskexProj.projectId,
+        category: 'CONFIG_VALUES',
+        content: filler,
+        importance: 50,
+      })
+    }
+
+    // Duplicate display_name: empty ghost vs active project
+    engine.upsertProject('dir:gamma-empty', 'Gamma', '/tmp/gamma-empty')
+    engine.upsertProject('dir:gamma-active', 'gamma', '/tmp/gamma-active')
+    engine.writeMemory({
+      projectId: 'dir:gamma-active',
+      category: 'PROJECT_RULES',
+      content: 'Gamma active project rule for daemon MCP resolution.',
+      importance: 85,
+    })
+
+    const transport = new StreamableHTTPClientTransport(new URL(`${address.url}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${server.token}` } },
+    })
+    const client = new Client({ name: 'daemon-resolve-test', version: '0.1.0' })
+    await client.connect(transport)
+    cleanupTasks.push(async () => {
+      await client.close()
+    })
+
+    const tools = await client.listTools()
+    const searchTool = tools.tools.find(t => t.name === 'ctx_search')
+    expect(searchTool?.inputSchema.properties).toHaveProperty('min_score')
+
+    // 1. display_name fallback (case-insensitive) resolves to git:<sha> without creating a ghost "deskex" project
+    const byName = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'DeSkEx', query: 'pointer tunnel hidpi cursor', include_visible: true },
+    })
+    const byNameJson = JSON.parse(((byName.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      ok: boolean
+      projectId: string
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(byNameJson.ok).toBe(true)
+    expect(byNameJson.projectId).toBe(deskexProj.projectId)
+    expect(byNameJson.hits.some(h => h.id === mem.id)).toBe(true)
+    expect(engine.getProject('DeSkEx')).toBeNull()
+    expect(engine.getProject('deskex')).toBeNull()
+
+    // 2. Filesystem path project_id resolves cleanly
+    const byPath = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: deskexDir, query: 'pointer tunnel hidpi cursor', include_visible: true },
+    })
+    const byPathJson = JSON.parse(((byPath.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      ok: boolean
+      projectId: string
+      hits: Array<{ id: number }>
+    }
+    expect(byPathJson.ok).toBe(true)
+    expect(byPathJson.projectId).toBe(deskexProj.projectId)
+    expect(byPathJson.hits.some(h => h.id === mem.id)).toBe(true)
+
+    // 3. Duplicate displayName picks the project with active memories
+    const byDup = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'Gamma', query: 'daemon MCP resolution', include_visible: true },
+    })
+    const byDupJson = JSON.parse(((byDup.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      ok: boolean
+      projectId: string
+      hits: Array<{ id: number }>
+    }
+    expect(byDupJson.ok).toBe(true)
+    expect(byDupJson.projectId).toBe('dir:gamma-active')
+    expect(byDupJson.hits).toHaveLength(1)
+
+    // 4. Unknown project_id on read-only ctx_search does NOT pollute projects table
+    const byUnknown = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'nonexistent-ghost-proj', query: 'anything', include_visible: true },
+    })
+    expect((JSON.parse(((byUnknown.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as { ok: boolean }).ok).toBe(true)
+    expect(engine.getProject('nonexistent-ghost-proj')).toBeNull()
+
+    // 5. min_score filtering (default 0.34 drops low-confidence tail hits, min_score=0 disables, min_score=0.99 filters all)
+    const noFloor = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'pointer tunnel hidpi cursor events macOS Windows',
+        min_score: 0,
+        include_visible: true,
+      },
+    })
+    const noFloorJson = JSON.parse(((noFloor.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(noFloorJson.hits.length).toBeGreaterThanOrEqual(2)
+    expect(noFloorJson.hits.some(h => h.score < 0.34)).toBe(true)
+
+    const defaultFloor = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'pointer tunnel hidpi cursor events macOS Windows',
+        include_visible: true,
+      },
+    })
+    const defaultFloorJson = JSON.parse(((defaultFloor.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(defaultFloorJson.hits.length).toBeGreaterThanOrEqual(1)
+    expect(defaultFloorJson.hits.length).toBeLessThan(noFloorJson.hits.length)
+    expect(defaultFloorJson.hits.every(h => h.score >= 0.34)).toBe(true)
+    expect(defaultFloorJson.hits[0]?.id).toBe(mem.id)
+
+    const strictFloor = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'pointer tunnel hidpi cursor events macOS Windows',
+        min_score: 0.99,
+        include_visible: true,
+      },
+    })
+    const strictFloorJson = JSON.parse(((strictFloor.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      hits: unknown[]
+    }
+    expect(strictFloorJson.hits).toHaveLength(0)
   })
 })

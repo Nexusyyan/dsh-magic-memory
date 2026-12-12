@@ -562,7 +562,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
         proj.projectId,
         1,
         'user',
-        '看下为什么测试客户端连接本地缓存代理节点感觉很慢',
+        '\u770b\u4e0b\u4e3a\u4ec0\u4e48\u6d4b\u8bd5\u5ba2\u6237\u7aef\u8fde\u63a5\u672c\u5730\u7f13\u5b58\u4ee3\u7406\u8282\u70b9\u611f\u89c9\u5f88\u6162',
         'agy',
       )
       seed.recordSessionHighlight(
@@ -570,7 +570,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
         proj.projectId,
         2,
         'user',
-        '[Quoted] 这条报错具体指的是什么',
+        '[Quoted] \u8fd9\u6761\u62a5\u9519\u5177\u4f53\u6307\u7684\u662f\u4ec0\u4e48',
         'agy',
       )
 
@@ -602,7 +602,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       )
       expect(startRes.status).toBe(0)
 
-      // 1. Conversational Chinese prompt sharing "看下" and "是什么" with noisy session_highlights
+      // 1. Conversational Chinese prompt sharing common phrases with noisy session_highlights
       //    MUST NOT inject raw `session` highlights!
       const noisyRes = await runHookSubprocessAsync(
         {
@@ -610,7 +610,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
           conversationId: sessionId,
           cwd: repo,
           transcriptPath,
-          lastUserInput: '看下V2 Cache的来源是什么，准备带数据一起清理了',
+          lastUserInput: '\u770b\u4e0bV2 Cache\u7684\u6765\u6e90\u662f\u4ec0\u4e48\uff0c\u51c6\u5907\u5e26\u6570\u636e\u4e00\u8d77\u6e05\u7406\u4e86',
           invocationNum: 1,
         },
         { MAGIC_MEMORY_DB: dbPath },
@@ -787,18 +787,32 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     verify.dispose()
   })
 
-  it('suppresses project-memory injection and Stop extraction in multi-repo container directories', async () => {
+  it('suppresses project-memory injection and Stop extraction in empty multi-repo container directories', async () => {
     const container = makeTempDir('mm-agy-container-')
     const repoA = join(container, 'repo-a')
     const repoB = join(container, 'repo-b')
     execFileSync('git', ['init', '-b', 'main', repoA], { stdio: 'ignore' })
     execFileSync('git', ['init', '-b', 'main', repoB], { stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: repoA, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoA, stdio: 'ignore' })
+    writeFileSync(join(repoA, 'README.md'), '# repo-a\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repoA, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA, stdio: 'ignore' })
 
     const dbDir = makeTempDir()
     const dbPath = join(dbDir, 'memory.db')
     const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
     const containerProj = await seed.resolveAndRegisterProject(container)
+    const repoAProj = await seed.resolveAndRegisterProject(repoA)
     expect(containerProj.isContainerDir).toBe(true)
+    await seed.updateSettings({
+      autoSearch: {
+        enabled: true,
+        scoreThreshold: 0.35,
+        maxHints: 3,
+        minPromptChars: 8,
+      },
+    })
     seed.writeMemory({
       projectId: containerProj.projectId,
       category: 'USER_PROFILE',
@@ -807,13 +821,35 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       importance: 95,
       pinned: true,
     })
-    seed.writeMemory({
+    // Archived container memory (0 active project memories) must still keep container behavior
+    const archivedMem = seed.writeMemory({
       projectId: containerProj.projectId,
       category: 'PROJECT_RULES',
-      content: 'Polluted repo-a memory stuck in parent container dir.',
+      content: 'Archived container memory should not trigger single-domain override.',
       importance: 95,
-      pinned: true,
+    }).memory
+    seed.archiveMemory(archivedMem.id, containerProj.projectId, 'cleanup')
+    // Child repo memory lives under repo-a, NOT containerProj
+    seed.writeMemory({
+      projectId: repoAProj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Repo-a quartz scheduler endpoint runs on port 44118.',
+      importance: 85,
     })
+    // Seed unrelated background memories so SQLite FTS5 BM25 IDF is well-defined
+    for (const content of [
+      'Frontend Vite dev server listens on port 5173 with strictPort enabled.',
+      'Database WAL snapshots use VACUUM INTO followed by integrity_check.',
+      'Release workflow publishes SHA256SUMS.txt alongside macOS DMG artifacts.',
+      'Theme tokens lock dual light and dark contrast ratios inside DESIGN.md.',
+    ]) {
+      seed.writeMemory({
+        projectId: repoAProj.projectId,
+        category: 'ARCHITECTURE',
+        content,
+        importance: 60,
+      })
+    }
     seed.dispose()
 
     const logsDir = makeTempDir('mm-agy-container-logs-')
@@ -848,9 +884,27 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(steps[0]?.systemMessage.systemMessage).toContain('Multi-repo container workspace detected')
     expect(steps[0]?.systemMessage.systemMessage).toContain('all_projects: true')
     expect(steps[0]?.systemMessage.systemMessage).not.toContain('<project-memory')
-    expect(steps[0]?.systemMessage.systemMessage).not.toContain('Polluted repo-a memory')
+    expect(steps[0]?.systemMessage.systemMessage).not.toContain('Archived container memory')
 
-    // Stop in container dir must NOT enqueue into turn_queue
+    // PreInvocation in empty container dir runs cross-project Auto-Search and recalls child repo memory
+    const preRes = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-container-1',
+        cwd: container,
+        transcriptPath,
+        lastUserInput: 'Which port does repo-a quartz scheduler endpoint use?',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(preRes.status).toBe(0)
+    const preMsg = ((preRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(preMsg).toContain('<memory-recall-hint>')
+    expect(preMsg).toContain('44118')
+
+    // Stop in empty container dir must NOT enqueue into turn_queue
     writeFileSync(
       transcriptFullPath,
       `${[
@@ -877,6 +931,152 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(stopRes.status).toBe(0)
     const verify = new MemoryEngine({ dbPath })
     expect(verify.turnQueue.getRecentTurns(10, containerProj.projectId)).toHaveLength(0)
+    verify.dispose()
+  })
+
+  it('overrides isContainerDir when a tool workspace with cloned git tools owns active project memories', async () => {
+    const toolWorkspace = makeTempDir('mm-agy-ai-painting-')
+    const clonedToolA = join(toolWorkspace, 'ComfyUI')
+    const clonedToolB = join(toolWorkspace, 'sd-webui-forge')
+    execFileSync('git', ['init', '-b', 'main', clonedToolA], { stdio: 'ignore' })
+    execFileSync('git', ['init', '-b', 'main', clonedToolB], { stdio: 'ignore' })
+    const unrelatedRepo = makeTempGitRepo()
+
+    const dbDir = makeTempDir()
+    const dbPath = join(dbDir, 'memory.db')
+    const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    const toolProj = await seed.resolveAndRegisterProject(toolWorkspace)
+    const unrelatedProj = await seed.resolveAndRegisterProject(unrelatedRepo)
+    expect(toolProj.isContainerDir).toBe(true)
+
+    await seed.updateSettings({
+      autoSearch: {
+        enabled: true,
+        scoreThreshold: 0.35,
+        maxHints: 4,
+        minPromptChars: 8,
+      },
+    })
+
+    // Seed active project memories directly on the tool workspace (like d:/AI_painting)
+    seed.writeMemory({
+      projectId: toolProj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Always store SDXL checkpoints under models/checkpoints with safetensors format.',
+      importance: 95,
+      pinned: true,
+    })
+    seed.writeMemory({
+      projectId: toolProj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'ComfyUI workflow batch sampler uses euler_ancestral at 28 steps for flux-preview.',
+      importance: 75,
+    })
+    // Seed an unrelated project sharing the same keyword to prove no cross-project bleed!
+    seed.writeMemory({
+      projectId: unrelatedProj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Unrelated bypath flux-preview proxy server runs on port 9999.',
+      importance: 95,
+    })
+    // Seed unrelated background memories so SQLite FTS5 BM25 IDF is well-defined
+    for (const content of [
+      'Frontend Vite dev server listens on port 5173 with strictPort enabled.',
+      'Database WAL snapshots use VACUUM INTO followed by integrity_check.',
+      'Release workflow publishes SHA256SUMS.txt alongside macOS DMG artifacts.',
+      'Theme tokens lock dual light and dark contrast ratios inside DESIGN.md.',
+    ]) {
+      seed.writeMemory({
+        projectId: toolProj.projectId,
+        category: 'ARCHITECTURE',
+        content,
+        importance: 60,
+      })
+    }
+    seed.dispose()
+
+    const logsDir = makeTempDir('mm-agy-toolws-logs-')
+    const transcriptPath = join(logsDir, 'transcript.jsonl')
+    const transcriptFullPath = join(logsDir, 'transcript_full.jsonl')
+    const turnLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Check ComfyUI flux-preview sampler settings</USER_REQUEST>',
+      }),
+    ]
+    writeFileSync(transcriptFullPath, `${turnLines.join('\n')}\n`, 'utf8')
+    writeFileSync(transcriptPath, `${turnLines.join('\n')}\n`, 'utf8')
+
+    // 1. SessionStart MUST inject <project-memory> baseline (NOT multi-repo container notice)
+    const startRes = runHookSubprocess(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-toolws-1',
+        cwd: toolWorkspace,
+        transcriptPath,
+        lastUserInput: 'Check ComfyUI flux-preview sampler settings',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(startRes.status).toBe(0)
+    const startMsg = ((startRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(startMsg).toContain('<project-memory')
+    expect(startMsg).toContain('SDXL checkpoints')
+    expect(startMsg).not.toContain('Multi-repo container workspace detected')
+
+    // 2. PreInvocation Auto-Search MUST stay project-scoped (recalls own memory, ZERO bleed from unrelatedRepo)
+    const preRes = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-toolws-1',
+        cwd: toolWorkspace,
+        transcriptPath,
+        lastUserInput: 'What sampler settings do we use for flux-preview?',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(preRes.status).toBe(0)
+    const preMsg = ((preRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(preMsg).toContain('<memory-recall-hint>')
+    expect(preMsg).toContain('euler_ancestral')
+    expect(preMsg).not.toContain('9999')
+    expect(preMsg).not.toContain('bypath')
+
+    // 3. Stop hook MUST enqueue turn into turn_queue for toolProj (NOT silently skip!)
+    writeFileSync(
+      transcriptFullPath,
+      `${[
+        ...turnLines,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          content: 'Confirmed euler_ancestral at 28 steps for flux-preview workflows.',
+        }),
+      ].join('\n')}\n`,
+      'utf8',
+    )
+    const stopRes = runHookSubprocess(
+      {
+        hookEventName: 'Stop',
+        conversationId: 'conv-toolws-1',
+        cwd: toolWorkspace,
+        transcriptPath,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(stopRes.status).toBe(0)
+    const verify = new MemoryEngine({ dbPath })
+    const queued = verify.turnQueue.getRecentTurns(10, toolProj.projectId)
+    expect(queued).toHaveLength(1)
+    expect(queued[0]?.projectId).toBe(toolProj.projectId)
     verify.dispose()
   })
 

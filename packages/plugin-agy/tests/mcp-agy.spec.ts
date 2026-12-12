@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,9 +10,11 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID, type AuxiliaryLlmAdapter } from '@magic-memory/core'
 import {
+  DEFAULT_MCP_SEARCH_MIN_SCORE,
   MAGIC_MEMORY_APP_URI,
   MCP_APP_MIME_TYPE,
   createMagicMemoryMcpServer,
+  resolveMcpMinScore,
 } from '../src/mcp-agy.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -297,6 +300,23 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       1,
       'assistant',
       'Verbatim chat transcript mentioning daemon port 19456 daemon port 19456 during debugging.',
+      'agy',
+    )
+    // Seed unrelated background highlights so SQLite FTS5 BM25 IDF is well-defined
+    handle.engine.recordSessionHighlight(
+      'sess-prior-bg-1',
+      projForHighlight.projectId,
+      1,
+      'assistant',
+      'Reviewed Vite CSS tokens and light theme contrast ratios in UI package.',
+      'agy',
+    )
+    handle.engine.recordSessionHighlight(
+      'sess-prior-bg-2',
+      projForHighlight.projectId,
+      1,
+      'assistant',
+      'Prepared macOS launchd plist dry-run verification checklist.',
       'agy',
     )
 
@@ -738,5 +758,191 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       GLOBAL_PROJECT_ID,
       realProj.projectId,
     ])
+  })
+
+  it('resolves project_id via case-insensitive display_name and filesystem path, and applies min_score floor in ctx_search', async () => {
+    const dbDir = makeTempDir('mm-mcp-resolve-db-')
+    const repoParent = makeTempDir('mm-mcp-repos-')
+    const deskexDir = join(repoParent, 'deskex')
+    const deskexSubdir = join(deskexDir, 'packages', 'app')
+    mkdirSync(deskexSubdir, { recursive: true })
+    execFileSync('git', ['init', '-b', 'main', deskexDir], { stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: deskexDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: deskexDir, stdio: 'ignore' })
+    writeFileSync(join(deskexDir, 'README.md'), '# deskex\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: deskexDir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: deskexDir, stdio: 'ignore' })
+
+    const dbPath = join(dbDir, 'memory.db')
+    const handle = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: false,
+      defaultCwd: dbDir,
+    })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-resolve-and-min-score', version: '1.0.0' })
+
+    await Promise.all([handle.server.connect(serverTransport), client.connect(clientTransport)])
+    disposers.push(async () => {
+      await client.close()
+      await handle.dispose()
+    })
+
+    // Helper unit assertions for resolveMcpMinScore
+    expect(DEFAULT_MCP_SEARCH_MIN_SCORE).toBe(0.34)
+    expect(resolveMcpMinScore(undefined)).toBe(0.34)
+    expect(resolveMcpMinScore(0)).toBeUndefined()
+    expect(resolveMcpMinScore(-0.5)).toBeUndefined()
+    expect(resolveMcpMinScore(1.5)).toBe(1)
+    expect(resolveMcpMinScore(0.55)).toBe(0.55)
+
+    // Verify ctx_search schema advertises min_score
+    const tools = await client.listTools()
+    const searchTool = tools.tools.find(t => t.name === 'ctx_search')
+    expect(searchTool?.inputSchema.properties).toHaveProperty('min_score')
+
+    // Register deskex git project and seed strong + weak tail memories
+    const deskexProj = await handle.engine.resolveAndRegisterProject(deskexDir)
+    expect(deskexProj.projectId.startsWith('git:')).toBe(true)
+    expect(deskexProj.displayName).toBe('deskex')
+
+    const strongMem = handle.engine.writeMemory({
+      projectId: deskexProj.projectId,
+      category: 'ARCHITECTURE',
+      content: 'Deskex dual-cursor hidpi bridge synchronizes macOS and Windows pointer coordinates.',
+      importance: 90,
+    }).memory
+    // Seed background corpus + a weak tangential hit so score gap is well-defined
+    handle.engine.writeMemory({
+      projectId: deskexProj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Telemetry heartbeat window uses 30s backoff with jitter and bridge log rotation.',
+      importance: 10,
+    })
+    for (const filler of [
+      'Installer builds signed MSIX bundles for Windows release workflows.',
+      'Clipboard sync ignores binary images larger than 20 MiB.',
+      'Tray icon uses monochrome template glyph on macOS.',
+      'Audio loopback stream defaults to 48 kHz stereo PCM.',
+      'Settings modal stores theme preference in local JSON.',
+    ]) {
+      handle.engine.writeMemory({
+        projectId: deskexProj.projectId,
+        category: 'CONFIG_VALUES',
+        content: filler,
+        importance: 50,
+      })
+    }
+
+    // 1. Case-insensitive display_name fallback: "deskex" and "DESKEX" both resolve to git:<sha>
+    const byLower = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'deskex', query: 'dual-cursor hidpi bridge', includeVisible: true },
+    })
+    expect(byLower.isError).not.toBe(true)
+    const lowerData = byLower.structuredContent as {
+      projectId: string
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(lowerData.projectId).toBe(deskexProj.projectId)
+    expect(lowerData.hits.some(h => h.id === strongMem.id)).toBe(true)
+
+    const byUpper = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'DESKEX', query: 'dual-cursor hidpi bridge', includeVisible: true },
+    })
+    const upperData = byUpper.structuredContent as { projectId: string; hits: Array<{ id: number }> }
+    expect(upperData.projectId).toBe(deskexProj.projectId)
+    expect(upperData.hits.some(h => h.id === strongMem.id)).toBe(true)
+
+    // 2. Filesystem path project_id (both repo root and nested subdir) resolves to git:<sha>
+    const byRootPath = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: deskexDir, query: 'dual-cursor hidpi bridge', includeVisible: true },
+    })
+    expect((byRootPath.structuredContent as { projectId: string }).projectId).toBe(deskexProj.projectId)
+
+    const bySubdirPath = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: deskexSubdir, query: 'dual-cursor hidpi bridge', includeVisible: true },
+    })
+    expect((bySubdirPath.structuredContent as { projectId: string }).projectId).toBe(deskexProj.projectId)
+
+    // 3. Duplicate displayName tie-breaking: most active memories wins over empty ghost; exact case breaks ties
+    handle.engine.upsertProject('dir:dup-alpha-empty', 'Alpha', '/tmp/alpha-empty')
+    handle.engine.upsertProject('dir:dup-alpha-rich', 'alpha', '/tmp/alpha-rich')
+    handle.engine.writeMemory({
+      projectId: 'dir:dup-alpha-rich',
+      category: 'PROJECT_RULES',
+      content: 'Alpha rich project rule for tiebreak verification.',
+      importance: 85,
+    })
+    const dupRes = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'Alpha', query: 'tiebreak verification', includeVisible: true },
+    })
+    const dupData = dupRes.structuredContent as { projectId: string; hits: Array<{ content: string }> }
+    expect(dupData.projectId).toBe('dir:dup-alpha-rich')
+    expect(dupData.hits).toHaveLength(1)
+
+    handle.engine.upsertProject('dir:dup-beta-upper', 'Beta', '/tmp/beta-upper')
+    handle.engine.upsertProject('dir:dup-beta-lower', 'beta', '/tmp/beta-lower')
+    handle.engine.writeMemory({
+      projectId: 'dir:dup-beta-upper',
+      category: 'PROJECT_RULES',
+      content: 'Beta exactcase upper token.',
+      importance: 80,
+    })
+    handle.engine.writeMemory({
+      projectId: 'dir:dup-beta-lower',
+      category: 'PROJECT_RULES',
+      content: 'Beta exactcase lower token.',
+      importance: 80,
+    })
+    const exactCaseRes = await client.callTool({
+      name: 'ctx_search',
+      arguments: { project_id: 'Beta', query: 'exactcase', includeVisible: true },
+    })
+    expect((exactCaseRes.structuredContent as { projectId: string }).projectId).toBe('dir:dup-beta-upper')
+
+    // 4. min_score filtering: default 0.34 drops low-confidence tail hits, min_score=0 returns them, min_score=0.99 drops all
+    const allUnfiltered = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'dual-cursor hidpi bridge pointer coordinates',
+        min_score: 0,
+        includeVisible: true,
+      },
+    })
+    const unfilteredHits = (allUnfiltered.structuredContent as { hits: Array<{ id: number; score: number }> }).hits
+    expect(unfilteredHits.length).toBeGreaterThanOrEqual(2)
+    expect(unfilteredHits.some(h => h.score < 0.34)).toBe(true)
+
+    const defaultFiltered = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'dual-cursor hidpi bridge pointer coordinates',
+        includeVisible: true,
+      },
+    })
+    const defaultHits = (defaultFiltered.structuredContent as { hits: Array<{ id: number; score: number }> }).hits
+    expect(defaultHits.length).toBeGreaterThanOrEqual(1)
+    expect(defaultHits.length).toBeLessThan(unfilteredHits.length)
+    expect(defaultHits.every(h => h.score >= 0.34)).toBe(true)
+    expect(defaultHits[0]?.id).toBe(strongMem.id)
+
+    const strictFiltered = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'dual-cursor hidpi bridge pointer coordinates',
+        min_score: 0.99,
+        includeVisible: true,
+      },
+    })
+    expect((strictFiltered.structuredContent as { hits: unknown[] }).hits).toHaveLength(0)
   })
 })
