@@ -8,12 +8,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID, type AuxiliaryLlmAdapter } from '@magic-memory/core'
+import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID, QUEUE_WORKER_LEASE_KEY, type AuxiliaryLlmAdapter } from '@magic-memory/core'
 import {
   DEFAULT_MCP_SEARCH_MIN_SCORE,
   MAGIC_MEMORY_APP_URI,
   MCP_APP_MIME_TYPE,
   createMagicMemoryMcpServer,
+  isLocalDaemonRunning,
   resolveMcpMinScore,
 } from '../src/mcp-agy.js'
 
@@ -84,7 +85,6 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     for (const expected of [
       'ctx_memory',
       'ctx_search',
-      'ctx_note',
       'ctx_status',
       'ctx_extract',
       'ctx_dream',
@@ -93,6 +93,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     ]) {
       expect(byName.has(expected), `missing tool ${expected}`).toBe(true)
     }
+    expect(byName.has('ctx_note')).toBe(false)
 
     const openTool = byName.get('open_magic_memory') as Record<string, unknown>
     expect(openTool['_meta']).toEqual({
@@ -229,7 +230,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(item.text).toContain('LIVE DEV OVERRIDE')
   })
 
-  it('executes ctx_memory, ctx_search, ctx_note, ctx_status, ctx_extract, ctx_dream, and magic_memory_rpc end-to-end', async () => {
+  it('executes ctx_memory, ctx_search, ctx_status, ctx_extract, ctx_dream, and magic_memory_rpc end-to-end', async () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'memory.db')
 
@@ -345,26 +346,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(sessionHits.length).toBeGreaterThan(0)
     expect(sessionHits.every(h => h.source === 'session')).toBe(true)
 
-    // 3. ctx_note add -> list -> read -> dismiss
-    const addNoteRes = await client.callTool({
-      name: 'ctx_note',
-      arguments: {
-        action: 'add',
-        title: 'Wave 2E checklist',
-        content: 'Verify MCP App builds cleanly under 5 MiB.',
-        cwd: dir,
-      },
-    })
-    const noteId = (addNoteRes.structuredContent as { note: { id: number } }).note.id
-    expect(noteId).toBeGreaterThan(0)
-
-    const dismissNoteRes = await client.callTool({
-      name: 'ctx_note',
-      arguments: { action: 'dismiss', id: noteId, cwd: dir },
-    })
-    expect((dismissNoteRes.structuredContent as { note: { status: string } }).note.status).toBe('dismissed')
-
-    // 4. Enqueue an AGY turn and force immediate drain via ctx_extract
+    // 3. Enqueue an AGY turn and force immediate drain via ctx_extract (verifying single worker:turn_queue lease)
     const proj = await handle.engine.resolveAndRegisterProject(dir)
     handle.engine.turnQueue.enqueueTurn({
       sourceHarness: 'agy',
@@ -373,6 +355,15 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       userPrompt: 'Make sure PreInvocation never blocks on network embeddings.',
       assistantResponse: 'Updated PreInvocation to override embedding provider to off for <15ms latency.',
     })
+    const heldLease = handle.engine.leases.acquire(QUEUE_WORKER_LEASE_KEY, 60_000)
+    expect(heldLease).not.toBeNull()
+    const busyExtract = await client.callTool({
+      name: 'ctx_extract',
+      arguments: { project_id: proj.projectId, force: true },
+    })
+    expect((busyExtract.structuredContent as { skippedReason?: string }).skippedReason).toBe('worker_busy')
+    heldLease?.release()
+
     const extractRes = await client.callTool({
       name: 'ctx_extract',
       arguments: { project_id: proj.projectId, force: true },
@@ -381,12 +372,10 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       batchesProcessed: number
       turnsProcessed: number
       factsPromoted: number
-      observationsRecorded: number
     }
     expect(extSc.batchesProcessed).toBe(1)
     expect(extSc.turnsProcessed).toBe(1)
     expect(extSc.factsPromoted).toBe(1)
-    expect(extSc.observationsRecorded).toBe(0)
 
     // 5. ctx_status with runDoctor
     const statusRes = await client.callTool({
@@ -688,7 +677,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(ovVal.overview.project.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(ovVal.overview.activeMemoryCount).toBe(0)
     expect(ovVal.overview.globalProfileCount).toBe(1)
-    expect(ovVal.overview.dreamerTasks.map(t => t.taskName)).toEqual(['review-user-memories'])
+    expect(ovVal.overview.dreamerTasks.map(t => t.taskName)).toEqual(['housekeep'])
     expect(ovVal.projects.map(p => p.projectId)).toEqual([GLOBAL_PROJECT_ID, realProj.projectId])
 
     // 4. Active no-project AGY session: explicit session_id/project_id stays scoped to __global__,
@@ -743,14 +732,14 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const activeWorkspaceOpen = await client.callTool({ name: 'open_magic_memory', arguments: {} })
     expect((activeWorkspaceOpen.structuredContent as { projectId: string }).projectId).toBe(realProj.projectId)
 
-    // 6. Dreamer on __global__ only triggers review-user-memories
+    // 6. Dreamer on __global__ only triggers housekeep
     const dreamRes = await client.callTool({
       name: 'ctx_dream',
       arguments: { project_id: GLOBAL_PROJECT_ID },
     })
     expect(dreamRes.isError).not.toBe(true)
     const dreamRuns = (dreamRes.structuredContent as { runs: Array<{ taskName: string }> }).runs
-    expect(dreamRuns.map(r => r.taskName)).toEqual(['review-user-memories'])
+    expect(dreamRuns.map(r => r.taskName)).toEqual(['housekeep'])
 
     // Still only the explicitly registered realProjectDir exists in listProjects() (non-global default)
     expect(handle.engine.listProjects().map(p => p.projectId)).toEqual([realProj.projectId])
@@ -954,5 +943,72 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       },
     })
     expect((strictFiltered.structuredContent as { hits: unknown[] }).hits).toHaveLength(0)
+  })
+
+  it('backs off background polling when a live local daemon is running and seamlessly takes over when daemon stops', async () => {
+    const dir = makeTempDir('mm-mcp-daemon-backoff-')
+    const dbPath = join(dir, 'memory.db')
+    const statePath = join(dir, 'daemon.json')
+
+    // Unit checks for isLocalDaemonRunning
+    expect(isLocalDaemonRunning(process.env, statePath)).toBe(false)
+    writeFileSync(statePath, JSON.stringify({ pid: process.pid }), 'utf8')
+    expect(isLocalDaemonRunning(process.env, statePath)).toBe(false) // ignores self PID
+    writeFileSync(statePath, JSON.stringify({ pid: 999_999_999 }), 'utf8')
+    expect(isLocalDaemonRunning(process.env, statePath)).toBe(false) // dead PID
+    writeFileSync(statePath, JSON.stringify({ pid: process.ppid }), 'utf8')
+    expect(isLocalDaemonRunning(process.env, statePath)).toBe(true) // live external PID
+
+    const extractionXml = [
+      '<extract>',
+      '  <episode type="work" importance="80">',
+      '    <title>Fallback drain after daemon stop</title>',
+      '    <summary>mcp-agy seamlessly resumed queue draining after local daemon stopped.</summary>',
+      '    <decision>Yield background ticks while daemon is alive</decision>',
+      '  </episode>',
+      '  <facts>',
+      '    <fact category="ARCHITECTURE" importance="82">mcp-agy backs off background polling when local daemon.json PID is alive.</fact>',
+      '  </facts>',
+      '</extract>',
+    ].join('\n')
+
+    let daemonOnline = true
+    const handle = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: true,
+      bgTickIntervalMs: 60,
+      isDaemonRunning: () => daemonOnline,
+      defaultCwd: dir,
+      llmAdapter: createMockLlmAdapter(extractionXml),
+    })
+    disposers.push(() => handle.dispose())
+
+    const proj = await handle.engine.resolveAndRegisterProject(dir)
+    // Enqueue a turn older than the 300s idle debounce so any active tick drains it immediately
+    handle.engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 'sess-backoff-1',
+      userPrompt: 'Verify mcp-agy yields background polling to daemon.',
+      assistantResponse: 'Confirmed single-responsibility background boundary.',
+      createdAt: Date.now() - 400_000,
+    })
+
+    // While daemon is online, mcp-agy stays backed off and does NOT drain the turn
+    expect(handle.isDaemonBackedOff()).toBe(true)
+    await new Promise(r => setTimeout(r, 180))
+    expect(handle.isDaemonBackedOff()).toBe(true)
+    expect(handle.engine.turnQueue.getQueueStats().pending).toBe(1)
+
+    // Once daemon goes offline, mcp-agy seamlessly takes over draining on the next tick
+    daemonOnline = false
+    const deadline = Date.now() + 2_000
+    while (Date.now() < deadline && handle.engine.turnQueue.getQueueStats().processed === 0) {
+      await new Promise(r => setTimeout(r, 40))
+    }
+    expect(handle.isDaemonBackedOff()).toBe(false)
+    expect(handle.engine.turnQueue.getQueueStats().processed).toBe(1)
+    expect(handle.engine.listMemories({ projectId: proj.projectId })).toHaveLength(1)
   })
 })

@@ -201,10 +201,8 @@ describe('AGY transcript-parser', () => {
     expect(scan4.hasCompaction).toBe(false)
     expect(scan4.latestCompactionLine).toBeNull()
 
-    // Full incremental parse also records the exact compaction line
+    // Full incremental parse skips CHECKPOINT records and yields only conversational entries
     const inc = parseTranscriptIncremental(fullPath, 0)
-    expect(inc.hasCompaction).toBe(true)
-    expect(inc.latestCompactionLine).toBe(3)
     expect(inc.entries.map(e => e.text)).toEqual(['Initial prompt', 'Continue after compact'])
   })
 

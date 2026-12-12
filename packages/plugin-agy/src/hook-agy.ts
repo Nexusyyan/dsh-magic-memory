@@ -3,10 +3,9 @@
  *
  * Design guarantees:
  * - Instant recursion guard (`AGY_INTERNAL_INVOCATION=1` / `MAGIC_MEMORY_INTERNAL=1`).
- * - Strict fail-open outer boundary: never crashes or blocks AGY; always outputs valid JSON (`{}` on fallback).
- * - Fast execution: reuses cached session project identity, runs structured Auto-Search
- *   (`memory`, `episode`, `note` only -- excluding raw `session` chat highlights) with bounded-latency
- *   remote embeddings (automatic fail-open fallback to offline CJK+FTS5), and zero blocking LLM calls in `Stop`.
+ * - Strict fail-open outer boundary: never crashes or blocks AGY; always outputs valid JSON (`{}`).
+ * - Delegates baseline rendering, container-dir override, and bounded-latency Auto-Search recall
+ *   to `@magic-memory/core`'s canonical `injection-coordinator.ts`.
  * - 100% KV-cache preservation: SHA-256 `lastUserInput` dedup defers tool-call loops with `{}`.
  */
 
@@ -17,15 +16,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   GLOBAL_PROJECT_ID,
   MemoryEngine,
-  effectiveAutoSearchPromptLength,
+  buildAndCommitBaseline,
+  isEffectiveContainerDir,
   isMultiRepoContainerDir,
   normalizeCanonicalPath,
-  renderAutoSearchHint,
-  renderBaselinePayload,
-  renderDeltaPayload,
   resolveSharedDbPath,
-  sanitizeAutoSearchPrompt,
-  type ResolvedConfig,
+  runAutoSearchRecall,
 } from '@magic-memory/core'
 import { GLOBAL_DISPLAY_NAME, resolveHookProjectDir } from './project-context.js'
 import {
@@ -55,9 +51,7 @@ export interface AgyHookPayload {
 }
 
 export interface AgyInjectStep {
-  readonly systemMessage: {
-    readonly systemMessage: string
-  }
+  readonly systemMessage: { readonly systemMessage: string }
 }
 
 export interface AgyHookOutput {
@@ -70,19 +64,6 @@ export interface HandleHookOptions {
   readonly env?: NodeJS.ProcessEnv
 }
 
-export function isInternalInvocationEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env['AGY_INTERNAL_INVOCATION'] === '1' || env['MAGIC_MEMORY_INTERNAL'] === '1'
-}
-
-function sha256Hex(text: string): string {
-  return createHash('sha256').update(text).digest('hex')
-}
-
-function resolveSessionId(payload: AgyHookPayload): string {
-  const id = payload.conversationId?.trim()
-  return id && id.length > 0 ? id : 'agy-default-session'
-}
-
 interface ResolvedHookProject {
   readonly projectId: string
   readonly displayName: string
@@ -91,22 +72,32 @@ interface ResolvedHookProject {
   readonly isGlobalOnly: boolean
 }
 
-function resolveEffectiveContainerDir(
+export function isInternalInvocationEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env['AGY_INTERNAL_INVOCATION'] === '1' || env['MAGIC_MEMORY_INTERNAL'] === '1'
+}
+
+const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex')
+const toInjectStep = (text: string): AgyInjectStep => ({ systemMessage: { systemMessage: text } })
+
+function resolveSessionId(payload: AgyHookPayload): string {
+  const id = payload.conversationId?.trim()
+  return id && id.length > 0 ? id : 'agy-default-session'
+}
+
+function toHookProject(
   engine: MemoryEngine,
   projectId: string,
-  isContainerDir: boolean,
-): boolean {
-  if (!isContainerDir || projectId === GLOBAL_PROJECT_ID) {
-    return false
+  displayName: string,
+  canonicalRoot: string,
+  rawContainerDir: boolean,
+): ResolvedHookProject {
+  return {
+    projectId,
+    displayName,
+    canonicalRoot,
+    isContainerDir: isEffectiveContainerDir(engine, { projectId, isContainerDir: rawContainerDir }),
+    isGlobalOnly: false,
   }
-  return (
-    engine.listMemories({
-      projectId,
-      scope: 'project',
-      status: 'active',
-      limit: 1,
-    }).length === 0
-  )
 }
 
 async function resolveProjectFast(
@@ -116,34 +107,15 @@ async function resolveProjectFast(
   forceGitProbe: boolean,
 ): Promise<ResolvedHookProject> {
   if (projectDir === null) {
-    // If an already-active project session omits cwd on a later hook, keep its bound project.
     const existingSession = engine.getSessionState(sessionId)
     if (existingSession?.projectId && existingSession.projectId !== GLOBAL_PROJECT_ID) {
       const existingProj = engine.getProject(existingSession.projectId)
       if (existingProj) {
-        const rawContainerDir = existingProj.projectId.startsWith('dir:')
-          ? isMultiRepoContainerDir(existingProj.canonicalRoot)
-          : false
-        return {
-          projectId: existingProj.projectId,
-          displayName: existingProj.displayName,
-          canonicalRoot: existingProj.canonicalRoot,
-          isContainerDir: resolveEffectiveContainerDir(
-            engine,
-            existingProj.projectId,
-            rawContainerDir,
-          ),
-          isGlobalOnly: false,
-        }
+        const rawContainer = existingProj.projectId.startsWith('dir:') ? isMultiRepoContainerDir(existingProj.canonicalRoot) : false
+        return toHookProject(engine, existingProj.projectId, existingProj.displayName, existingProj.canonicalRoot, rawContainer)
       }
     }
-    return {
-      projectId: GLOBAL_PROJECT_ID,
-      displayName: GLOBAL_DISPLAY_NAME,
-      canonicalRoot: '',
-      isContainerDir: false,
-      isGlobalOnly: true,
-    }
+    return { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, canonicalRoot: '', isContainerDir: false, isGlobalOnly: true }
   }
 
   if (!forceGitProbe) {
@@ -151,99 +123,22 @@ async function resolveProjectFast(
     const existingSession = engine.getSessionState(sessionId)
     if (existingSession?.projectId) {
       const existingProj = engine.getProject(existingSession.projectId)
-      if (
-        existingProj &&
-        existingProj.canonicalRoot &&
-        (normDir === existingProj.canonicalRoot || normDir.startsWith(`${existingProj.canonicalRoot}/`))
-      ) {
-        const rawContainerDir = existingProj.projectId.startsWith('dir:')
-          ? isMultiRepoContainerDir(existingProj.canonicalRoot)
-          : false
-        return {
-          projectId: existingProj.projectId,
-          displayName: existingProj.displayName,
-          canonicalRoot: existingProj.canonicalRoot,
-          isContainerDir: resolveEffectiveContainerDir(
-            engine,
-            existingProj.projectId,
-            rawContainerDir,
-          ),
-          isGlobalOnly: false,
-        }
+      if (existingProj?.canonicalRoot && (normDir === existingProj.canonicalRoot || normDir.startsWith(`${existingProj.canonicalRoot}/`))) {
+        const rawContainer = existingProj.projectId.startsWith('dir:') ? isMultiRepoContainerDir(existingProj.canonicalRoot) : false
+        return toHookProject(engine, existingProj.projectId, existingProj.displayName, existingProj.canonicalRoot, rawContainer)
       }
     }
 
-    // Exact canonicalRoot match from previously registered projects avoids spawning `git`
     for (const proj of engine.listProjects()) {
       if (proj.canonicalRoot && normDir === proj.canonicalRoot) {
-        const rawContainerDir = proj.projectId.startsWith('dir:')
-          ? isMultiRepoContainerDir(proj.canonicalRoot)
-          : false
-        return {
-          projectId: proj.projectId,
-          displayName: proj.displayName,
-          canonicalRoot: proj.canonicalRoot,
-          isContainerDir: resolveEffectiveContainerDir(
-            engine,
-            proj.projectId,
-            rawContainerDir,
-          ),
-          isGlobalOnly: false,
-        }
+        const rawContainer = proj.projectId.startsWith('dir:') ? isMultiRepoContainerDir(proj.canonicalRoot) : false
+        return toHookProject(engine, proj.projectId, proj.displayName, proj.canonicalRoot, rawContainer)
       }
     }
   }
 
   const resolved = await engine.resolveAndRegisterProject(projectDir)
-  return {
-    projectId: resolved.projectId,
-    displayName: resolved.displayName,
-    canonicalRoot: resolved.canonicalRoot,
-    isContainerDir: resolveEffectiveContainerDir(
-      engine,
-      resolved.projectId,
-      resolved.isContainerDir,
-    ),
-    isGlobalOnly: false,
-  }
-}
-
-function buildBaselineStep(
-  engine: MemoryEngine,
-  projectId: string,
-  displayName: string,
-  cfg: ResolvedConfig,
-  skipProjectMemory = false,
-  globalOnly = false,
-): {
-  readonly step: AgyInjectStep | null
-  readonly includedIds: readonly number[]
-  readonly maxMemoryId: number
-  readonly maxMutationId: number
-  readonly profileVersion: number
-} {
-  const effectiveSkipProject = skipProjectMemory || globalOnly
-  const baseline = engine.getBaselineMemories(projectId)
-  const notes = effectiveSkipProject ? [] : engine.listNotes(projectId, false)
-  const rendered = renderBaselinePayload({
-    displayName,
-    userProfile: baseline.userProfile,
-    projectMemories: effectiveSkipProject ? [] : baseline.projectMemories,
-    workspaceMemories: effectiveSkipProject ? [] : baseline.workspaceMemories,
-    activeNotes: notes,
-    userProfileBudgetTokens: cfg.userProfileBudgetTokens,
-    baselineBudgetTokens: cfg.baselineBudgetTokens,
-    globalOnly,
-    containerDir: skipProjectMemory && !globalOnly,
-  })
-
-  return {
-    step: rendered ? { systemMessage: { systemMessage: rendered.text } } : null,
-    includedIds: rendered ? rendered.includedIds : [],
-    maxMemoryId: baseline.maxMemoryId,
-    maxMutationId: baseline.maxMutationId,
-    profileVersion: baseline.profileVersion,
-  }
+  return toHookProject(engine, resolved.projectId, resolved.displayName, resolved.canonicalRoot, resolved.isContainerDir)
 }
 
 export async function handleHookEvent(
@@ -251,45 +146,33 @@ export async function handleHookEvent(
   options: HandleHookOptions = {},
 ): Promise<AgyHookOutput> {
   const env = options.env ?? process.env
-  if (isInternalInvocationEnv(env)) {
-    return {}
-  }
+  if (isInternalInvocationEnv(env)) return {}
 
   const eventName = payload.hookEventName?.trim()
-  if (eventName !== 'SessionStart' && eventName !== 'PreInvocation' && eventName !== 'Stop') {
-    return {}
-  }
+  if (eventName !== 'SessionStart' && eventName !== 'PreInvocation' && eventName !== 'Stop') return {}
 
   const ownsEngine = !options.engine
-  const engine =
-    options.engine ??
-    new MemoryEngine(
-      { dbPath: options.dbPath ?? resolveSharedDbPath(env) },
-      { defaultHarness: 'agy' },
-    )
+  const engine = options.engine ?? new MemoryEngine({ dbPath: options.dbPath ?? resolveSharedDbPath(env) }, { defaultHarness: 'agy' })
 
   try {
     const cfg = engine.getConfig()
-    if (!cfg.enabled) {
-      return {}
-    }
+    if (!cfg.enabled) return {}
 
     const sessionId = resolveSessionId(payload)
     const projectDir = resolveHookProjectDir(payload, env, import.meta.url)
 
+    // -- 1. SessionStart ------------------------------------------------------
     if (eventName === 'SessionStart') {
       const project = await resolveProjectFast(engine, sessionId, projectDir, true)
       const currentLineCount = countTranscriptLines(payload.transcriptPath)
       const transcriptKind = inspectTranscriptSessionKind(payload.transcriptPath)
       const cleanedStartInput = cleanUserInput(payload.lastUserInput ?? '')
 
-      // In AGY, main sessions write step 0 (USER_INPUT) before SessionStart fires, while
-      // subagents fire SessionStart on an empty transcript with empty lastUserInput.
-      // Defer injection when subagent isolation is active; PreInvocation confirms or falls back.
+      // Main sessions write step 0 (USER_INPUT) before SessionStart, while subagents fire
+      // SessionStart on an empty transcript with empty lastUserInput. Defer when isolated.
       const deferForSubagentCheck =
-        cfg.includeSubagents !== 'full' &&
-        (transcriptKind === 'subagent' ||
-          (transcriptKind === 'empty' && cleanedStartInput.length === 0))
+        cfg.subagentPolicy !== 'full'
+        && (transcriptKind === 'subagent' || (transcriptKind === 'empty' && cleanedStartInput.length === 0))
 
       if (deferForSubagentCheck) {
         engine.updateSessionState(sessionId, project.projectId, true, {
@@ -310,39 +193,26 @@ export async function handleHookEvent(
         return {}
       }
 
-      const built = buildBaselineStep(
-        engine,
-        project.projectId,
-        project.displayName,
-        cfg,
-        project.isContainerDir,
-        project.isGlobalOnly,
-      )
-      engine.updateSessionState(sessionId, project.projectId, isSubagent, {
+      const baseline = buildAndCommitBaseline(engine, {
+        sessionId,
+        projectId: project.projectId,
+        displayName: project.displayName,
         sourceHarness: 'agy',
-        baselineInjectedAt: Date.now(),
-        baselineMaxMemoryId: built.maxMemoryId,
-        baselineMaxMutationId: built.maxMutationId,
-        baselineProfileVersion: built.profileVersion,
-        injectedMemoryIds: built.includedIds,
-        hintedKeys: [],
+        isSubagent,
+        isContainerDir: project.isContainerDir,
+        isGlobalOnly: project.isGlobalOnly,
         lastTranscriptLine: currentLineCount,
         incTotalSteps: 1,
       })
-
-      return built.step ? { injectSteps: [built.step] } : {}
+      return baseline.rendered ? { injectSteps: [toInjectStep(baseline.rendered.text)] } : {}
     }
 
+    // -- 2. PreInvocation -----------------------------------------------------
     if (eventName === 'PreInvocation') {
       const project = await resolveProjectFast(engine, sessionId, projectDir, false)
       const transcriptKind = inspectTranscriptSessionKind(payload.transcriptPath)
       const cleanedInput = cleanUserInput(payload.lastUserInput ?? '')
-      const state = engine.ensureSessionState(
-        sessionId,
-        project.projectId,
-        transcriptKind === 'subagent',
-        'agy',
-      )
+      const state = engine.ensureSessionState(sessionId, project.projectId, transcriptKind === 'subagent', 'agy')
 
       const isSubagent =
         transcriptKind === 'subagent'
@@ -351,7 +221,7 @@ export async function handleHookEvent(
             ? false
             : state.isSubagent
 
-      if (isSubagent && cfg.includeSubagents !== 'full') {
+      if (isSubagent && cfg.subagentPolicy !== 'full') {
         engine.updateSessionState(sessionId, project.projectId, true, {
           sourceHarness: 'agy',
           incTotalSteps: 1,
@@ -361,219 +231,94 @@ export async function handleHookEvent(
       }
 
       const injectSteps: AgyInjectStep[] = []
-
-      let activeInjectedIds: readonly number[] = state.injectedMemoryIds
-      let activeHintedKeys: readonly string[] = state.hintedKeys
       let didInitialBaseline = false
-      let didReanchor = false
-      let nextLastTranscriptLine = state.lastTranscriptLine
-      let nextLastCompactionSeq = state.lastCompactionSeq
-      let nextBaselineAt = state.baselineInjectedAt ?? undefined
-      let nextMaxMemoryId = state.baselineMaxMemoryId
-      let nextMaxMutationId = state.baselineMaxMutationId
-      let nextProfileVersion = state.baselineProfileVersion
-      let nextPendingSync = state.pendingSyncRequested
 
-      // 0. Lazy fallback baseline for main sessions whose SessionStart fired before line 0 existed
+      // 0. Lazy fallback baseline for main sessions whose SessionStart fired on an empty transcript
       if (cfg.injectOnStart && state.baselineInjectedAt === null) {
-        const built = buildBaselineStep(
-          engine,
-          project.projectId,
-          project.displayName,
-          cfg,
-          project.isContainerDir,
-          project.isGlobalOnly,
-        )
-        if (built.step) {
-          injectSteps.push(built.step)
-        }
+        const baseline = buildAndCommitBaseline(engine, {
+          sessionId,
+          projectId: project.projectId,
+          displayName: project.displayName,
+          sourceHarness: 'agy',
+          isSubagent,
+          isContainerDir: project.isContainerDir,
+          isGlobalOnly: project.isGlobalOnly,
+        })
+        if (baseline.rendered) injectSteps.push(toInjectStep(baseline.rendered.text))
         didInitialBaseline = true
-        activeInjectedIds = built.includedIds
-        activeHintedKeys = []
-        nextBaselineAt = Date.now()
-        nextMaxMemoryId = built.maxMemoryId
-        nextMaxMutationId = built.maxMutationId
-        nextProfileVersion = built.profileVersion
-        nextPendingSync = false
       }
 
-      // 1. Check incrementally for a new Compaction CHECKPOINT (ignoring Browser checkpoints)
+      // 1. Incremental check for a new Compaction CHECKPOINT (ignoring Browser checkpoints)
       if (!didInitialBaseline && cfg.reanchorAfterCompaction && payload.transcriptPath) {
         const scan = scanForCompactionSince(payload.transcriptPath, state.lastTranscriptLine)
         if (scan.hasCompaction && scan.latestCompactionLine !== null) {
           const compactionWatermark = scan.latestCompactionLine + 1
-          const isNewCompaction =
-            compactionWatermark > state.lastCompactionSeq || scan.totalLines < state.lastTranscriptLine
+          const isNewCompaction = compactionWatermark > state.lastCompactionSeq || scan.totalLines < state.lastTranscriptLine
           if (isNewCompaction) {
-            const built = buildBaselineStep(
-              engine,
-              project.projectId,
-              project.displayName,
-              cfg,
-              project.isContainerDir,
-              project.isGlobalOnly,
-            )
-            if (built.step) {
-              injectSteps.push(built.step)
-            }
-            didReanchor = true
-            activeInjectedIds = built.includedIds
-            activeHintedKeys = []
-            nextBaselineAt = Date.now()
-            nextMaxMemoryId = built.maxMemoryId
-            nextMaxMutationId = built.maxMutationId
-            nextProfileVersion = built.profileVersion
-            nextLastCompactionSeq = compactionWatermark
-            // Advance strictly past the CHECKPOINT line so Stop still captures any USER_INPUT after it
-            nextLastTranscriptLine =
-              scan.totalLines < state.lastTranscriptLine
-                ? compactionWatermark
-                : Math.max(state.lastTranscriptLine, compactionWatermark)
-            nextPendingSync = false
+            const nextTranscriptLine = scan.totalLines < state.lastTranscriptLine
+              ? compactionWatermark
+              : Math.max(state.lastTranscriptLine, compactionWatermark)
+            const baseline = buildAndCommitBaseline(engine, {
+              sessionId,
+              projectId: project.projectId,
+              displayName: project.displayName,
+              sourceHarness: 'agy',
+              isSubagent,
+              isContainerDir: project.isContainerDir,
+              isGlobalOnly: project.isGlobalOnly,
+              isReanchor: true,
+              lastCompactionSeq: compactionWatermark,
+              lastTranscriptLine: nextTranscriptLine,
+            })
+            if (baseline.rendered) injectSteps.push(toInjectStep(baseline.rendered.text))
           }
         }
       }
 
-      // 2. Honor pending manual sync delta if requested from UI and not just anchored
-      if (!didInitialBaseline && !didReanchor && state.pendingSyncRequested) {
-        const delta = engine.getDeltaSinceWatermark(
-          project.projectId,
-          state.baselineMaxMemoryId,
-          state.baselineMaxMutationId,
-        )
-        const renderedDelta = renderDeltaPayload({
-          newMemories: delta.newMemories,
-          mutations: delta.mutations,
-          budgetTokens: cfg.deltaBudgetTokens,
-        })
-        if (renderedDelta) {
-          injectSteps.push({ systemMessage: { systemMessage: renderedDelta.text } })
-          activeInjectedIds = Array.from(new Set([...activeInjectedIds, ...renderedDelta.includedIds]))
-        }
-        nextMaxMemoryId = delta.maxMemoryId
-        nextMaxMutationId = delta.maxMutationId
-        nextPendingSync = false
-      }
-
-      // 3. Deduplicate lastUserInput by SHA-256 to preserve 100% KV-cache during tool-call loops
+      // 2. Deduplicate lastUserInput by SHA-256 to preserve 100% KV-cache during tool-call loops
       const inputHash = cleanedInput.length > 0 ? sha256Hex(cleanedInput) : null
-      const isUnchangedInput = !inputHash || inputHash === state.lastUserInputHash
-
-      if (isUnchangedInput) {
+      if (!inputHash || inputHash === state.lastUserInputHash) {
         engine.updateSessionState(sessionId, project.projectId, isSubagent, {
           sourceHarness: 'agy',
-          baselineInjectedAt: nextBaselineAt,
-          baselineMaxMemoryId: nextMaxMemoryId,
-          baselineMaxMutationId: nextMaxMutationId,
-          baselineProfileVersion: nextProfileVersion,
-          injectedMemoryIds: activeInjectedIds,
-          hintedKeys: activeHintedKeys,
-          lastCompactionSeq: nextLastCompactionSeq,
-          lastTranscriptLine: nextLastTranscriptLine,
-          pendingSyncRequested: nextPendingSync,
           incTotalSteps: 1,
           incDeferSteps: injectSteps.length === 0 ? 1 : 0,
-          incReanchorCount: didReanchor ? 1 : 0,
         })
         return injectSteps.length > 0 ? { injectSteps } : {}
       }
 
-      // 4. Genuine new user input: run structured Auto-Search (`memory`, `episode`, `note` only --
-      //    matching DSH and excluding noisy raw `session` highlights). Sanitizes paths/mentions,
-      //    suppresses same-session self-echoes and already-hinted items, and runs cross-project
-      //    with a stricter threshold in global-only and multi-repo container directories.
-      let autoSearchHitsInc = 0
-      const autoSearchQuery = sanitizeAutoSearchPrompt(cleanedInput)
-      if (
-        cfg.autoSearch.enabled
-        && effectiveAutoSearchPromptLength(autoSearchQuery) >= cfg.autoSearch.minPromptChars
-      ) {
-        const HOOK_EMBEDDING_TIMEOUT_MS = 4_000
-        const hookSearchConfig: ResolvedConfig = cfg.embedding.provider !== 'off'
-          ? {
-              ...cfg,
-              embedding: {
-                ...cfg.embedding,
-                timeoutMs: Math.min(cfg.embedding.timeoutMs, HOOK_EMBEDDING_TIMEOUT_MS),
-              },
-            }
-          : cfg
-        const useCrossProjectSearch = project.isGlobalOnly || project.isContainerDir
-        const effectiveReanchorCount = state.reanchorCount + (didReanchor ? 1 : 0)
-        const sessionVisibleSinceMs =
-          effectiveReanchorCount > 0 && nextBaselineAt !== undefined
-            ? nextBaselineAt
-            : undefined
-        const searchRes = await engine.searchEngine.search(
-          {
-            query: autoSearchQuery,
-            projectId: project.projectId,
-            allProjects: useCrossProjectSearch,
-            sessionId,
-            sources: ['memory', 'episode', 'note'],
-            limit: cfg.autoSearch.maxHints,
-            includeVisible: false,
-            excludeKeys: activeHintedKeys,
-            maxEpisodesPerSession: 1,
-            sameSessionBeforeVisiblePenalty: 0.07,
-            ...(sessionVisibleSinceMs !== undefined ? { sessionVisibleSinceMs } : {}),
-            recordRetrieval: false,
-          },
-          hookSearchConfig,
-          new Set(activeInjectedIds),
-        )
-        const effectiveThreshold = useCrossProjectSearch
-          ? Math.min(0.64, cfg.autoSearch.scoreThreshold + 0.04)
-          : cfg.autoSearch.scoreThreshold
-        const hint = renderAutoSearchHint(searchRes.hits, effectiveThreshold)
-        if (hint) {
-          injectSteps.push({ systemMessage: { systemMessage: hint.text } })
-          autoSearchHitsInc = hint.hitCount
-          const newKeys = hint.qualifiedHits.map(h => `${h.source}:${h.id}`)
-          activeHintedKeys = Array.from(new Set([...activeHintedKeys, ...newKeys]))
-        }
-      }
+      // 3. Genuine new user input: run bounded-latency Auto-Search recall via InjectionCoordinator
+      const recall = await runAutoSearchRecall(engine, {
+        sessionId,
+        projectId: project.projectId,
+        sourceHarness: 'agy',
+        rawPrompt: cleanedInput,
+        isSubagent,
+        isContainerDir: project.isContainerDir,
+        isGlobalOnly: project.isGlobalOnly,
+      })
+      if (recall) injectSteps.push(toInjectStep(recall.hint.text))
 
       engine.updateSessionState(sessionId, project.projectId, isSubagent, {
         sourceHarness: 'agy',
-        baselineInjectedAt: nextBaselineAt,
-        baselineMaxMemoryId: nextMaxMemoryId,
-        baselineMaxMutationId: nextMaxMutationId,
-        baselineProfileVersion: nextProfileVersion,
-        injectedMemoryIds: activeInjectedIds,
-        hintedKeys: activeHintedKeys,
-        lastCompactionSeq: nextLastCompactionSeq,
         lastUserInputHash: inputHash,
-        lastTranscriptLine: nextLastTranscriptLine,
-        pendingSyncRequested: nextPendingSync,
         incTotalSteps: 1,
         incDeferSteps: injectSteps.length === 0 ? 1 : 0,
-        incReanchorCount: didReanchor ? 1 : 0,
-        incAutoSearchHits: autoSearchHitsInc,
       })
-
       return injectSteps.length > 0 ? { injectSteps } : {}
     }
 
-    // Event: Stop
-    if (!payload.transcriptPath) {
-      return {}
-    }
+    // -- 3. Stop --------------------------------------------------------------
+    if (!payload.transcriptPath) return {}
 
     const project = await resolveProjectFast(engine, sessionId, projectDir, false)
     const transcriptKind = inspectTranscriptSessionKind(payload.transcriptPath)
-    const state = engine.ensureSessionState(
-      sessionId,
-      project.projectId,
-      transcriptKind === 'subagent',
-      'agy',
-    )
+    const state = engine.ensureSessionState(sessionId, project.projectId, transcriptKind === 'subagent', 'agy')
     const isSubagent = state.isSubagent || transcriptKind === 'subagent'
 
     if (
-      (isSubagent && cfg.includeSubagents !== 'full') ||
-      project.isContainerDir ||
-      (project.isGlobalOnly && !cfg.extractor.enabled && !cfg.dreamer.userMemoriesEnabled)
+      (isSubagent && cfg.subagentPolicy !== 'full')
+      || project.isContainerDir
+      || (project.isGlobalOnly && !cfg.extractor.enabled)
     ) {
       const currentLines = countTranscriptLines(payload.transcriptPath)
       if (currentLines !== state.lastTranscriptLine || isSubagent !== state.isSubagent) {
@@ -586,19 +331,11 @@ export async function handleHookEvent(
     }
 
     const parsed = parseTranscriptIncremental(payload.transcriptPath, state.lastTranscriptLine)
-
-    if (parsed.nextLineIndex === state.lastTranscriptLine && parsed.entries.length === 0) {
-      return {}
-    }
+    if (parsed.nextLineIndex === state.lastTranscriptLine && parsed.entries.length === 0) return {}
 
     const turn = extractTurnFromSteps(parsed.entries, payload.lastUserInput)
-
-    // Skip empty or canceled turns with no new assistant response
     if (!turn.hasAssistantResponse) {
-      if (
-        payload.terminationReason === 'USER_CANCELED' &&
-        parsed.nextLineIndex !== state.lastTranscriptLine
-      ) {
+      if (payload.terminationReason === 'USER_CANCELED' && parsed.nextLineIndex !== state.lastTranscriptLine) {
         engine.updateSessionState(sessionId, project.projectId, isSubagent, {
           sourceHarness: 'agy',
           lastTranscriptLine: parsed.nextLineIndex,
@@ -607,17 +344,9 @@ export async function handleHookEvent(
       return {}
     }
 
-    for (const highlight of turn.highlights) {
-      engine.recordSessionHighlight(
-        sessionId,
-        project.projectId,
-        highlight.seq,
-        highlight.role,
-        highlight.content,
-        'agy',
-      )
+    for (const hl of turn.highlights) {
+      engine.recordSessionHighlight(sessionId, project.projectId, hl.seq, hl.role, hl.content, 'agy')
     }
-
     engine.turnQueue.enqueueTurn({
       sourceHarness: 'agy',
       projectId: project.projectId,
@@ -627,17 +356,13 @@ export async function handleHookEvent(
       assistantResponse: turn.assistantResponse,
       toolSummary: turn.toolSummary,
     })
-
     engine.updateSessionState(sessionId, project.projectId, isSubagent, {
       sourceHarness: 'agy',
       lastTranscriptLine: parsed.nextLineIndex,
     })
-
     return {}
   } finally {
-    if (ownsEngine) {
-      engine.dispose()
-    }
+    if (ownsEngine) engine.dispose()
   }
 }
 
@@ -655,10 +380,9 @@ async function runHookCli(): Promise<void> {
     process.stdout.write('{}\n')
     return
   }
-
   try {
     const raw = (await readStdinText()).trim()
-    if (raw.length === 0) {
+    if (!raw) {
       process.stdout.write('{}\n')
       return
     }
@@ -670,8 +394,7 @@ async function runHookCli(): Promise<void> {
     const result = await handleHookEvent(parsed as AgyHookPayload)
     process.stdout.write(`${JSON.stringify(result)}\n`)
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    process.stderr.write(`[magic-memory:hook-agy] fail-open error: ${msg}\n`)
+    process.stderr.write(`[magic-memory:hook-agy] fail-open error: ${err instanceof Error ? err.message : String(err)}\n`)
     process.stdout.write('{}\n')
   }
 }

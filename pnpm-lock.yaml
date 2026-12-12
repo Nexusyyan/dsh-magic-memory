@@ -67,6 +67,9 @@ importers:
       '@magic-memory/core':
         specifier: workspace:*
         version: link:../core
+      '@magic-memory/daemon':
+        specifier: workspace:*
+        version: link:../daemon
       '@magic-memory/ui':
         specifier: workspace:*
         version: link:../ui

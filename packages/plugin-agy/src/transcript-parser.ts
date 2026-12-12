@@ -3,15 +3,13 @@
  * `transcript_full.jsonl` format auditing.
  *
  * Key invariants:
- * - Prefers sibling `transcript_full.jsonl` over `transcript.jsonl` to avoid
- *   `truncated_fields` middle-truncation and double-encoded `tool_calls[].args`.
- * - Tracks incremental progress strictly by 0-based JSONL `line_index` (NEVER
- *   `step_index`, which rewinds or repeats on retries/reverts).
- * - Distinguishes real Compaction Checkpoints (`# Resuming from a compaction` +
- *   numeric `input_tokens`) from Browser Session Checkpoints (`# Browser Session Checkpoint`).
- * - Strips `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, and `<SYSTEM_MESSAGE>`,
- *   unwraps `<USER_REQUEST>...</USER_REQUEST>`, compacts `GENERIC` tool output to <=600 chars,
- *   and filters self-injected Magic Memory tags to eliminate feedback loops.
+ * - Prefers sibling `transcript_full.jsonl` over `transcript.jsonl`.
+ * - Tracks incremental progress strictly by 0-based JSONL `line_index` (never `step_index`).
+ * - Protects against incomplete trailing torn-write lines.
+ * - Distinguishes true Compaction Checkpoints (`# Resuming from a compaction` + numeric
+ *   `input_tokens`) from Browser Session Checkpoints (`# Browser Session Checkpoint`).
+ * - Unwraps `<USER_REQUEST>`, strips metadata/system wrappers, compacts `GENERIC` tool
+ *   output to <=600 chars, and filters self-injected Magic Memory envelopes.
  */
 
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
@@ -29,9 +27,7 @@ const BROWSER_CHECKPOINT_PREFIX = '# Browser Session Checkpoint'
 export type TranscriptSessionKind = 'main' | 'subagent' | 'empty'
 
 export interface ParsedTranscriptStep {
-  /** 0-based JSONL line index (strictly monotonic watermark). */
   readonly lineIndex: number
-  /** Raw `step_index` from AGY (informational only; may repeat or rewind). */
   readonly stepIndex: number | null
   readonly role: 'user' | 'assistant' | 'tool_result'
   readonly stepType: 'USER_INPUT' | 'PLANNER_RESPONSE' | 'GENERIC'
@@ -53,9 +49,6 @@ export interface IncrementalTranscriptResult {
   readonly nextLineIndex: number
   readonly totalLines: number
   readonly entries: readonly ParsedTranscriptStep[]
-  readonly compactions: readonly CompactionCheckpoint[]
-  readonly hasCompaction: boolean
-  readonly latestCompactionLine: number | null
 }
 
 export interface CompactionScanResult {
@@ -72,73 +65,91 @@ export interface ExtractedTurnSummary {
   readonly toolSummary: string
   readonly hasAssistantResponse: boolean
   readonly highlights: readonly {
-    /** 1-based monotonic sequence derived from JSONL `lineIndex + 1`. */
     readonly seq: number
     readonly role: 'user' | 'assistant'
     readonly content: string
   }[]
 }
 
-/**
- * Resolve the preferred AGY transcript file:
- * checks sibling `transcript_full.jsonl` first, falling back to `transcriptPath`.
- */
-export function resolveTranscriptFile(transcriptPath: string | undefined | null): string | null {
-  const raw = transcriptPath?.trim()
-  if (!raw) return null
-
-  const fullCandidate = join(dirname(raw), 'transcript_full.jsonl')
-  if (isReadableFile(fullCandidate)) {
-    return fullCandidate
-  }
-  if (isReadableFile(raw)) {
-    return raw
-  }
-  return null
+interface TranscriptLinesSlice {
+  readonly resolvedPath: string | null
+  readonly lines: readonly string[]
+  readonly totalLines: number
+  readonly effectiveStart: number
+  readonly endsWithNewline: boolean
 }
 
 function isReadableFile(filePath: string): boolean {
   try {
-    if (!existsSync(filePath)) return false
-    return statSync(filePath).isFile()
+    return existsSync(filePath) && statSync(filePath).isFile()
   } catch {
     return false
   }
 }
 
-/** Split raw JSONL file text into logical lines, tracking whether the file ends cleanly with a newline. */
+/** Prefer sibling `transcript_full.jsonl` over `transcriptPath`. */
+export function resolveTranscriptFile(transcriptPath: string | undefined | null): string | null {
+  const raw = transcriptPath?.trim()
+  if (!raw) return null
+  const fullCandidate = join(dirname(raw), 'transcript_full.jsonl')
+  if (isReadableFile(fullCandidate)) return fullCandidate
+  return isReadableFile(raw) ? raw : null
+}
+
 function splitJsonlLines(raw: string): { readonly lines: string[]; readonly endsWithNewline: boolean } {
-  if (raw.length === 0) {
-    return { lines: [], endsWithNewline: true }
-  }
+  if (raw.length === 0) return { lines: [], endsWithNewline: true }
   const endsWithNewline = raw.endsWith('\n')
   const parts = raw.split(/\r?\n/)
-  if (endsWithNewline && parts.length > 0 && parts[parts.length - 1] === '') {
-    parts.pop()
-  }
+  if (endsWithNewline && parts.length > 0 && parts[parts.length - 1] === '') parts.pop()
   return { lines: parts, endsWithNewline }
+}
+
+/** Shared reader resolving the preferred transcript file and computing a safe 0-based line slice. */
+function readTranscriptLinesSlice(
+  transcriptPath: string | undefined | null,
+  startLineIndex = 0,
+): TranscriptLinesSlice {
+  const normalizedStart = Math.max(0, Math.floor(startLineIndex))
+  const resolvedPath = resolveTranscriptFile(transcriptPath)
+  if (!resolvedPath) {
+    return { resolvedPath: null, lines: [], totalLines: 0, effectiveStart: normalizedStart, endsWithNewline: true }
+  }
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8')
+    const { lines, endsWithNewline } = splitJsonlLines(raw)
+    const totalLines = lines.length
+    const effectiveStart = normalizedStart > totalLines ? 0 : normalizedStart
+    return { resolvedPath, lines, totalLines, effectiveStart, endsWithNewline }
+  } catch {
+    return { resolvedPath, lines: [], totalLines: 0, effectiveStart: normalizedStart, endsWithNewline: true }
+  }
 }
 
 /** Count complete JSONL lines in the resolved transcript file (0 if absent/unreadable). */
 export function countTranscriptLines(transcriptPath: string | undefined | null): number {
-  const resolved = resolveTranscriptFile(transcriptPath)
-  if (!resolved) return 0
+  return readTranscriptLinesSlice(transcriptPath, 0).totalLines
+}
+
+function parseLineAsRecord(line: string): Record<string, unknown> | null {
+  const trimmed = line.trim()
+  if (!trimmed) return null
   try {
-    const raw = readFileSync(resolved, 'utf8')
-    return splitJsonlLines(raw).lines.length
+    const parsed = JSON.parse(trimmed) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
   } catch {
-    return 0
+    return null
   }
 }
 
+const asOptionalNumber = (val: unknown): number | null => (typeof val === 'number' && Number.isFinite(val) ? val : null)
+
 /**
- * O(1) peek at the opening lines of an AGY transcript to distinguish interactive main
- * sessions (`step 0 = USER_INPUT`) from subagent sessions (`SYSTEM_MESSAGE` with
- * `[Message] timestamp=... sender=<parentId>` and no opening `USER_INPUT`).
+ * O(1) 32KB head probe distinguishing interactive main sessions (`USER_INPUT`)
+ * from subagent sessions (`SYSTEM_MESSAGE` with `[Message] timestamp=... sender=...`).
  */
-export function inspectTranscriptSessionKind(
-  transcriptPath: string | undefined | null,
-): TranscriptSessionKind {
+export function inspectTranscriptSessionKind(transcriptPath: string | undefined | null): TranscriptSessionKind {
   const resolved = resolveTranscriptFile(transcriptPath)
   if (!resolved) return 'empty'
 
@@ -154,67 +165,29 @@ export function inspectTranscriptSessionKind(
     return 'empty'
   } finally {
     if (fd !== null) {
-      try {
-        closeSync(fd)
-      } catch {
-        // Ignore close errors
-      }
+      try { closeSync(fd) } catch { /* ignore */ }
     }
   }
 
-  const lines = chunk.split(/\r?\n/)
   let checked = 0
-  for (const rawLine of lines) {
+  for (const rawLine of chunk.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
-    if (trimmed.length === 0) continue
+    if (!trimmed) continue
     checked += 1
     const obj = parseLineAsRecord(trimmed)
     if (obj) {
-      const stepType = obj['type']
-      if (stepType === 'USER_INPUT') {
-        return 'main'
-      }
-      if (stepType === 'SYSTEM_MESSAGE') {
-        const content = typeof obj['content'] === 'string' ? obj['content'] : ''
-        if (SUBAGENT_MESSAGE_RE.test(content)) {
-          return 'subagent'
-        }
+      if (obj['type'] === 'USER_INPUT') return 'main'
+      if (obj['type'] === 'SYSTEM_MESSAGE' && typeof obj['content'] === 'string' && SUBAGENT_MESSAGE_RE.test(obj['content'])) {
+        return 'subagent'
       }
     }
     if (checked >= 3) break
   }
-
   return 'empty'
 }
 
-/** Return true if text contains any self-injected Magic Memory XML envelope. */
 export function isSelfInjectedMemoryText(text: string): boolean {
   return SELF_INJECTED_TAG_RE.test(text)
-}
-
-/**
- * Unwrap `<USER_REQUEST>...</USER_REQUEST>` and strip `<ADDITIONAL_METADATA>`,
- * `<USER_SETTINGS_CHANGE>`, and `<SYSTEM_MESSAGE>` blocks from AGY user inputs.
- */
-export function cleanUserInput(raw: string): string {
-  if (!raw || raw.trim().length === 0) return ''
-
-  // Extract explicit <USER_REQUEST> blocks when present — this isolates the genuine user prompt
-  // cleanly from surrounding <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>, or <SYSTEM_MESSAGE>.
-  const requestBlocks: string[] = []
-  const reqRe = /<USER_REQUEST\b[^>]*>([\s\S]*?)<\/USER_REQUEST>/gi
-  let match: RegExpExecArray | null
-  while ((match = reqRe.exec(raw)) !== null) {
-    const inner = stripUserWrapperNoise(match[1] ?? '').trim()
-    if (inner.length > 0) {
-      requestBlocks.push(inner)
-    }
-  }
-  if (requestBlocks.length > 0) {
-    return requestBlocks.join('\n\n').trim()
-  }
-
-  return stripUserWrapperNoise(raw).trim()
 }
 
 function stripUserWrapperNoise(text: string): string {
@@ -226,12 +199,20 @@ function stripUserWrapperNoise(text: string): string {
     .replace(/\n{3,}/g, '\n\n')
 }
 
-/**
- * Compact AGY `GENERIC` tool output:
- * - strips repeated `Created At:` / `Completed At:` timestamp preambles
- * - collapses excessive whitespace
- * - truncates strictly to `<= maxChars` (default 600 chars)
- */
+/** Unwrap `<USER_REQUEST>` blocks and strip AGY metadata/system wrappers from user input. */
+export function cleanUserInput(raw: string): string {
+  if (!raw || !raw.trim()) return ''
+  const requestBlocks: string[] = []
+  const reqRe = /<USER_REQUEST\b[^>]*>([\s\S]*?)<\/USER_REQUEST>/gi
+  let match: RegExpExecArray | null
+  while ((match = reqRe.exec(raw)) !== null) {
+    const inner = stripUserWrapperNoise(match[1] ?? '').trim()
+    if (inner) requestBlocks.push(inner)
+  }
+  return requestBlocks.length > 0 ? requestBlocks.join('\n\n').trim() : stripUserWrapperNoise(raw).trim()
+}
+
+/** Strip timestamp preambles and truncate `GENERIC` tool output strictly to `<= maxChars`. */
 export function compactToolOutput(raw: string, maxChars: number = MAX_COMPACT_TOOL_OUTPUT_CHARS): string {
   if (!raw) return ''
   const stripped = raw
@@ -241,232 +222,100 @@ export function compactToolOutput(raw: string, maxChars: number = MAX_COMPACT_TO
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
-
-  if (stripped.length === 0) return ''
-  if (stripped.length <= maxChars) return stripped
-  const keep = Math.max(0, maxChars - 3)
-  return `${stripped.slice(0, keep).trimEnd()}...`
+  if (!stripped || stripped.length <= maxChars) return stripped
+  return `${stripped.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`
 }
 
-/**
- * Identify a real AGY Context Compaction checkpoint while rejecting
- * Browser Session Checkpoints and non-compaction checkpoint records.
- */
+/** Identify a real AGY Context Compaction checkpoint while rejecting Browser Session Checkpoints. */
 export function isCompactionCheckpointRecord(obj: Record<string, unknown>): boolean {
   if (obj['type'] !== 'CHECKPOINT') return false
   const content = obj['content']
   if (typeof content !== 'string') return false
-  if (content.startsWith(BROWSER_CHECKPOINT_PREFIX)) return false
-  if (!content.startsWith(COMPACTION_PREFIX)) return false
+  if (content.startsWith(BROWSER_CHECKPOINT_PREFIX) || !content.startsWith(COMPACTION_PREFIX)) return false
   return typeof obj['input_tokens'] === 'number' && Number.isFinite(obj['input_tokens'])
 }
 
-function parseLineAsRecord(line: string): Record<string, unknown> | null {
-  const trimmed = line.trim()
-  if (trimmed.length === 0) return null
-  try {
-    const parsed = JSON.parse(trimmed) as unknown
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
-    return parsed as Record<string, unknown>
-  } catch {
-    return null
-  }
-}
-
-function asOptionalNumber(val: unknown): number | null {
-  return typeof val === 'number' && Number.isFinite(val) ? val : null
-}
-
-/**
- * Incrementally parse AGY transcript lines starting at 0-based `startLineIndex`.
- * Never relies on `step_index` for ordering or watermarks.
- */
+/** Incrementally parse AGY transcript lines starting at 0-based `startLineIndex`. */
 export function parseTranscriptIncremental(
   transcriptPath: string | undefined | null,
   startLineIndex = 0,
 ): IncrementalTranscriptResult {
-  const resolvedPath = resolveTranscriptFile(transcriptPath)
-  const normalizedStart = Math.max(0, Math.floor(startLineIndex))
-  if (!resolvedPath) {
+  const slice = readTranscriptLinesSlice(transcriptPath, startLineIndex)
+  if (!slice.resolvedPath || slice.totalLines === 0) {
     return {
-      resolvedPath: null,
-      startLineIndex: normalizedStart,
-      nextLineIndex: normalizedStart,
-      totalLines: 0,
+      resolvedPath: slice.resolvedPath,
+      startLineIndex: slice.effectiveStart,
+      nextLineIndex: slice.effectiveStart,
+      totalLines: slice.totalLines,
       entries: [],
-      compactions: [],
-      hasCompaction: false,
-      latestCompactionLine: null,
     }
   }
-
-  let raw: string
-  try {
-    raw = readFileSync(resolvedPath, 'utf8')
-  } catch {
-    return {
-      resolvedPath,
-      startLineIndex: normalizedStart,
-      nextLineIndex: normalizedStart,
-      totalLines: 0,
-      entries: [],
-      compactions: [],
-      hasCompaction: false,
-      latestCompactionLine: null,
-    }
-  }
-
-  const { lines, endsWithNewline } = splitJsonlLines(raw)
-  const totalLines = lines.length
-  // If file was truncated/recreated smaller than previous watermark, reset to 0
-  const effectiveStart = normalizedStart > totalLines ? 0 : normalizedStart
 
   const entries: ParsedTranscriptStep[] = []
-  const compactions: CompactionCheckpoint[] = []
-  let nextLineIndex = effectiveStart
+  let nextLineIndex = slice.effectiveStart
 
-  for (let lineIndex = effectiveStart; lineIndex < totalLines; lineIndex++) {
-    const line = lines[lineIndex] ?? ''
-    if (line.trim().length === 0) {
+  for (let lineIndex = slice.effectiveStart; lineIndex < slice.totalLines; lineIndex++) {
+    const line = slice.lines[lineIndex] ?? ''
+    if (!line.trim()) {
       nextLineIndex = lineIndex + 1
       continue
     }
 
     const obj = parseLineAsRecord(line)
     if (!obj) {
-      // If the very last line has no trailing newline and fails JSON.parse, treat as torn write
-      // and leave watermark before it so the next incremental pass picks it up once flushed.
-      if (!endsWithNewline && lineIndex === totalLines - 1) {
-        break
-      }
+      if (!slice.endsWithNewline && lineIndex === slice.totalLines - 1) break
       nextLineIndex = lineIndex + 1
       continue
     }
 
     nextLineIndex = lineIndex + 1
     const stepType = obj['type']
+    if (stepType === 'CHECKPOINT') continue
+
+    const rawContent = typeof obj['content'] === 'string' ? obj['content'] : ''
+    if (!rawContent.trim()) continue
+
     const stepIndex = asOptionalNumber(obj['step_index'])
     const createdAt = typeof obj['created_at'] === 'string' ? obj['created_at'] : undefined
 
-    if (stepType === 'CHECKPOINT') {
-      if (isCompactionCheckpointRecord(obj)) {
-        const content = obj['content'] as string
-        compactions.push({
-          lineIndex,
-          stepIndex,
-          inputTokens: obj['input_tokens'] as number,
-          createdAt,
-          contentPreview: content.slice(0, 240),
-        })
-      }
-      continue
-    }
-
-    const rawContent = typeof obj['content'] === 'string' ? obj['content'] : ''
-    if (rawContent.trim().length === 0) continue
-
     if (stepType === 'USER_INPUT') {
       const cleaned = cleanUserInput(rawContent)
-      if (cleaned.length === 0 || isSelfInjectedMemoryText(cleaned)) continue
-      entries.push({
-        lineIndex,
-        stepIndex,
-        role: 'user',
-        stepType: 'USER_INPUT',
-        text: cleaned,
-        createdAt,
-      })
-      continue
-    }
-
-    if (stepType === 'PLANNER_RESPONSE') {
+      if (!cleaned || isSelfInjectedMemoryText(cleaned)) continue
+      entries.push({ lineIndex, stepIndex, role: 'user', stepType: 'USER_INPUT', text: cleaned, createdAt })
+    } else if (stepType === 'PLANNER_RESPONSE') {
       const text = rawContent.trim()
-      if (text.length === 0 || isSelfInjectedMemoryText(text)) continue
-      entries.push({
-        lineIndex,
-        stepIndex,
-        role: 'assistant',
-        stepType: 'PLANNER_RESPONSE',
-        text,
-        createdAt,
-      })
-      continue
-    }
-
-    if (stepType === 'GENERIC') {
+      if (!text || isSelfInjectedMemoryText(text)) continue
+      entries.push({ lineIndex, stepIndex, role: 'assistant', stepType: 'PLANNER_RESPONSE', text, createdAt })
+    } else if (stepType === 'GENERIC') {
       if (isSelfInjectedMemoryText(rawContent)) continue
       const compact = compactToolOutput(rawContent, MAX_COMPACT_TOOL_OUTPUT_CHARS)
-      if (compact.length === 0 || isSelfInjectedMemoryText(compact)) continue
-      entries.push({
-        lineIndex,
-        stepIndex,
-        role: 'tool_result',
-        stepType: 'GENERIC',
-        text: compact,
-        createdAt,
-      })
+      if (!compact || isSelfInjectedMemoryText(compact)) continue
+      entries.push({ lineIndex, stepIndex, role: 'tool_result', stepType: 'GENERIC', text: compact, createdAt })
     }
   }
 
-  const latestCompactionLine =
-    compactions.length > 0 ? compactions[compactions.length - 1]!.lineIndex : null
-
   return {
-    resolvedPath,
-    startLineIndex: effectiveStart,
+    resolvedPath: slice.resolvedPath,
+    startLineIndex: slice.effectiveStart,
     nextLineIndex,
-    totalLines,
+    totalLines: slice.totalLines,
     entries,
-    compactions,
-    hasCompaction: compactions.length > 0,
-    latestCompactionLine,
   }
 }
 
-/**
- * Lightweight scan from `fromLineIndex` specifically looking for new Compaction `CHECKPOINT`
- * lines. Skips `JSON.parse` on lines that do not mention `"CHECKPOINT"` so PreInvocation stays <5ms.
- */
+/** Lightweight scan from `fromLineIndex` looking solely for true Compaction `CHECKPOINT` lines. */
 export function scanForCompactionSince(
   transcriptPath: string | undefined | null,
   fromLineIndex = 0,
 ): CompactionScanResult {
-  const resolvedPath = resolveTranscriptFile(transcriptPath)
-  if (!resolvedPath) {
-    return {
-      resolvedPath: null,
-      totalLines: 0,
-      compactions: [],
-      hasCompaction: false,
-      latestCompactionLine: null,
-    }
-  }
-
-  let raw: string
-  try {
-    raw = readFileSync(resolvedPath, 'utf8')
-  } catch {
-    return {
-      resolvedPath,
-      totalLines: 0,
-      compactions: [],
-      hasCompaction: false,
-      latestCompactionLine: null,
-    }
-  }
-
-  const { lines } = splitJsonlLines(raw)
-  const totalLines = lines.length
-  const normalizedStart = Math.max(0, Math.floor(fromLineIndex))
-  const effectiveStart = normalizedStart > totalLines ? 0 : normalizedStart
+  const slice = readTranscriptLinesSlice(transcriptPath, fromLineIndex)
   const compactions: CompactionCheckpoint[] = []
 
-  for (let lineIndex = effectiveStart; lineIndex < totalLines; lineIndex++) {
-    const line = lines[lineIndex] ?? ''
+  for (let lineIndex = slice.effectiveStart; lineIndex < slice.totalLines; lineIndex++) {
+    const line = slice.lines[lineIndex] ?? ''
     if (!line.includes('CHECKPOINT')) continue
     const obj = parseLineAsRecord(line)
-    if (!obj) continue
-    if (!isCompactionCheckpointRecord(obj)) continue
+    if (!obj || !isCompactionCheckpointRecord(obj)) continue
     compactions.push({
       lineIndex,
       stepIndex: asOptionalNumber(obj['step_index']),
@@ -476,22 +325,17 @@ export function scanForCompactionSince(
     })
   }
 
-  const latestCompactionLine =
-    compactions.length > 0 ? compactions[compactions.length - 1]!.lineIndex : null
-
+  const latestCompactionLine = compactions.length > 0 ? compactions[compactions.length - 1]!.lineIndex : null
   return {
-    resolvedPath,
-    totalLines,
+    resolvedPath: slice.resolvedPath,
+    totalLines: slice.totalLines,
     compactions,
     hasCompaction: compactions.length > 0,
     latestCompactionLine,
   }
 }
 
-/**
- * Collapse parsed incremental steps from a turn into structured fields suitable for
- * `session_highlights` and `TurnQueueManager.enqueueTurn()`.
- */
+/** Collapse parsed incremental steps into fields for `session_highlights` and `turn_queue`. */
 export function extractTurnFromSteps(
   steps: readonly ParsedTranscriptStep[],
   fallbackUserInput?: string,
@@ -504,29 +348,19 @@ export function extractTurnFromSteps(
   for (const step of steps) {
     if (step.role === 'user') {
       userParts.push(step.text)
-      highlights.push({
-        seq: step.lineIndex + 1,
-        role: 'user',
-        content: step.text,
-      })
+      highlights.push({ seq: step.lineIndex + 1, role: 'user', content: step.text })
     } else if (step.role === 'assistant') {
       assistantParts.push(step.text)
-      highlights.push({
-        seq: step.lineIndex + 1,
-        role: 'assistant',
-        content: step.text,
-      })
+      highlights.push({ seq: step.lineIndex + 1, role: 'assistant', content: step.text })
     } else if (step.role === 'tool_result') {
       toolParts.push(step.text)
     }
   }
 
   let userPrompt = userParts.join('\n\n').trim()
-  if (userPrompt.length === 0 && fallbackUserInput) {
+  if (!userPrompt && fallbackUserInput) {
     const cleanedFallback = cleanUserInput(fallbackUserInput)
-    if (cleanedFallback.length > 0 && !isSelfInjectedMemoryText(cleanedFallback)) {
-      userPrompt = cleanedFallback
-    }
+    if (cleanedFallback && !isSelfInjectedMemoryText(cleanedFallback)) userPrompt = cleanedFallback
   }
 
   const assistantResponse = assistantParts.join('\n\n').trim()
@@ -535,11 +369,5 @@ export function extractTurnFromSteps(
     toolSummary = `${toolSummary.slice(0, MAX_TURN_TOOL_SUMMARY_CHARS - 3).trimEnd()}...`
   }
 
-  return {
-    userPrompt,
-    assistantResponse,
-    toolSummary,
-    hasAssistantResponse: assistantResponse.length > 0,
-    highlights,
-  }
+  return { userPrompt, assistantResponse, toolSummary, hasAssistantResponse: assistantResponse.length > 0, highlights }
 }

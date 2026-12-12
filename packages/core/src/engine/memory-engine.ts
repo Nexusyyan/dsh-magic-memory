@@ -247,7 +247,7 @@ export class MemoryEngine {
         const vec = vectors?.[0]
         if (vec && !this.storage.isClosed()) {
           if (this.embeddings.saveEmbeddingIfHashMatches(kind, id, contentHash, cfg.embedding, vec)) {
-            this.embeddings.removeVectorJob(kind, id)
+            this.embeddings.removeVectorJob(kind, id, contentHash)
           }
         }
       } catch {

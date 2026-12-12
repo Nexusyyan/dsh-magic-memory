@@ -170,6 +170,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     const agentsMd = readFileSync(resolve(pkgRoot, 'rules/AGENTS.md'), 'utf8')
     expect(agentsMd.startsWith('---')).toBe(false)
     expect(agentsMd).toContain('ctx_memory')
+    expect(agentsMd).not.toContain('ctx_note')
 
     const skillMd = readFileSync(resolve(pkgRoot, 'skills/memory-ops/SKILL.md'), 'utf8')
     expect(skillMd.startsWith('---')).toBe(true)

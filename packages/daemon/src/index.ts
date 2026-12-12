@@ -3,16 +3,20 @@
  */
 
 export {
+  QUEUE_WORKER_LEASE_KEY,
   QueueWorker,
-  createDaemonLlmAdapter,
+  createWorkerLlmAdapter,
+  createWorkerLlmAdapter as createDaemonLlmAdapter,
   type DrainOptions,
   type QueueWorkerLogger,
   type QueueWorkerOptions,
   type WorkerTickResult,
-} from './worker/queue-worker.js'
+} from '@magic-memory/core'
 
 export {
+  DEFAULT_MCP_SEARCH_MIN_SCORE,
   registerMemoryMcpTools,
+  resolveMcpMinScore,
   type RegisterMcpToolsOptions,
 } from './mcp/tools.js'
 
@@ -20,6 +24,7 @@ export {
   DAEMON_VERSION,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_MCP_SESSION_IDLE_TTL_MS,
   DaemonServer,
   UI_SESSION_COOKIE_NAME,
   constantTimeTokenEqual,
@@ -37,18 +42,12 @@ export {
 export {
   LAUNCHD_LABEL,
   LAUNCHD_PLIST_FILENAME,
-  getInstallStatus,
-  installAgyPlugin,
-  installDshLocal,
   installLaunchdAgent,
-  migrateDshDatabase,
   renderLaunchdPlist,
+  resolveStableNodeBinary,
   runCli,
   uninstallLaunchdAgent,
   type CliIo,
-  type InstallActionResult,
   type LaunchdInstallResult,
   type LaunchdRenderOptions,
-  type MigrateDshDbOptions,
-  type MigrateDshDbResult,
 } from './cli/index.js'

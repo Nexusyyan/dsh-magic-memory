@@ -7,6 +7,15 @@ import {
   DEFAULT_LLM,
   HttpOpenAiLlmAdapter,
   MemoryEngine,
+  QUEUE_WORKER_LEASE_KEY,
+  buildAndCommitBaseline,
+  executeCtxBootstrap,
+  executeCtxDream,
+  executeCtxExtract,
+  executeCtxMemory,
+  executeCtxSearch,
+  isEffectiveContainerDir,
+  runAutoSearchRecall,
   type AuxiliaryLlmAdapter,
   type HttpFetchLike,
   type SharedLlmConfig,
@@ -17,14 +26,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DaemonServer,
   QueueWorker,
-  installAgyPlugin,
-  installDshLocal,
   installLaunchdAgent,
   loadOrCreateDaemonToken,
-  migrateDshDatabase,
   renderLaunchdPlist,
   runCli,
 } from '../src/index.js'
+import { installAgyPlugin, installDshLocal } from '../../../scripts/install-local.mjs'
+import { migrateDshDatabase } from '../../../scripts/migrate-dsh-db.mjs'
 
 const VALID_EXTRACT_XML = [
   '<extract>',
@@ -342,7 +350,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(healthText).not.toContain(server.token)
     const healthJson = JSON.parse(healthText) as { ok: boolean; schemaVersion: number; queuePending: number }
     expect(healthJson.ok).toBe(true)
-    expect(healthJson.schemaVersion).toBe(3)
+    expect(healthJson.schemaVersion).toBe(4)
     expect(healthJson.queuePending).toBe(0)
 
     // Unauthenticated GET / -> 401, zero token leakage in body or headers
@@ -556,13 +564,13 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       expect.arrayContaining([
         'ctx_memory',
         'ctx_search',
-        'ctx_note',
         'ctx_bootstrap',
         'ctx_status',
         'ctx_extract',
         'ctx_dream',
       ]),
     )
+    expect(toolNames).not.toContain('ctx_note')
 
     // 1. Write memory via MCP ctx_memory
     const writeRes = await client.callTool({
@@ -742,9 +750,9 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(requestedUrls.filter(u => u.endsWith('/models')).length).toBeGreaterThanOrEqual(2)
   })
 
-  // -- 5. QueueWorker E2E: Debounce -> Claim -> Extract -> batch_receipts Idempotency -> Ack
+  // -- 5. QueueWorker E2E: Debounce -> Single Canonical Lease -> Claim -> Extract -> Ack
 
-  it('drains turn queue E2E with Calm-Memory debounce, HttpOpenAiLlmAdapter, and batch_receipts idempotency', async () => {
+  it('drains turn queue E2E with Calm-Memory debounce, HttpOpenAiLlmAdapter, and single worker:turn_queue lease', async () => {
     const dir = createTempDir()
     tempDirs.push(dir)
     const engine = new MemoryEngine(
@@ -776,6 +784,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
 
     // Default HttpOpenAiLlmAdapter (mocked HTTP /chat/completions)
     const worker = new QueueWorker(engine, { fetchImpl: httpCalls })
+    expect(QUEUE_WORKER_LEASE_KEY).toBe('worker:turn_queue')
 
     const baseTime = 1_750_000_000_000
     const enq = engine.turnQueue.enqueueTurn({
@@ -784,7 +793,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       sessionId: 'sess-w1',
       eventId: 'turn-1',
       userPrompt: 'Set up the background worker with Calm-Memory debounce.',
-      assistantResponse: 'Implemented QueueWorker with 300s idle / 900s max wait and batch receipts.',
+      assistantResponse: 'Implemented QueueWorker with 300s idle / 900s max wait and single worker lease.',
       createdAt: baseTime,
     })
     expect(enq.action).toBe('enqueued')
@@ -795,34 +804,25 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(debounced.skippedReason).toBe('debouncing')
     expect(httpCalls).toHaveBeenCalledTimes(0)
 
-    // 2. After 300s idle debounce -> claims batch, extracts via HttpOpenAiLlmAdapter, records receipt, acknowledges
+    // 2. When another holder owns canonical 'worker:turn_queue' lease -> worker skips cleanly
+    const heldWorkerLease = engine.leases.acquire(QUEUE_WORKER_LEASE_KEY, 60_000)
+    expect(heldWorkerLease).not.toBeNull()
+    const busy = await worker.drain({ force: true, now: baseTime + 305_000 })
+    expect(busy.batchesProcessed).toBe(0)
+    expect(busy.skippedReason).toBe('worker_busy')
+    expect(httpCalls).toHaveBeenCalledTimes(0)
+    heldWorkerLease?.release()
+
+    // 3. After 300s idle debounce -> claims batch, extracts via HttpOpenAiLlmAdapter, acknowledges
     const drained = await worker.drain({ force: false, now: baseTime + 305_000 })
     expect(drained.batchesProcessed).toBe(1)
     expect(drained.turnsProcessed).toBe(1)
     expect(drained.factsPromoted).toBe(2)
-    expect(drained.observationsRecorded).toBe(0)
     expect(httpCalls).toHaveBeenCalledTimes(1)
 
     const processedRow = engine.turnQueue.getRecentTurns(5, 'proj-worker')[0]!
     expect(processedRow.status).toBe('processed')
     expect(processedRow.batchId).toBeTruthy()
-    expect(engine.turnQueue.checkBatchReceipt(processedRow.batchId!)).not.toBeNull()
-
-    const episodesBeforeReplay = engine.listEpisodes('proj-worker', 10)
-    const memoriesBeforeReplay = engine.listMemories({ projectId: 'proj-worker' })
-    expect(episodesBeforeReplay).toHaveLength(1)
-    expect(memoriesBeforeReplay).toHaveLength(2)
-
-    // 3. Simulate crash replay: reset row back to 'pending' while batch_receipts already contains the receipt
-    engine.storage.db
-      .prepare("UPDATE turn_queue SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL, processed_at = NULL WHERE id = ?")
-      .run(processedRow.id)
-
-    const replayed = await worker.drain({ force: true, now: baseTime + 310_000 })
-    expect(replayed.batchesProcessed).toBe(1)
-    expect(replayed.turnsProcessed).toBe(1)
-    // LLM MUST NOT be called again and episodes/memories MUST NOT duplicate
-    expect(httpCalls).toHaveBeenCalledTimes(1)
     expect(engine.listEpisodes('proj-worker', 10)).toHaveLength(1)
     expect(engine.listMemories({ projectId: 'proj-worker' })).toHaveLength(2)
   })
@@ -983,7 +983,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect((JSON.parse(snapListOut) as { snapshots: Array<{ filename: string }> }).snapshots.some(s => s.filename === snapFilename)).toBe(true)
   })
 
-  it('rejects non-loopback Host headers (DNS rebinding) and supports MCP ctx_note, ctx_status, and ctx_extract', async () => {
+  it('rejects non-loopback Host headers (DNS rebinding) and supports MCP ctx_status and ctx_extract', async () => {
     const fakeLlm: AuxiliaryLlmAdapter = {
       name: 'fake-mcp-llm',
       async resolveRoute() {
@@ -1023,7 +1023,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(htmlWithBearer.status).toBe(200)
     expect(await htmlWithBearer.text()).toContain('Magic Memory Daemon Console')
 
-    // Connect MCP client and verify ctx_note, ctx_status, ctx_extract
+    // Connect MCP client and verify ctx_memory write, ctx_status, ctx_extract
     const transport = new StreamableHTTPClientTransport(new URL(`${address.url}/mcp`), {
       requestInit: { headers: { authorization: `Bearer ${server.token}` } },
     })
@@ -1033,17 +1033,17 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       await client.close()
     })
 
-    const noteAdd = await client.callTool({
-      name: 'ctx_note',
-      arguments: { action: 'add', cwd: dir, title: 'Checklist', content: 'Verify WAL snapshot integrity' },
+    const memWrite = await client.callTool({
+      name: 'ctx_memory',
+      arguments: { action: 'write', cwd: dir, category: 'PROJECT_RULES', content: 'Verify WAL snapshot integrity before restore.' },
     })
-    const noteAddJson = JSON.parse(((noteAdd.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+    const memWriteJson = JSON.parse(((memWrite.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
       ok: boolean
       projectId: string
-      note: { id: number }
+      memory: { id: number }
     }
-    expect(noteAddJson.ok).toBe(true)
-    expect(noteAddJson.note.id).toBeGreaterThan(0)
+    expect(memWriteJson.ok).toBe(true)
+    expect(memWriteJson.memory.id).toBeGreaterThan(0)
 
     const statusRes = await client.callTool({
       name: 'ctx_status',
@@ -1052,15 +1052,15 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     const statusJson = JSON.parse(((statusRes.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
       ok: boolean
       doctor: { ok: boolean }
-      overview: { activeNoteCount: number }
+      overview: { activeMemoryCount: number }
     }
     expect(statusJson.ok).toBe(true)
     expect(statusJson.doctor.ok).toBe(true)
-    expect(statusJson.overview.activeNoteCount).toBe(1)
+    expect(statusJson.overview.activeMemoryCount).toBe(1)
 
     engine.turnQueue.enqueueTurn({
       sourceHarness: 'mcp',
-      projectId: noteAddJson.projectId,
+      projectId: memWriteJson.projectId,
       sessionId: 'mcp-sess-extract',
       userPrompt: 'Extract this queued turn via ctx_extract MCP tool.',
       assistantResponse: 'Draining queued turn via QueueWorker.',
@@ -1078,7 +1078,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(extractJson.queue.factsPromoted).toBe(2)
   })
 
-  it('supports migrate-dsh-db --dry-run (zero side effects) and safe v2 -> v3 migration in temp dirs', async () => {
+  it('supports standalone scripts/migrate-dsh-db.mjs (v2 -> v4) and scripts/install-local.mjs runtime-only asset filtering', async () => {
     const dir = createTempDir()
     tempDirs.push(dir)
     const sourcePath = join(dir, 'legacy-dsh', 'memory.db')
@@ -1088,25 +1088,18 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     mkdirSync(join(dir, 'legacy-dsh'), { recursive: true })
     createV2SourceDb(sourcePath)
 
-    // 1. Dry-run via CLI inspects source read-only and creates ZERO target/backup/config files
-    let dryOut = ''
-    const dryCode = await runCli(
-      [
-        'migrate-dsh-db',
-        '--dry-run',
-        '--source', sourcePath,
-        '--target', targetPath,
-        '--config-path', configPath,
-        '--backups-dir', backupsDir,
-      ],
-      { stdout: s => { dryOut += s } },
-    )
-    expect(dryCode).toBe(0)
-    const dryJson = JSON.parse(dryOut) as ReturnType<typeof migrateDshDatabase>
+    // 1. Dry-run inspects source read-only and creates ZERO target/backup/config files
+    const dryJson = migrateDshDatabase({
+      dryRun: true,
+      sourcePath,
+      targetPath,
+      configPath,
+      backupsDir,
+    })
     expect(dryJson.dryRun).toBe(true)
     expect(dryJson.sourceExists).toBe(true)
     expect(dryJson.sourceSchemaVersion).toBe(2)
-    expect(dryJson.upgradedSchemaVersion).toBe(3)
+    expect(dryJson.upgradedSchemaVersion).toBe(4)
     expect(dryJson.rowCounts?.projects).toBe(1)
     expect(dryJson.rowCounts?.memories).toBe(1)
     expect(dryJson.rowCounts?.highlights).toBe(1)
@@ -1114,7 +1107,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(existsSync(configPath)).toBe(false)
     expect(existsSync(backupsDir)).toBe(false)
 
-    // 2. Real migration in temp dir backs up source, copies cleanly, upgrades v2 -> v3, writes config.json
+    // 2. Real migration in temp dir backs up source, copies cleanly, upgrades v2 -> v4, writes config.json
     const applied = migrateDshDatabase({
       dryRun: false,
       sourcePath,
@@ -1123,7 +1116,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       backupsDir,
     })
     expect(applied.dryRun).toBe(false)
-    expect(applied.upgradedSchemaVersion).toBe(3)
+    expect(applied.upgradedSchemaVersion).toBe(4)
     expect(applied.backupPath && existsSync(applied.backupPath)).toBe(true)
     expect(existsSync(targetPath)).toBe(true)
     expect(existsSync(configPath)).toBe(true)
@@ -1131,31 +1124,51 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     const cfgJson = JSON.parse(readFileSync(configPath, 'utf8')) as { dbPath?: string }
     expect(cfgJson.dbPath).toBe(targetPath)
 
-    // Verify upgraded DB opens cleanly as v3 and preserved legacy rows
+    // Verify upgraded DB opens cleanly as v4 and preserved legacy rows
     const migratedEngine = new MemoryEngine({ dbPath: targetPath })
     cleanupTasks.push(() => migratedEngine.dispose())
-    expect(migratedEngine.storage.schemaVersion).toBe(3)
+    expect(migratedEngine.storage.schemaVersion).toBe(4)
     const mems = migratedEngine.listMemories({ projectId: 'git:deadbeef12345678' })
     expect(mems).toHaveLength(1)
     expect(mems[0]?.content).toBe('Use strict TypeScript checks in CI')
     expect(mems[0]?.sourceHarness).toBe('dsh')
 
-    // 3. Also smoke-test install agy & dsh-local dry-run helpers strictly in temp dirs
+    // 3. install-local.mjs copies ONLY runtime AGY plugin assets (never src/ or tsconfig.json)
     const fakeAgySrc = join(dir, 'src-agy')
+    const fakeAgyDst = join(dir, 'target-agy')
     const fakeDshSrc = join(dir, 'src-dsh')
-    mkdirSync(fakeAgySrc, { recursive: true })
+    mkdirSync(join(fakeAgySrc, 'dist'), { recursive: true })
+    mkdirSync(join(fakeAgySrc, 'src'), { recursive: true })
+    mkdirSync(join(fakeAgySrc, 'rules'), { recursive: true })
     mkdirSync(fakeDshSrc, { recursive: true })
     writeFileSync(join(fakeAgySrc, 'plugin.json'), '{"name":"magic-memory"}\n', 'utf8')
+    writeFileSync(join(fakeAgySrc, 'dist', 'hook-agy.mjs'), '// bundle\n', 'utf8')
+    writeFileSync(join(fakeAgySrc, 'rules', 'AGENTS.md'), '# rules\n', 'utf8')
+    writeFileSync(join(fakeAgySrc, 'src', 'hook-agy.ts'), '// dev source\n', 'utf8')
+    writeFileSync(join(fakeAgySrc, 'tsconfig.json'), '{}\n', 'utf8')
     writeFileSync(join(fakeDshSrc, 'package.json'), '{"name":"dsh-magic-memory"}\n', 'utf8')
 
     const agyDry = installAgyPlugin({
       dryRun: true,
       sourceDir: fakeAgySrc,
-      targetDir: join(dir, 'target-agy'),
+      targetDir: fakeAgyDst,
       backupsDir,
     })
     expect(agyDry.dryRun).toBe(true)
-    expect(existsSync(join(dir, 'target-agy'))).toBe(false)
+    expect(existsSync(fakeAgyDst)).toBe(false)
+
+    const agyApplied = installAgyPlugin({
+      dryRun: false,
+      sourceDir: fakeAgySrc,
+      targetDir: fakeAgyDst,
+      backupsDir,
+    })
+    expect(agyApplied.dryRun).toBe(false)
+    expect(existsSync(join(fakeAgyDst, 'plugin.json'))).toBe(true)
+    expect(existsSync(join(fakeAgyDst, 'dist', 'hook-agy.mjs'))).toBe(true)
+    expect(existsSync(join(fakeAgyDst, 'rules', 'AGENTS.md'))).toBe(true)
+    expect(existsSync(join(fakeAgyDst, 'src'))).toBe(false)
+    expect(existsSync(join(fakeAgyDst, 'tsconfig.json'))).toBe(false)
 
     const dshDry = installDshLocal({
       dryRun: true,
@@ -1382,5 +1395,170 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       hits: unknown[]
     }
     expect(strictFloorJson.hits).toHaveLength(0)
+  })
+
+  it('evicts idle Streamable HTTP MCP sessions after mcpSessionIdleTtlMs without leaking memory', async () => {
+    const dir = createTempDir('mm-daemon-ttl-')
+    tempDirs.push(dir)
+    const engine = new MemoryEngine({ dbPath: join(dir, 'memory.db') }, { defaultHarness: 'cli' })
+    const server = new DaemonServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      tokenPath: join(dir, 'daemon.token'),
+      mcpSessionIdleTtlMs: 120,
+    })
+    const address = await server.start()
+    cleanupTasks.push(async () => {
+      await server.stop()
+      engine.dispose()
+    })
+
+    // Initialize an MCP session via raw HTTP POST /mcp so we capture mcp-session-id directly
+    const initRes = await fetch(`${address.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${server.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'ttl-test', version: '0.1.0' },
+        },
+      }),
+    })
+    expect(initRes.status).toBe(200)
+    const sid = initRes.headers.get('mcp-session-id')
+    expect(sid).toBeTruthy()
+    expect(server.activeMcpSessionCount).toBe(1)
+
+    // Wait past idle TTL (120ms) and confirm session is evicted cleanly
+    await new Promise(r => setTimeout(r, 260))
+    expect(server.activeMcpSessionCount).toBe(0)
+
+    const staleRes = await fetch(`${address.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${server.token}`,
+        'mcp-session-id': sid!,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    })
+    expect(staleRes.status).toBe(404)
+  })
+
+  it('enforces cfg.enabled, subagentPolicy, merge aliases, and consistent autoSearchHits via core shared modules', async () => {
+    const dir = createTempDir('mm-core-shared-')
+    tempDirs.push(dir)
+    const engine = new MemoryEngine({ dbPath: join(dir, 'memory.db') }, { defaultHarness: 'cli' })
+    cleanupTasks.push(() => engine.dispose())
+    engine.upsertProject('proj-shared', 'SharedProj', dir)
+
+    // 1. Canonical write + legacy & canonical merge aliases
+    const w1 = await executeCtxMemory(engine, {
+      action: 'write',
+      project_id: 'SharedProj',
+      category: 'PROJECT_RULES',
+      content: 'Always run vitest before opening a PR.',
+    })
+    const w2 = await executeCtxMemory(engine, {
+      action: 'write',
+      project_id: 'proj-shared',
+      category: 'PROJECT_RULES',
+      content: 'Also run pnpm typecheck before opening a PR.',
+    })
+    expect(w1.ok).toBe(true)
+    expect(w2.ok).toBe(true)
+    const m1 = (w1.data['memory'] as { id: number }).id
+    const m2 = (w2.data['memory'] as { id: number }).id
+
+    const merged = await executeCtxMemory(engine, {
+      action: 'merge',
+      targetId: m1,
+      sourceIds: [m2],
+      mergedContent: 'Always run vitest and pnpm typecheck before opening a PR.',
+    })
+    expect(merged.ok).toBe(true)
+    expect(engine.getMemory(m1)?.content).toContain('vitest and pnpm typecheck')
+    expect(engine.getMemory(m2)?.status).toBe('superseded')
+
+    // 2. Subagent policy enforcement (search-only blocks write, allows list/search; off blocks all)
+    await engine.updateSettings({ subagentPolicy: 'search-only' })
+    const subWrite = await executeCtxMemory(
+      engine,
+      { action: 'write', project_id: 'proj-shared', category: 'NAMING', content: 'Blocked subagent write.' },
+      { isSubagent: true },
+    )
+    expect(subWrite.ok).toBe(false)
+    const subList = await executeCtxMemory(engine, { action: 'list', project_id: 'proj-shared' }, { isSubagent: true })
+    expect(subList.ok).toBe(true)
+    await engine.updateSettings({ subagentPolicy: 'off' })
+    const subSearchOff = await executeCtxSearch(engine, { query: 'vitest', project_id: 'proj-shared' }, { isSubagent: true })
+    expect(subSearchOff.ok).toBe(false)
+
+    // 3. InjectionCoordinator: isEffectiveContainerDir override + buildAndCommitBaseline + runAutoSearchRecall hitCount accounting
+    expect(isEffectiveContainerDir(engine, { projectId: 'proj-shared', isContainerDir: true })).toBe(false)
+    expect(isEffectiveContainerDir(engine, { projectId: 'dir:empty-container', isContainerDir: true })).toBe(true)
+
+    await engine.updateSettings({
+      autoSearch: { enabled: true, scoreThreshold: 0.35, maxHints: 4, minPromptChars: 8 },
+    })
+    engine.writeMemory({
+      projectId: 'proj-shared',
+      category: 'CONFIG_VALUES',
+      content: 'Quantum telemetry collector listens on TCP port 54321.',
+      importance: 75,
+    })
+    engine.writeMemory({
+      projectId: 'proj-shared',
+      category: 'CONFIG_VALUES',
+      content: 'Quantum telemetry collector batches spans every 5 seconds.',
+      importance: 72,
+    })
+    for (const filler of [
+      'Desktop icon uses monochrome SVG template.',
+      'Snapshot backups run VACUUM INTO with integrity_check.',
+      'Release pipeline signs DMG archives with notarization.',
+      'Sidebar filter collapses empty categories automatically.',
+    ]) {
+      engine.writeMemory({ projectId: 'proj-shared', category: 'ARCHITECTURE', content: filler, importance: 55 })
+    }
+
+    const baseRes = buildAndCommitBaseline(engine, {
+      sessionId: 'sess-coord-1',
+      projectId: 'proj-shared',
+      displayName: 'SharedProj',
+      sourceHarness: 'dsh',
+      incTotalSteps: 1,
+    })
+    expect(baseRes.rendered?.text).toContain('vitest and pnpm typecheck')
+
+    const recall = await runAutoSearchRecall(engine, {
+      sessionId: 'sess-coord-1',
+      projectId: 'proj-shared',
+      sourceHarness: 'dsh',
+      rawPrompt: 'How is the quantum telemetry collector port and batch interval configured?',
+    })
+    expect(recall).not.toBeNull()
+    expect(recall!.hint.hitCount).toBe(2)
+    const st = engine.getSessionState('sess-coord-1')
+    expect(st?.autoSearchHits).toBe(2)
+    expect(st?.hintedKeys.length).toBe(2)
+
+    // 4. cfg.enabled = false blocks all mutating/search/bootstrap/extract/dream tools cleanly
+    await engine.updateSettings({ enabled: false })
+    expect((await executeCtxMemory(engine, { action: 'list', project_id: 'proj-shared' })).ok).toBe(false)
+    expect((await executeCtxSearch(engine, { query: 'quantum', project_id: 'proj-shared' })).ok).toBe(false)
+    expect((await executeCtxBootstrap(engine, { project_id: 'proj-shared' })).ok).toBe(false)
+    expect((await executeCtxExtract(engine, { project_id: 'proj-shared' })).ok).toBe(false)
+    expect((await executeCtxDream(engine, { project_id: 'proj-shared' })).ok).toBe(false)
   })
 })
