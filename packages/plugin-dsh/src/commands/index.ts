@@ -1,38 +1,37 @@
 /**
  * Human slash commands registered optionally via `ctx.commands`:
- * - `/ctx-status`  — project identity, memory counts, cache preservation ratio, Dreamer health
- * - `/ctx-extract` — manually extract episode & durable facts from the current session
- * - `/ctx-dream`   — manually run due or specific Dreamer maintenance task(s)
- * - `/ctx-sync`    — queue an incremental `<memory-updates>` delta for the next step
- * - `/ctx-memory`  — quick search / export / doctor diagnostics
+ * - `/ctx-status`  -- project identity, memory counts, cache preservation ratio, Dreamer health
+ * - `/ctx-extract` -- manually extract episode & durable facts from the current session
+ * - `/ctx-dream`   -- manually run Route-B Dreamer maintenance (`housekeep` | `curate`)
+ * - `/ctx-sync`    -- schedule a fresh baseline re-anchor for the next model step
+ * - `/ctx-memory`  -- quick search / export / doctor diagnostics
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
-import { DREAM_TASK_NAMES, MEMORY_CATEGORIES, type DreamTaskName } from '@magic-memory/core'
-import { resolveAgentCwd } from '../hooks/context-injector.js'
+import {
+  DREAM_TASK_NAMES,
+  executeCtxDream,
+  executeCtxSearch,
+  executeCtxStatus,
+  type DreamTaskName,
+  type MagicMemoryOverview,
+} from '@magic-memory/core'
+import { requestBaselineReanchor, resolveAgentCwd } from '../hooks/context-injector.js'
 import type { MagicMemoryService } from '../service/memory-service.js'
 
 const VALID_DREAM_TASKS = new Set<string>(DREAM_TASK_NAMES)
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
-}
+const formatBytes = (bytes: number): string =>
+  bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
 
 async function resolveCommandScope(
   ctx: Context,
   service: MagicMemoryService,
   inv: CommandInvocation,
-): Promise<{ projectId: string; displayName: string; sessionId: string }> {
-  const cwd = await resolveAgentCwd(ctx, inv.agent, inv.signal)
-  const resolved = await service.resolveAndRegisterProject(cwd)
-  return {
-    projectId: resolved.projectId,
-    displayName: resolved.displayName,
-    sessionId: String(inv.agent.session.id),
-  }
+): Promise<{ projectId: string; sessionId: string }> {
+  const resolved = await service.resolveAndRegisterProject(await resolveAgentCwd(ctx, inv.agent, inv.signal))
+  return { projectId: resolved.projectId, sessionId: String(inv.agent.session.id) }
 }
 
 export function registerMagicMemoryCommands(ctx: Context, service: MagicMemoryService): void {
@@ -43,62 +42,44 @@ export function registerMagicMemoryCommands(ctx: Context, service: MagicMemorySe
       const dispose = commands.register(def)
       if (typeof dispose === 'function') disposers.push(dispose)
     }
-    cmdCtx.effect(() => () => {
-      for (const d of disposers.splice(0)) d()
-    })
+    cmdCtx.effect(() => () => { for (const d of disposers.splice(0)) d() })
 
     reg({
       name: 'ctx-status',
       description: 'Show Magic Memory status, cache-stability metrics, and Dreamer health.',
       async handler(inv): Promise<CommandResult> {
-        const { projectId, displayName, sessionId } = await resolveCommandScope(ctx, service, inv)
-        const ov = service.getOverview(projectId, sessionId)
+        const { projectId, sessionId } = await resolveCommandScope(ctx, service, inv)
+        const res = await executeCtxStatus(service.engine, { project_id: projectId, session_id: sessionId, runDoctor: false }, { sourceHarness: 'dsh' })
+        if (!res.ok) return { kind: 'error', text: res.text }
+        const ov = res.data['overview'] as MagicMemoryOverview
         const deferRate = ov.session && ov.session.totalSteps > 0
           ? `${Math.round((ov.session.deferSteps / ov.session.totalSteps) * 100)}% (${ov.session.deferSteps}/${ov.session.totalSteps})`
           : 'n/a'
-
-        const catSummary = MEMORY_CATEGORIES
-          .map(c => `${c}: ${ov.countsByCategory[c]}`)
-          .join(' | ')
-
-        const lines = [
-          `### Magic Memory — ${displayName} (\`${projectId}\`)`,
-          `- **Memories**: ${ov.activeMemoryCount} active project, ${ov.globalProfileCount} global profile, ${ov.archivedMemoryCount} archived`,
-          `- **Breakdown**: ${catSummary}`,
-          `- **Episodes / Notes / Pending Observations**: ${ov.episodeCount} / ${ov.activeNoteCount} / ${ov.pendingObservationCount}`,
-          `- **Search Engine**: CJK FTS5 + BM25 | Embedding: \`${ov.embeddingProvider}\` (${ov.embeddedMemoryCount} embedded)`,
-          `- **Storage**: \`${ov.dbPath}\` (${formatBytes(ov.dbSizeBytes)}, schema v${ov.schemaVersion})`,
-          `- **Session Cache Stability**: Defer ratio ${deferRate} | Re-anchors: ${ov.session?.reanchorCount ?? 0} | Auto-search hits: ${ov.session?.autoSearchHits ?? 0}`,
-          `- **Dreamer**: ${ov.dreamerEnabled ? 'enabled' : 'disabled'}`,
-          ...ov.dreamerTasks.map(
-            t =>
-              `  - \`${t.taskName}\`: ${t.enabled ? 'on' : 'off'} | backlog=${t.backlogCount} | last=${t.lastStatus}${t.lastError ? ` (${t.lastError})` : ''}`,
-          ),
-        ]
-
-        return { kind: 'success', text: lines.join('\n') }
+        return {
+          kind: 'success',
+          text: [
+            res.text,
+            `- Session Cache: defer ${deferRate} | re-anchors=${ov.session?.reanchorCount ?? 0} | auto-search=${ov.session?.autoSearchHits ?? 0}`,
+            `- Dreamer: ${ov.dreamerEnabled ? 'enabled' : 'disabled'} (${ov.dreamerTasks.map(t => `${t.taskName}:${t.lastStatus}`).join(', ')})`,
+          ].join('\n'),
+        }
       },
     })
 
     reg({
       name: 'ctx-extract',
-      description: 'Extract durable facts, episode summary, and user observations from the current session.',
+      description: 'Extract durable facts and episode summary from the current session.',
       async handler(inv): Promise<CommandResult> {
         const { sessionId } = await resolveCommandScope(ctx, service, inv)
         const res = await service.triggerExtract(sessionId, inv.signal)
-        if (res.status === 'failed') {
-          return { kind: 'error', text: `Extraction failed: ${res.reason ?? 'unknown error'}` }
-        }
-        if (res.status === 'skipped' || res.status === 'busy') {
-          return { kind: 'success', text: `Extraction ${res.status}: ${res.reason ?? ''}`.trim() }
-        }
+        if (res.status === 'failed') return { kind: 'error', text: `Extraction failed: ${res.reason ?? 'unknown error'}` }
+        if (res.status === 'skipped' || res.status === 'busy') return { kind: 'success', text: `Extraction ${res.status}: ${res.reason ?? ''}`.trim() }
         return {
           kind: 'success',
           text: [
             `Extracted session slice [${res.range?.startSeq ?? '?'}..${res.range?.endSeq ?? '?'}]:`,
             `- Episode: ${res.episode ? `**${res.episode.title}**` : '(none)'}`,
             `- Facts promoted: ${res.factsPromoted} (deduplicated: ${res.factsDeduplicated})`,
-            `- User observations recorded: ${res.observationsRecorded}`,
           ].join('\n'),
         }
       },
@@ -106,45 +87,26 @@ export function registerMagicMemoryCommands(ctx: Context, service: MagicMemorySe
 
     reg({
       name: 'ctx-dream',
-      description:
-        'Run Dreamer background maintenance now (optional task name: map-memories | verify | curate | classify-memories | retrospective | review-user-memories).',
-      input: { hint: '[task-name]' },
+      description: 'Run Dreamer background maintenance now (optional task name: housekeep | curate).',
+      input: { hint: '[housekeep|curate]' },
       async handler(inv): Promise<CommandResult> {
         const { projectId } = await resolveCommandScope(ctx, service, inv)
         const arg = inv.rawInput.trim()
-        let taskName: DreamTaskName | undefined
-        if (arg.length > 0) {
-          if (!VALID_DREAM_TASKS.has(arg)) {
-            return {
-              kind: 'error',
-              text: `Unknown Dreamer task "${arg}". Valid tasks: ${DREAM_TASK_NAMES.join(', ')}`,
-            }
-          }
-          taskName = arg as DreamTaskName
+        if (arg && !VALID_DREAM_TASKS.has(arg)) {
+          return { kind: 'error', text: `Unknown Dreamer task "${arg}". Valid tasks: ${DREAM_TASK_NAMES.join(', ')}` }
         }
-
-        const runs = await service.triggerDream(projectId, taskName, inv.signal)
-        if (runs.length === 0) {
-          return { kind: 'success', text: 'No Dreamer tasks ran (lease busy or scheduler unavailable).' }
-        }
-        const lines = runs.map(
-          r =>
-            `- **${r.taskName}** [${r.status}] (${r.durationMs}ms): ${r.summary}${r.failureClass ? ` (${r.failureClass})` : ''}`,
-        )
-        return { kind: 'success', text: `### Dreamer Run Results\n${lines.join('\n')}` }
+        const res = await executeCtxDream(service.engine, { project_id: projectId, task: arg ? (arg as DreamTaskName) : undefined }, { sourceHarness: 'dsh' }, inv.signal)
+        return { kind: res.ok ? 'success' : 'error', text: res.text }
       },
     })
 
     reg({
       name: 'ctx-sync',
-      description: 'Queue newly added or updated memories for injection on the next agent step.',
+      description: 'Schedule a fresh baseline memory re-anchor for the next agent step.',
       async handler(inv): Promise<CommandResult> {
-        const { projectId, sessionId } = await resolveCommandScope(ctx, service, inv)
-        service.requestManualSync(sessionId, projectId)
-        return {
-          kind: 'success',
-          text: 'Queued incremental `<memory-updates>` sync for the next model step.',
-        }
+        const { sessionId } = await resolveCommandScope(ctx, service, inv)
+        requestBaselineReanchor(sessionId)
+        return { kind: 'success', text: 'Scheduled a fresh `<magic-memory-baseline>` re-anchor for the next model step.' }
       },
     })
 
@@ -154,8 +116,7 @@ export function registerMagicMemoryCommands(ctx: Context, service: MagicMemorySe
       input: { hint: 'search <query> | export [json|markdown] | doctor' },
       async handler(inv): Promise<CommandResult> {
         const { projectId, sessionId } = await resolveCommandScope(ctx, service, inv)
-        const raw = inv.rawInput.trim()
-        const [sub = 'doctor', ...rest] = raw.split(/\s+/)
+        const [sub = 'doctor', ...rest] = inv.rawInput.trim().split(/\s+/)
         const arg = rest.join(' ').trim()
 
         if (sub === 'doctor') {
@@ -165,46 +126,18 @@ export function registerMagicMemoryCommands(ctx: Context, service: MagicMemorySe
             text: [
               `### Magic Memory Doctor (${doc.ok ? 'HEALTHY' : 'WARNINGS'})`,
               `- DB: \`${doc.dbPath}\` (${formatBytes(doc.dbSizeBytes)}, mode=\`${doc.journalMode}\`, schema=v${doc.schemaVersion})`,
-              `- FTS5 Consistent: ${doc.ftsConsistent ? 'yes' : 'no'}`,
-              `- Leases: ${doc.activeLeases} active, ${doc.staleLeasesCleaned} stale cleaned`,
+              `- FTS5 Consistent: ${doc.ftsConsistent ? 'yes' : 'no'} | Leases: ${doc.activeLeases} active, ${doc.staleLeasesCleaned} stale cleaned`,
               ...(doc.warnings.length > 0 ? doc.warnings.map(w => `- Warning: ${w}`) : ['- No issues detected.']),
             ].join('\n'),
           }
         }
-
-        if (sub === 'export') {
-          const fmt = arg.toLowerCase() === 'json' ? 'json' : 'markdown'
-          return { kind: 'success', text: service.exportSnapshot(projectId, fmt) }
-        }
-
+        if (sub === 'export') return { kind: 'success', text: service.exportSnapshot(projectId, arg.toLowerCase() === 'json' ? 'json' : 'markdown') }
         if (sub === 'search') {
-          if (arg.length === 0) {
-            return { kind: 'error', text: 'Usage: `/ctx-memory search <query>`' }
-          }
-          const res = await service.search(
-            {
-              query: arg,
-              projectId,
-              sessionId,
-              limit: 8,
-              includeVisible: true,
-              recordRetrieval: false,
-            },
-            inv.signal,
-          )
-          if (res.hits.length === 0) {
-            return { kind: 'success', text: `No Magic Memory matches for "${arg}".` }
-          }
-          const lines = res.hits.map(
-            h => `- **${h.title}** (${h.source}, score=${h.score.toFixed(2)}): ${h.content.slice(0, 200)}`,
-          )
-          return { kind: 'success', text: lines.join('\n') }
+          if (!arg) return { kind: 'error', text: 'Usage: `/ctx-memory search <query>`' }
+          const res = await executeCtxSearch(service.engine, { query: arg, project_id: projectId, session_id: sessionId, limit: 8, include_visible: true }, { sourceHarness: 'dsh' }, inv.signal)
+          return { kind: res.ok ? 'success' : 'error', text: res.text }
         }
-
-        return {
-          kind: 'error',
-          text: `Unknown subcommand "${sub}". Use: \`search <query>\`, \`export [json|markdown]\`, or \`doctor\`.`,
-        }
+        return { kind: 'error', text: `Unknown subcommand "${sub}". Use: \`search <query>\`, \`export [json|markdown]\`, or \`doctor\`.` }
       },
     })
   })

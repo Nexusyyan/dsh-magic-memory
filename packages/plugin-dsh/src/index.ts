@@ -9,8 +9,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { evaluateClaimSafety } from '@magic-memory/core'
-import { DreamerScheduler } from './background/dreamer.js'
+import { DreamerScheduler, evaluateClaimSafety } from '@magic-memory/core'
 import { SessionExtractor, parseExtractionManifest } from './background/extractor.js'
 import { registerMagicMemoryCommands } from './commands/index.js'
 import { Config, type MagicMemoryConfig } from './config.js'
@@ -32,8 +31,7 @@ export type { MagicMemoryConfig }
 
 export { MagicMemoryService, resolveDshDbPath }
 export { SessionExtractor, parseExtractionManifest }
-export { DreamerScheduler }
-export { evaluateClaimSafety }
+export { DreamerScheduler, evaluateClaimSafety }
 export { dispatchMagicMemoryRpc, createMagicMemoryFetchHandler, MAGIC_MEMORY_API_PATH }
 export { DshLlmAdapter, createDshCompositeLlmAdapter } from './background/llm-helper.js'
 export * from '@magic-memory/core/types'
@@ -41,16 +39,12 @@ export * from '@magic-memory/core/types'
 export function apply(ctx: Context, config: Partial<MagicMemoryConfig> = {}): void {
   const service = new MagicMemoryService(ctx, config)
   const extractor = new SessionExtractor(ctx, service)
-  const dreamer = new DreamerScheduler(ctx, service)
+  const dreamer = new DreamerScheduler(service.engine, undefined, ctx.logger)
 
   service.registerBackgroundHandlers({
     extract: async (sessionId, signal) => {
-      const sessions = ctx.get('sessions') as
-        | { get?: (id: string) => Session | undefined }
-        | undefined
-      const agents = ctx.get('agents') as
-        | { get?: (id: string) => Agent | undefined }
-        | undefined
+      const sessions = ctx.get('sessions') as { get?: (id: string) => Session | undefined } | undefined
+      const agents = ctx.get('agents') as { get?: (id: string) => Agent | undefined } | undefined
       const agent = agents?.get?.(sessionId)
       const session = agent?.session ?? sessions?.get?.(sessionId)
       if (!session) {
@@ -59,25 +53,16 @@ export function apply(ctx: Context, config: Partial<MagicMemoryConfig> = {}): vo
           reason: `Session "${sessionId}" is not currently loaded in memory`,
           factsPromoted: 0,
           factsDeduplicated: 0,
-          observationsRecorded: 0,
         }
       }
-      const cwd = agent
-        ? await resolveAgentCwd(ctx, agent, signal)
-        : (session.header.cwd ?? process.cwd())
+      const cwd = agent ? await resolveAgentCwd(ctx, agent, signal) : (session.header.cwd ?? process.cwd())
       const proj = await service.resolveAndRegisterProject(cwd)
-      return extractor.extractSession({
-        session,
-        agent,
-        projectId: proj.projectId,
-        force: true,
-        signal,
-      })
+      return extractor.extractSession({ session, agent, projectId: proj.projectId, force: true, signal })
     },
-    dream: async (projectId, taskName, signal) => dreamer.runManual(projectId, taskName, signal),
+    dream: (projectId, taskName, signal) => dreamer.runManual(projectId, taskName, signal),
   })
 
-  // 1. Model-facing tools (`ctx_memory`, `ctx_search`, `ctx_note`)
+  // 1. Model-facing tools (`ctx_memory`, `ctx_search`)
   registerMagicMemoryTools(ctx, service)
 
   // 2. Cache-stable context injection + static system-prompt guidance + auto-search
@@ -92,6 +77,6 @@ export function apply(ctx: Context, config: Partial<MagicMemoryConfig> = {}): vo
   // 5. Optional Host <-> Client authenticated Fetch bridge for Web/Desktop React sidebar
   registerRpcBridge(ctx, service)
 
-  // 6. Process-wide Dreamer background maintenance timer (unref'd so CLI exits cleanly)
-  dreamer.start()
+  // 6. Process-wide Dreamer background maintenance timer (unref'd; torn down on Cordis disposal)
+  ctx.effect(() => dreamer.start())
 }

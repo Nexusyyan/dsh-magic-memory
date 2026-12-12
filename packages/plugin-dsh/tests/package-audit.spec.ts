@@ -157,6 +157,8 @@ describe('DSH Plugin Packaging & Bundle Integrity Audit', () => {
 
     const parsedConfig = (mod['Config'] as (input: unknown) => Record<string, unknown>)({})
     expect(parsedConfig).toBeDefined()
+    expect(parsedConfig['subagentPolicy']).toBeDefined()
+    expect(parsedConfig['llm']).toBeDefined()
 
     // Verify compiled Client bundle satisfies DSH's ModuleLoader & zero-internal-UI-import contract
     const clientCode = readFileSync(clientJs, 'utf8')

@@ -24,9 +24,10 @@
     "pack:check": "pnpm --filter dsh-magic-memory run pack:check",
     "daemon:start": "node packages/daemon/dist/cli.mjs daemon start",
     "daemon:install-launchd": "node packages/daemon/dist/cli.mjs daemon install-launchd",
-    "migrate:dsh-db": "node packages/daemon/dist/cli.mjs migrate-dsh-db",
-    "install:agy": "node packages/daemon/dist/cli.mjs install agy",
-    "install:dsh-local": "node packages/daemon/dist/cli.mjs install dsh-local"
+    "migrate:dsh-db": "node scripts/migrate-dsh-db.mjs",
+    "install:agy": "node scripts/install-local.mjs agy",
+    "install:dsh-local": "node scripts/install-local.mjs dsh-local",
+    "install:status": "node scripts/install-local.mjs status"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.0",

@@ -20,10 +20,11 @@ import type { MagicMemoryService } from '../service/memory-service.js'
 export { parseExtractionManifest }
 export type { ParsedExtractionManifest }
 
+const IGNORED_USER_KINDS = new Set(['magic-memory', 'runtime-context', 'agent-instructions'])
+
 /**
- * Convert DSH raw `SessionEvent[]` into normalized `TranscriptEntry[]` while
- * filtering out synthetic `magic-memory`, `runtime-context`, and `agent-instructions`
- * messages to prevent self-feedback loops.
+ * Convert DSH raw `SessionEvent[]` into normalized `TranscriptEntry[]`, skipping
+ * synthetic memory/runtime messages to prevent self-feedback loops.
  */
 export function dshSessionEventsToTranscriptEntries(events: readonly SessionEvent[]): TranscriptEntry[] {
   const entries: TranscriptEntry[] = []
@@ -31,34 +32,16 @@ export function dshSessionEventsToTranscriptEntries(events: readonly SessionEven
   for (const event of events) {
     if (event.type === 'user/message') {
       const kind = (event.data.source as { kind?: string } | undefined)?.kind
-      if (kind === 'magic-memory' || kind === 'runtime-context' || kind === 'agent-instructions') {
-        continue
-      }
+      if (kind && IGNORED_USER_KINDS.has(kind)) continue
       const text = extractTextContent(event.data.content).trim()
-      if (text.length === 0) continue
-      entries.push({
-        seq: event.seq,
-        role: 'user',
-        text,
-        ...(kind && kind !== 'user' ? { label: kind } : {}),
-      })
+      if (!text) continue
+      entries.push({ seq: event.seq, role: 'user', text, ...(kind && kind !== 'user' ? { label: kind } : {}) })
     } else if (event.type === 'assistant/message') {
       const text = extractTextContent(event.data.message.content).trim()
-      if (text.length === 0) continue
-      entries.push({
-        seq: event.seq,
-        role: 'assistant',
-        text,
-      })
+      if (text) entries.push({ seq: event.seq, role: 'assistant', text })
     } else if (event.type === 'tool/result') {
       const text = extractTextContent(event.data.message.content).trim()
-      if (text.length === 0) continue
-      entries.push({
-        seq: event.seq,
-        role: 'tool_result',
-        label: event.data.message.toolCallId,
-        text,
-      })
+      if (text) entries.push({ seq: event.seq, role: 'tool_result', label: event.data.message.toolCallId, text })
     }
   }
 
@@ -68,16 +51,13 @@ export function dshSessionEventsToTranscriptEntries(events: readonly SessionEven
 export class SessionExtractor {
   private readonly core: CoreSessionExtractor
 
-  constructor(
-    _ctx: Context,
-    memoryService: MagicMemoryService,
-  ) {
+  constructor(_ctx: Context, memoryService: MagicMemoryService) {
     this.core = new CoreSessionExtractor(memoryService.engine)
   }
 
   /**
-   * Extract durable episode, facts, and user observations from an unextracted slice
-   * of a DSH `Session` (or an explicit sequence window during compaction rescue).
+   * Extract durable episode and project facts from an unextracted slice of a DSH
+   * `Session` (or an explicit sequence window during compaction rescue).
    */
   async extractSession(params: {
     readonly session: Session
@@ -88,9 +68,7 @@ export class SessionExtractor {
     readonly signal?: AbortSignal
   }): Promise<ExtractRunResult> {
     // eslint-disable-next-line @typescript-eslint/no-deprecated
-    const allEvents = params.session.snapshotEvents()
-    const entries = dshSessionEventsToTranscriptEntries(allEvents)
-
+    const entries = dshSessionEventsToTranscriptEntries(params.session.snapshotEvents())
     return this.core.extractTranscript({
       sessionId: String(params.session.id),
       projectId: params.projectId,
@@ -99,10 +77,7 @@ export class SessionExtractor {
       sourceHarness: 'dsh',
       explicitRange: params.explicitRange,
       force: params.force,
-      llmContext: {
-        session: params.session,
-        agent: params.agent,
-      },
+      llmContext: { session: params.session, agent: params.agent },
       signal: params.signal,
     })
   }

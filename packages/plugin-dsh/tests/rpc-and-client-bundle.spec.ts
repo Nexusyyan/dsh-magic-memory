@@ -24,7 +24,7 @@ afterEach(() => {
 })
 
 describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) End-to-End', () => {
-  it('loads compiled dist/client.js via window.__ModuleLoader__, mounts Left-Sidebar, Header Button, and Right-Sidebar Tab, and drives live 5-Tab CRUD against SQLite', async () => {
+  it('loads compiled dist/client.js via window.__ModuleLoader__, mounts Left-Sidebar, Header Button, and Right-Sidebar Tab, and drives live 4-Tab CRUD against SQLite', async () => {
     // 1. Stand up real Host MagicMemoryService backed by in-memory SQLite
     const hostCtx = new Context()
     contexts.push(hostCtx)
@@ -47,7 +47,7 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
       episodeType: 'feature',
       importance: 78,
       title: 'Added Right-Sidebar Memory Panel',
-      summary: 'Implemented 5-tab React panel without internal UI primitive imports.',
+      summary: 'Implemented 4-tab React panel without internal UI primitive imports.',
       keyDecisions: ['Use --dmm-* CSS variables with --dsw-alias-* cascade'],
     })
 
@@ -178,13 +178,13 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
 
     ;(clientExports['apply'] as (ctx: unknown) => void)(mockClientCtx)
 
-    // Verify HMR-clean <style data-plugin="dsh-magic-memory"> injected
-    const styleEl = document.getElementById('dsh-magic-memory-styles')
-    expect(styleEl?.getAttribute('data-plugin')).toBe('dsh-magic-memory')
+    // Verify HMR-clean <style data-plugin="magic-memory"> injected
+    const styleEl = document.getElementById('magic-memory-styles')
+    expect(styleEl?.getAttribute('data-plugin')).toBe('magic-memory')
 
     // Verify bilingual locales
     expect(registeredLocales['magicMemory']?.['en']?.['tab.title']).toBe('Magic Memory')
-    expect(registeredLocales['magicMemory']?.['zh']?.['nav.memories']).toBe('记忆库')
+    expect(registeredLocales['magicMemory']?.['zh']?.['nav.memories']).toBe('\u8bb0\u5fc6\u5e93')
 
     // Verify Surface 1: Left Navigation Sidebar (`sidebar.panellist` + `main`)
     const navEntry = slotEntries.get('sidebar.panellist')
@@ -221,7 +221,7 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
     })
     mainView.unmount()
 
-    // Render Right-Sidebar TabBody with DSH's real `useTabInfo` prop & test all 5 tabs interactively
+    // Render Right-Sidebar TabBody with DSH's real `useTabInfo` prop & test all 4 Route-B tabs interactively
     let boundRefresh: (() => void) | undefined
     const TabBody = rightTabEntry!.component
     const tabInjected = rightTabEntry!.options.inject?.() ?? {}
@@ -244,14 +244,15 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
 
     expect(screen.getByTestId('magic-memory-panel').getAttribute('data-variant')).toBe('sidebar')
     expect(typeof boundRefresh).toBe('function')
+    expect(screen.getAllByRole('tab')).toHaveLength(4)
 
-    // Tab 1: Memories loads existing memory from SQLite, verifies custom SelectMenu popover, & creates a new one
+    // Tab 1: Memories loads existing memory, verifies native <select> project picker, & creates a new memory
     await waitFor(() => {
       expect(screen.getByText(/\/api\/dsh-magic-memory/)).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('combobox', { name: 'Project' }))
-    expect(screen.getByRole('listbox', { name: 'Project' })).toBeTruthy()
-    fireEvent.click(screen.getByRole('option', { name: /UI Demo Repo/i }))
+    const projectSelect = screen.getByRole('combobox', { name: 'Project' }) as HTMLSelectElement
+    expect(projectSelect.tagName).toBe('SELECT')
+    fireEvent.change(projectSelect, { target: { value: proj.projectId } })
 
     fireEvent.click(screen.getByRole('button', { name: /\+ New Memory/i }))
     fireEvent.change(screen.getByLabelText('Content'), {
@@ -266,32 +267,17 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
     expect(allMemories).toHaveLength(2)
     expect(allMemories.every(m => m.sourceHarness === 'dsh')).toBe(true)
 
-    // Tab 2: Episodes & Notes
-    fireEvent.click(screen.getByRole('tab', { name: /Episodes & Notes/i }))
+    // Tab 2: Episodes (notes retired in Route-B v4)
+    fireEvent.click(screen.getByRole('tab', { name: /Episodes/i }))
     await waitFor(() => {
       expect(screen.getByText('Added Right-Sidebar Memory Panel')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /\+ Add Note/i }))
-    fireEvent.change(screen.getByPlaceholderText('Note title…'), { target: { value: 'Release Checklist' } })
-    fireEvent.change(screen.getByPlaceholderText('Short working note or reminder…'), {
-      target: { value: 'Verify npm pack --dry-run output.' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Save Note' }))
-    await waitFor(() => {
-      expect(screen.getByText(/Release Checklist/)).toBeTruthy()
-    })
-    expect(service.listNotes(proj.projectId)).toHaveLength(1)
 
-    // Tab 3: Dreamer Console
-    fireEvent.click(screen.getByRole('tab', { name: /Dreamer/i }))
+    // Tab 3: Ops (2-task Dreamer + Queue + Snapshots + Doctor + Export Markdown)
+    fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
     await waitFor(() => {
-      expect(screen.getByText('map-memories')).toBeTruthy()
-      expect(screen.getByText('review-user-memories')).toBeTruthy()
-    })
-
-    // Tab 4: Telemetry + Doctor + Export Markdown
-    fireEvent.click(screen.getByRole('tab', { name: /Telemetry/i }))
-    await waitFor(() => {
+      expect(screen.getByText('housekeep')).toBeTruthy()
+      expect(screen.getByText('curate')).toBeTruthy()
       expect(screen.getByRole('button', { name: 'Run Doctor' })).toBeTruthy()
     })
     fireEvent.click(screen.getByRole('button', { name: 'Run Doctor' }))
@@ -303,15 +289,15 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
       expect(screen.getByText(/# Magic Memory Export/)).toBeTruthy()
     })
 
-    // Tab 5: Settings (Background LLM + Separate Dreamer toggle + Embedding config persistence & secret masking)
+    // Tab 4: Settings (Automation toggles + Embedding config persistence & secret masking)
     fireEvent.click(screen.getByRole('tab', { name: /Settings/i }))
     await waitFor(() => {
       expect(screen.getByTestId('magic-memory-settings')).toBeTruthy()
     })
-    const separateCheckbox = screen.getByLabelText('Use a separate model for Dreamer maintenance') as HTMLInputElement
-    expect(separateCheckbox.checked).toBe(false)
-    fireEvent.click(separateCheckbox)
-    expect(separateCheckbox.checked).toBe(true)
+    const dreamerSwitch = screen.getByRole('switch', { name: 'Dreamer scheduled maintenance' })
+    expect(dreamerSwitch.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(dreamerSwitch)
+    expect(dreamerSwitch.getAttribute('aria-checked')).toBe('false')
 
     fireEvent.click(screen.getByRole('button', { name: 'OpenAI-Compatible API' }))
     fireEvent.change(screen.getByLabelText('API Base URL / Endpoint'), {
@@ -327,16 +313,16 @@ describe('Host RPC Bridge & Compiled Browser Client Bundle (`dist/client.js`) En
     await waitFor(() => {
       expect(screen.getByText(/Magic Memory settings saved/i)).toBeTruthy()
     })
-    expect((screen.getByLabelText('Use a separate model for Dreamer maintenance') as HTMLInputElement).checked).toBe(true)
+
     const liveCfg = service.getConfig()
-    expect(liveCfg.dreamer.separateModel).toBe(true)
+    expect(liveCfg.dreamer.enabled).toBe(false)
     expect(liveCfg.embedding.provider).toBe('openai-compatible')
     expect(liveCfg.embedding.endpoint).toBe('https://api.example.com/v1')
     expect(liveCfg.embedding.model).toBe('BAAI/bge-m3')
     expect(liveCfg.embedding.apiKey).toBe('sk-test-secret-9876')
     const publicSnap = service.getPublicSettings()
     expect(publicSnap.embedding.hasApiKey).toBe(true)
-    expect(publicSnap.embedding.apiKeyPreview).toBe('sk-t••••9876')
+    expect(publicSnap.embedding.apiKeyPreview).toBe('sk-t\u2022\u2022\u2022\u20229876')
 
     for (const d of disposers) d()
   })

@@ -27,7 +27,7 @@ afterEach(() => {
 })
 
 describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/ACP/SDK + Disposal)', () => {
-  it('mounts cleanly on real Cordis + real DSH Tools & SystemPrompt in Minimal Headless/ACP/SDK mode (no commands/connection/cwd)', async () => {
+  it('mounts cleanly on real Cordis + real DSH Tools & SystemPrompt in Minimal Headless/ACP/SDK mode and delegates to unified memory-tools', async () => {
     const ctx = new Context()
     contexts.push(ctx)
 
@@ -49,48 +49,58 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(ctx.magicMemory).toBeDefined()
     expect(ctx.magicMemory.storage.isClosed()).toBe(false)
 
-    // Verify all 3 model tools are registered in real DSH ToolsService and export valid ToolSchemas
+    // Verify Route-B model tools (`ctx_memory`, `ctx_search`) are registered and retired `ctx_note` is absent
     const registeredTools = ctx.tools.definitions()
     const toolNames = registeredTools.map(t => t.name)
-    expect(toolNames).toEqual(expect.arrayContaining(['ctx_memory', 'ctx_search', 'ctx_note']))
+    expect(toolNames).toEqual(expect.arrayContaining(['ctx_memory', 'ctx_search']))
+    expect(toolNames).not.toContain('ctx_note')
     expect(ctx.tools.schemas().map(s => s.name)).toEqual(
-      expect.arrayContaining(['ctx_memory', 'ctx_search', 'ctx_note']),
+      expect.arrayContaining(['ctx_memory', 'ctx_search']),
     )
 
-    // Execute real `ctx_memory` write -> `ctx_search` -> `ctx_note` directly through tool definitions
+    // Execute real `ctx_memory` write -> `ctx_search` (with display_name fallback & min_score=0.34) -> cross-project mutation by id
     const memTool = ctx.tools.get('ctx_memory')!
     const searchTool = ctx.tools.get('ctx_search')!
-    const noteTool = ctx.tools.get('ctx_note')!
     const execCtx = { signal: new AbortController().signal } as never
 
+    ctx.magicMemory.upsertProject('proj-alpha', 'AlphaRepo', '/tmp/alpha-repo')
     const writeRes = (await memTool.execute(
       {
         action: 'write',
+        project_id: 'alpharepo', // case-insensitive display_name fallback
         category: 'ARCHITECTURE',
         content: 'Plugin uses zero-dependency node:sqlite across macOS, Windows, and Linux.',
         importance: 90,
       },
       execCtx,
-    )) as { ok: boolean; action: string; memory: { sourceHarness: string } }
+    )) as { ok: boolean; action: string; memory: { id: number; projectId: string; sourceHarness: string } }
     expect(writeRes.ok).toBe(true)
     expect(writeRes.action).toBe('created')
+    expect(writeRes.memory.projectId).toBe('proj-alpha')
     expect(writeRes.memory.sourceHarness).toBe('dsh')
 
     const searchRes = (await searchTool.execute(
-      { query: 'zero-dependency sqlite', sources: ['memory'], include_visible: true },
+      { query: 'zero-dependency sqlite', project_id: 'alpharepo', sources: ['memory'], include_visible: true },
       execCtx,
-    )) as { ok: boolean; hits: unknown[] }
+    )) as { ok: boolean; hits: { score: number }[] }
     expect(searchRes.ok).toBe(true)
     expect(searchRes.hits.length).toBeGreaterThanOrEqual(1)
+    expect(searchRes.hits.every(h => h.score >= 0.34)).toBe(true)
 
-    const noteRes = (await noteTool.execute(
-      { action: 'add', title: 'Smoke Test Note', content: 'Check WAL cleanup on shutdown.' },
+    // resolveMutationProjectId allows updating by id even without specifying project_id
+    const updateRes = (await memTool.execute(
+      {
+        action: 'update',
+        id: writeRes.memory.id,
+        importance: 95,
+      },
       execCtx,
-    )) as { ok: boolean; note: { title: string } }
-    expect(noteRes.ok).toBe(true)
-    expect(noteRes.note.title).toBe('Smoke Test Note')
+    )) as { ok: boolean; memory: { id: number; importance: number; projectId: string } }
+    expect(updateRes.ok).toBe(true)
+    expect(updateRes.memory.projectId).toBe('proj-alpha')
+    expect(updateRes.memory.importance).toBe(95)
 
-    // Clean disposal MUST close SQLite DB, abort lifecycle signal, and unregister all 3 tools
+    // Clean disposal MUST close SQLite DB, abort lifecycle signal, and unregister all tools
     const serviceRef = ctx.magicMemory
     fork.dispose()
     await new Promise(r => setTimeout(r, 15))
@@ -98,7 +108,6 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(serviceRef.getLifecycleSignal().aborted).toBe(true)
     expect(ctx.tools.get('ctx_memory')).toBeUndefined()
     expect(ctx.tools.get('ctx_search')).toBeUndefined()
-    expect(ctx.tools.get('ctx_note')).toBeUndefined()
   })
 
   it('registers all 5 slash commands and /api/dsh-magic-memory fetch route when Full Web/Desktop services are present (never rpc.intercept)', async () => {
@@ -167,7 +176,7 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
       expect.arrayContaining(['ctx-status', 'ctx-extract', 'ctx-dream', 'ctx-sync', 'ctx-memory']),
     )
 
-    // Write a memory via service and verify /ctx-status + /ctx-memory doctor + /api/dsh-magic-memory overview
+    // Write a memory via service and verify /ctx-status, /ctx-dream housekeep, /ctx-sync, /ctx-memory doctor & RPC
     const fakeAgent = {
       session: { id: 'cmd-sess-1', header: { id: 'cmd-sess-1', cwd: '/tmp/cmd-proj', origin: 'user' } },
     }
@@ -187,6 +196,30 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     })) as { kind: string; text: string }
     expect(statusCmdRes.kind).toBe('success')
     expect(statusCmdRes.text).toContain('Magic Memory')
+
+    const dreamHousekeepRes = (await registeredCommands.get('ctx-dream')!.handler({
+      agent: fakeAgent,
+      rawInput: 'housekeep',
+      signal: new AbortController().signal,
+    })) as { kind: string; text: string }
+    expect(dreamHousekeepRes.kind).toBe('success')
+    expect(dreamHousekeepRes.text).toContain('housekeep')
+
+    const invalidDreamRes = (await registeredCommands.get('ctx-dream')!.handler({
+      agent: fakeAgent,
+      rawInput: 'map-memories',
+      signal: new AbortController().signal,
+    })) as { kind: string; text: string }
+    expect(invalidDreamRes.kind).toBe('error')
+    expect(invalidDreamRes.text).toContain('housekeep, curate')
+
+    const syncCmdRes = (await registeredCommands.get('ctx-sync')!.handler({
+      agent: fakeAgent,
+      rawInput: '',
+      signal: new AbortController().signal,
+    })) as { kind: string; text: string }
+    expect(syncCmdRes.kind).toBe('success')
+    expect(syncCmdRes.text).toContain('re-anchor')
 
     const doctorCmdRes = (await registeredCommands.get('ctx-memory')!.handler({
       agent: fakeAgent,
@@ -218,7 +251,25 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(rpcDisposed).toBe(true)
   })
 
-  it('reacts immediately to Schemastery .volatile() live config updates via Cordis fork.update and in-place Volatile cells', async () => {
+  it('supports llm & subagentPolicy in Cordis Schema, tolerates legacy keys, and reacts live to .volatile() updates', async () => {
+    // 1. Validate Config Schema includes llm & subagentPolicy and tolerates saved legacy DSH keys without throwing
+    const parsedLegacy = magicMemoryPlugin.Config({
+      deltaBudgetTokens: 800,
+      maxMemoryChars: 1500,
+      includeSubagents: 'full',
+      extractor: { enabled: true, triggerTokens: 12_000, onCompaction: true, autoPromote: true },
+      dreamer: { enabled: false, separateModel: true, taskIntervalsMinutes: { curate: 360 } },
+      llm: { mode: 'cli-fallback', acpModel: 'gemini-4-hydrogen-low', endpoint: 'https://llm.example.test/v1' },
+    }) as unknown as {
+      subagentPolicy: { get(): string }
+      llm: { get(): { mode: string; acpModel: string; endpoint: string } }
+    }
+    expect(parsedLegacy.subagentPolicy.get()).toBe('search-only')
+    expect(parsedLegacy.llm.get().mode).toBe('host-or-http')
+    expect(parsedLegacy.llm.get().acpModel).toBe('gemini-4-hydrogen-low')
+    expect(parsedLegacy.llm.get().endpoint).toBe('https://llm.example.test/v1')
+
+    // 2. Verify live Cordis fork.update hot-reload
     const ctx = new Context()
     contexts.push(ctx)
     ctx.plugin(SystemPrompt)
@@ -244,16 +295,16 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(pausedRes.ok).toBe(false)
     expect(pausedRes.error).toMatch(/disabled/i)
 
-    // Also verify in-place Volatile<T> cell mutation (DSH Settings hot-reload without restart)
-    let liveAutoSearch = true
+    // 3. Verify in-place Volatile<T> cell mutation (DSH Settings hot-reload without restart)
+    let liveEnabled = true
     const standaloneCtx = new Context()
     contexts.push(standaloneCtx)
     const liveService = new magicMemoryPlugin.MagicMemoryService(standaloneCtx, {
       dbPath: ':memory:',
-      enabled: { get: () => liveAutoSearch } as never,
+      enabled: { get: () => liveEnabled } as never,
     })
     expect(liveService.getConfig().enabled).toBe(true)
-    liveAutoSearch = false
+    liveEnabled = false
     expect(liveService.getConfig().enabled).toBe(false)
   })
 

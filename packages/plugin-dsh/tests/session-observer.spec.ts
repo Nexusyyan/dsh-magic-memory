@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
-import { DreamerScheduler } from '../src/background/dreamer.js'
+import { DreamerScheduler } from '../src/index.js'
 import { SessionExtractor, dshSessionEventsToTranscriptEntries } from '../src/background/extractor.js'
 import { registerSessionObserver } from '../src/hooks/session-observer.js'
 import { MagicMemoryService } from '../src/service/memory-service.js'
@@ -113,15 +113,12 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     <fact category="PROJECT_RULES" importance="90">Always configure SQLite with WAL mode and busy_timeout=5000.</fact>
     <fact category="CONSTRAINTS" importance="85">Zero native C++ SQLite addons allowed; rely exclusively on node:sqlite.</fact>
   </facts>
-  <user_observations>
-    <user_observation>User prefers running vitest with --run in CI scripts.</user_observation>
-  </user_observations>
 </extract>`) as never,
     )
 
     const service = new MagicMemoryService(ctx, {
       dbPath: ':memory:',
-      extractor: { enabled: true, triggerTokens: 10, onCompaction: true },
+      extractor: { enabled: true },
     })
     const extractor = new SessionExtractor(ctx, service)
     const proj = service.upsertProject('proj-ext', 'Ext', '/ext')
@@ -142,13 +139,11 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     expect(res.episode?.sourceHarness).toBe('dsh')
     expect(res.factsPromoted).toBe(2)
     expect(res.factsDeduplicated).toBe(0)
-    expect(res.observationsRecorded).toBe(0)
 
     const mems = service.listMemories({ projectId: proj.projectId })
     expect(mems).toHaveLength(2)
     expect(mems.every(m => m.sourceHarness === 'dsh')).toBe(true)
     expect(service.listEpisodes(proj.projectId)).toHaveLength(1)
-    expect(service.listPendingUserObservations()).toHaveLength(0)
     expect(service.getSessionState('sess-ext-1')?.lastExtractedSeq).toBe(2)
 
     // Compaction rescue over explicit range deduplicates cleanly
@@ -163,7 +158,7 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     expect(res2.factsDeduplicated).toBe(2)
   })
 
-  it('SessionObserver indexes human highlights, ignores synthetic messages, rescues facts on compaction/summary, and extracts on turn/end', async () => {
+  it('SessionObserver indexes human highlights, rescues on compaction, extracts on turn/end, and respects isEffectiveContainerDir', async () => {
     const ctx = new Context()
     contexts.push(ctx)
     ctx.provide(
@@ -182,7 +177,7 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
 
     const service = new MagicMemoryService(ctx, {
       dbPath: ':memory:',
-      extractor: { enabled: true, triggerTokens: 100_000, onCompaction: true, cooldownSeconds: 0 },
+      extractor: { enabled: true },
     })
     const extractor = new SessionExtractor(ctx, service)
     registerSessionObserver(ctx, service, extractor)
@@ -240,7 +235,6 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
       sources: ['session'],
       includeVisible: true,
     })
-    // Both genuine user/message and assistant/message highlights match; synthetic magic-memory is excluded
     expect(searchHuman.hits).toHaveLength(2)
     expect(searchHuman.hits.every(h => h.sourceHarness === 'dsh')).toBe(true)
 
@@ -257,27 +251,52 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     expect(rescued.some(m => m.content.includes('1500ms') && m.sourceHarness === 'dsh')).toBe(true)
     expect(service.listEpisodes(proj.projectId).some(e => e.title === 'Rescued compaction decision')).toBe(true)
 
-    // 4. turn/end incremental extraction triggers when token threshold (>= 1000 tokens) is met
+    // 4. turn/end incremental extraction triggers once internal 12,000-token threshold is reached
     const cwd2 = makeTempDir('dmm-obs-turn-')
     const proj2 = await service.resolveAndRegisterProject(cwd2)
-    await service.updateSettings({ extractor: { triggerTokens: 1000, cooldownSeconds: 0 } })
-    const longDetail = 'Detailed Redis cluster failover and latency budget analysis. '.repeat(90)
-    const sess2 = createFakeSession('sess-obs-2', cwd2, [
-      { role: 'user', text: `Please enforce strict 1500ms timeout on all Redis cluster commands in production. ${longDetail}` },
-      { role: 'assistant', text: `Done -- set commandTimeout to 1500ms in the Redis cluster config. ${longDetail}` },
-    ])
+    const cjkBlock = '\u96c6\u7fa4\u8d85\u65f6\u914d\u7f6e\u4e0e\u5bb9\u707e\u5207\u6362\u7ea6\u675f'.repeat(160) // ~1,920 CJK chars (~2,880 tokens)
+    const longTurns = Array.from({ length: 6 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `Turn ${i + 1} Redis 1500ms commandTimeout constraint: ${cjkBlock}`,
+    }))
+    const sess2 = createFakeSession('sess-obs-2', cwd2, longTurns)
     ctx.emit('session/event' as never, sess2, {
       type: 'turn/end',
-      seq: 3,
+      seq: 7,
       timestamp: Date.now(),
       data: {},
     })
     await new Promise(r => setTimeout(r, 80))
 
     expect(service.listMemories({ projectId: proj2.projectId }).some(m => m.content.includes('1500ms'))).toBe(true)
+
+    // 5. Multi-repo tool workspace that ALREADY owns >= 1 active DB memory is NOT skipped by SessionObserver
+    const containerWs = makeTempDir('dmm-obs-container-')
+    mkdirSync(join(containerWs, 'child-a', '.git'), { recursive: true })
+    mkdirSync(join(containerWs, 'child-b', '.git'), { recursive: true })
+    const containerProj = await service.resolveAndRegisterProject(containerWs)
+    expect(containerProj.isContainerDir).toBe(true)
+    service.writeMemory({
+      projectId: containerProj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Existing workspace memory activates DB override.',
+      importance: 85,
+    })
+    const sessContainer = createFakeSession('sess-obs-container', containerWs, [
+      { role: 'user', text: 'Keep Redis cluster command timeout <= 1500ms in this tool workspace.' },
+      { role: 'assistant', text: 'Configured commandTimeout=1500ms in the workspace.' },
+    ])
+    ctx.emit('session/event' as never, sessContainer, {
+      type: 'compaction/summary',
+      seq: 3,
+      timestamp: Date.now(),
+      data: { shadowedRange: { start: 1, end: 2 } },
+    })
+    await new Promise(r => setTimeout(r, 50))
+    expect(service.listMemories({ projectId: containerProj.projectId }).some(m => m.content.includes('1500ms'))).toBe(true)
   })
 
-  it('runs DSH DreamerScheduler over ctx.llm adapter and cleans up timer on Cordis disposal', async () => {
+  it('runs Route-B 2-task DreamerScheduler (housekeep + curate) over ctx.llm adapter and cleans up timer on Cordis disposal', async () => {
     const repoDir = makeTempDir('dmm-dsh-dream-')
     mkdirSync(join(repoDir, 'src'), { recursive: true })
     writeFileSync(join(repoDir, 'src', 'db.ts'), 'export const DB_MODE = "WAL";\n')
@@ -299,8 +318,8 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     )
 
     const service = new MagicMemoryService(ctx, { dbPath: ':memory:' })
-    const dreamer = new DreamerScheduler(ctx, service)
-    dreamer.start()
+    const dreamer = new DreamerScheduler(service.engine, undefined, ctx.logger)
+    ctx.effect(() => dreamer.start())
 
     const proj = service.upsertProject('proj-dsh-dream', 'DreamRepo', repoDir)
     const m1 = service.writeMemory({
@@ -328,15 +347,28 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
       importance: 75,
     })
 
-    const runs = await dreamer.runManual(proj.projectId, 'curate')
-    expect(runs).toHaveLength(1)
-    expect(runs[0]?.status).toBe('success')
+    // Seed an aged 45-day episode so `housekeep` exercises real episode cooling (0 LLM calls)
+    service.recordEpisode({
+      sessionId: 'sess-aged-1',
+      projectId: proj.projectId,
+      startSeq: 1,
+      endSeq: 2,
+      title: 'Legacy setup episode',
+      summary: 'Old episode eligible for cooling.',
+      createdAt: Date.now() - 45 * 86_400_000,
+    })
+
+    const hkRuns = await dreamer.runManual(proj.projectId, 'housekeep')
+    expect(hkRuns).toHaveLength(1)
+    expect(hkRuns[0]?.taskName).toBe('housekeep')
+    expect(hkRuns[0]?.status).toBe('success')
+    expect(hkRuns[0]?.mutationsApplied).toBeGreaterThanOrEqual(1)
+
+    const curateRuns = await dreamer.runManual(proj.projectId, 'curate')
+    expect(curateRuns).toHaveLength(1)
+    expect(curateRuns[0]?.taskName).toBe('curate')
+    expect(curateRuns[0]?.status).toBe('success')
     expect(service.getMemory(m2.id)?.status).toBe('superseded')
     expect(service.getMemory(m2.id)?.supersededById).toBe(m1.id)
-
-    // Retired legacy task name skips gracefully without error
-    const retired = await dreamer.runManual(proj.projectId, 'map-memories')
-    expect(retired).toHaveLength(1)
-    expect(retired[0]?.status).toBe('skipped')
   })
 })
