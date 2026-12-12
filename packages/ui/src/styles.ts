@@ -116,7 +116,7 @@ export const MAGIC_MEMORY_CSS = `
 .dmm-settings-row-info { gap: 2px; }
 
 .dmm-row, .dmm-row-between, .dmm-section-head, .dmm-filter-strip, .dmm-search-bar, .dmm-chips, .dmm-meta {
-  display: flex; align-items: center; flex-wrap: wrap; min-width: 0;
+  display: flex; align-items: center; flex-wrap: wrap; min-width: 0; max-width: 100%;
 }
 .dmm-row, .dmm-search-bar { gap: 8px; }
 .dmm-row-between, .dmm-section-head, .dmm-filter-strip { justify-content: space-between; gap: 10px; }
@@ -192,11 +192,18 @@ export const MAGIC_MEMORY_CSS = `
 }
 .dmm-tabs::-webkit-scrollbar { display: none; }
 .dmm-page .dmm-tabs { padding: 0; gap: 6px; }
-.dmm-root[data-variant="sidebar"] .dmm-tabs { padding: 0 6px; gap: 0; }
-.dmm-root[data-variant="sidebar"] .dmm-tab { padding: 8px 6px; font-size: 11.5px; gap: 3px; }
-.dmm-root[data-variant="sidebar"] .dmm-tab-count { min-width: 15px; line-height: 15px; font-size: 10px; padding: 0 4px; }
-.dmm-root[data-variant="sidebar"] .dmm-seg-btn { padding: 3px 6px; font-size: 11px; }
-.dmm-root[data-variant="sidebar"] .dmm-field-row { grid-template-columns: minmax(0, 1fr); }
+.dmm-root[data-variant="sidebar"] .dmm-tabs,
+.dmm-root.dmm-sidebar .dmm-tabs { padding: 0 6px; gap: 2px; }
+.dmm-root[data-variant="sidebar"] .dmm-tab,
+.dmm-root.dmm-sidebar .dmm-tab { padding: 7px 6px; font-size: 11.5px; gap: 4px; }
+.dmm-root[data-variant="sidebar"] .dmm-tab svg,
+.dmm-root.dmm-sidebar .dmm-tab svg { width: 12px; height: 12px; flex-shrink: 0; }
+.dmm-root[data-variant="sidebar"] .dmm-tab-count,
+.dmm-root.dmm-sidebar .dmm-tab-count { min-width: 16px; line-height: 14px; font-size: 10px; padding: 1px 4px; }
+.dmm-root[data-variant="sidebar"] .dmm-seg-btn,
+.dmm-root.dmm-sidebar .dmm-seg-btn { padding: 3px 6px; font-size: 11px; }
+.dmm-root[data-variant="sidebar"] .dmm-field-row,
+.dmm-root.dmm-sidebar .dmm-field-row { grid-template-columns: minmax(0, 1fr); }
 
 .dmm-tab {
   position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 9px 12px;
@@ -307,14 +314,15 @@ export const MAGIC_MEMORY_CSS = `
 .dmm-decisions ul { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; }
 
 .dmm-meta-files {
-  font-family: var(--dmm-mono); font-size: 11px; color: var(--dmm-fg-secondary); background: var(--dmm-surface);
-  border: 1px solid var(--dmm-border-subtle); padding: 1px 6px; border-radius: 4px; word-break: break-all;
+  display: inline-block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  vertical-align: bottom; font-family: var(--dmm-mono); font-size: 11px; color: var(--dmm-fg-secondary);
+  background: var(--dmm-surface); border: 1px solid var(--dmm-border-subtle); padding: 1px 6px; border-radius: 4px;
 }
 
 .dmm-badge {
-  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500;
-  font-variant-numeric: tabular-nums; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--dmm-border);
-  background: var(--dmm-surface); color: var(--dmm-fg-secondary); max-width: 100%; word-break: break-word;
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500; line-height: 1.4;
+  font-variant-numeric: tabular-nums; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--dmm-border);
+  background: var(--dmm-surface); color: var(--dmm-fg-secondary); max-width: 100%; white-space: normal; overflow-wrap: anywhere;
 }
 .dmm-badge-mono { font-family: var(--dmm-mono); font-size: 11px; }
 .dmm-badge-accent { background: var(--dmm-primary-soft); border-color: var(--dmm-primary-border); color: var(--dmm-primary); }
@@ -347,7 +355,7 @@ export const MAGIC_MEMORY_CSS = `
 .dmm-stat-value { font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 600; letter-spacing: -0.02em; color: var(--dmm-fg); }
 
 .dmm-snapshot-row, .dmm-confirm-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-radius: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; border-radius: 8px;
 }
 .dmm-snapshot-row { padding: 9px 11px; background: var(--dmm-surface); border: 1px solid var(--dmm-border-subtle); }
 .dmm-confirm-bar {
@@ -382,6 +390,9 @@ export const MAGIC_MEMORY_CSS = `
   padding: 14px 16px 12px; border-radius: 11px 11px 0 0; border-bottom: 1px solid var(--dmm-border-subtle);
   background: var(--dmm-surface); display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
+.dmm-settings-head > div { min-width: 0; max-width: 100%; }
+.dmm-settings-head .dmm-badge { background: var(--dmm-surface-raised); }
+.dmm-settings-head .dmm-section-desc { margin-top: 4px; }
 .dmm-settings-head:last-child { border-bottom: none; border-radius: 11px; }
 .dmm-settings-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .dmm-settings-row {
@@ -446,6 +457,14 @@ export const MAGIC_MEMORY_CSS = `
   .dmm-page .dmm-dreamer-grid, .dmm-field-row { grid-template-columns: minmax(0, 1fr); }
   .dmm-select-compact { max-width: 164px; }
   .dmm-tab { padding: 8px; font-size: 12px; }
+}
+
+@media (max-width: 520px) {
+  .dmm-tabs { padding: 0 8px; gap: 2px; }
+  .dmm-page .dmm-tabs { padding: 0; gap: 2px; }
+  .dmm-tab { padding: 7px 6px; font-size: 11.5px; gap: 4px; }
+  .dmm-tab svg { width: 12px; height: 12px; flex-shrink: 0; }
+  .dmm-tab-count { padding: 1px 4px; font-size: 10px; line-height: 14px; min-width: 16px; }
 }
 
 @media (max-width: 440px) {
