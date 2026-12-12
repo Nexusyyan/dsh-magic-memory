@@ -12,7 +12,6 @@ import type {
   MagicMemorySettingsPatch,
   MagicMemorySettingsPayload,
   MemoryRecord,
-  NoteRecord,
   ProjectRecord,
   SessionEpisodeRecord,
   SettingsGetResponse,
@@ -42,7 +41,6 @@ function createMockBackend() {
     projectId: 'proj-ui',
     displayName: 'UI Demo Repo',
     canonicalRoot: '/ui-demo',
-    memoryEpoch: 1,
     lastActiveAt: Date.now(),
     createdAt: Date.now(),
   }
@@ -67,8 +65,6 @@ function createMockBackend() {
       lastVerifiedAt: Date.now(),
       retrievalCount: 3,
       pinned: true,
-      shareable: false,
-      expiresAt: null,
       supersededById: null,
       createdAt: Date.now() - 10000,
       updatedAt: Date.now() - 10000,
@@ -87,28 +83,18 @@ function createMockBackend() {
       episodeType: 'feature',
       importance: 78,
       title: 'Added Shared Multi-Host Memory Panel',
-      summary: 'Implemented 5-tab React panel with DSH/AGY/Daemon theming.',
+      summary: 'Implemented 4-tab React panel with DSH/AGY/Daemon theming.',
       keyDecisions: ['Use 3-tier --dmm-* CSS variables'],
       createdAt: Date.now() - 5000,
     },
   ]
 
-  let nextNoteId = 1
-  const notes: NoteRecord[] = []
-
-  const dreamerTasks: DreamTaskScheduleState[] = [
-    'map-memories',
-    'verify',
-    'curate',
-    'classify-memories',
-    'retrospective',
-    'review-user-memories',
-  ].map(taskName => ({
+  const dreamerTasks: DreamTaskScheduleState[] = (['housekeep', 'curate'] as const).map(taskName => ({
     projectId: project.projectId,
-    taskName: taskName as DreamTaskScheduleState['taskName'],
+    taskName,
     enabled: true,
-    intervalMinutes: 60,
-    backlogCount: taskName === 'verify' ? 1 : 0,
+    intervalMinutes: taskName === 'housekeep' ? 360 : 720,
+    backlogCount: taskName === 'curate' ? 2 : 0,
     lastRunAt: null,
     nextDueAt: null,
     consecutiveFailures: 0,
@@ -135,7 +121,7 @@ function createMockBackend() {
       tag: 'manual',
       sizeBytes: 65536,
       createdAt: Date.now() - 60_000,
-      schemaVersion: 3,
+      schemaVersion: 4,
     },
   ]
 
@@ -143,42 +129,12 @@ function createMockBackend() {
     enabled: true,
     injectOnStart: true,
     reanchorAfterCompaction: true,
-    includeSubagents: 'search-only',
-    baselineBudgetTokens: 3200,
+    subagentPolicy: 'search-only',
+    baselineBudgetTokens: 1000,
     userProfileBudgetTokens: 600,
-    deltaBudgetTokens: 800,
-    maxMemoryChars: 600,
-    autoSearch: { enabled: true, scoreThreshold: 0.45, maxHints: 3, minPromptChars: 12 },
-    extractor: {
-      enabled: true,
-      triggerTokens: 12000,
-      onCompaction: true,
-      cooldownSeconds: 60,
-      provider: '',
-      model: '',
-      maxOutputTokens: 1600,
-      autoPromote: true,
-    },
-    dreamer: {
-      enabled: true,
-      tickIntervalMinutes: 15,
-      separateModel: false,
-      provider: '',
-      model: '',
-      maxOutputTokens: 2000,
-      timeoutMs: 30000,
-      recencyDays: 30,
-      userMemoriesEnabled: true,
-      userPromoteThreshold: 3,
-      taskIntervalsMinutes: {
-        'map-memories': 60,
-        verify: 180,
-        curate: 360,
-        'classify-memories': 720,
-        retrospective: 1440,
-        'review-user-memories': 1440,
-      },
-    },
+    autoSearch: { enabled: true, scoreThreshold: 0.5, maxHints: 4, minPromptChars: 13 },
+    extractor: { enabled: true, provider: '', model: '' },
+    dreamer: { enabled: true, provider: '', model: '' },
     llm: {
       mode: 'host-or-http',
       endpoint: '',
@@ -187,6 +143,8 @@ function createMockBackend() {
       apiKeyPreview: '',
       apiKeyEnv: 'OPENAI_API_KEY',
       timeoutMs: 90000,
+      acpBinaryPath: '/custom/agy',
+      acpModel: 'gemini-4-hydrogen-low',
     },
     embedding: {
       provider: 'off',
@@ -203,10 +161,8 @@ function createMockBackend() {
   let savedHttpLlmApiKey = ''
   const calls: Array<{ op: string; payload: Record<string, unknown> }> = []
 
-  const maskKey = (raw: string): string => {
-    if (raw.length <= 8) return '••••'
-    return `${raw.slice(0, 4)}••••${raw.slice(-4)}`
-  }
+  const maskKey = (raw: string): string =>
+    raw.length <= 8 ? '\u2022\u2022\u2022\u2022' : `${raw.slice(0, 4)}\u2022\u2022\u2022\u2022${raw.slice(-4)}`
 
   const getOverview = (): MagicMemoryOverview => ({
     project,
@@ -222,13 +178,11 @@ function createMockBackend() {
     archivedMemoryCount: memories.filter(m => m.status === 'archived').length,
     globalProfileCount: memories.filter(m => m.scope === 'global' && m.status === 'active').length,
     episodeCount: episodes.length,
-    activeNoteCount: notes.filter(n => n.status === 'active').length,
-    pendingObservationCount: 0,
     embeddingProvider: settings.embedding.provider,
     embeddedMemoryCount: 0,
     dbPath: '/tmp/.magic-memory/memory.db',
     dbSizeBytes: 98304,
-    schemaVersion: 3,
+    schemaVersion: 4,
     session: {
       sessionId: 'sess-ui-1',
       projectId: project.projectId,
@@ -236,14 +190,12 @@ function createMockBackend() {
       isSubagent: false,
       baselineInjectedAt: Date.now() - 30_000,
       baselineMaxMemoryId: 1,
-      baselineMaxMutationId: 0,
-      baselineProfileVersion: 1,
       injectedMemoryIds: [1],
+      hintedKeys: [],
       lastCompactionSeq: 0,
       lastExtractedSeq: 6,
       lastUserInputHash: null,
       lastTranscriptLine: 12,
-      pendingSyncRequested: false,
       totalSteps: 10,
       deferSteps: 9,
       reanchorCount: 1,
@@ -294,8 +246,6 @@ function createMockBackend() {
           lastVerifiedAt: null,
           retrievalCount: 0,
           pinned: Boolean(payload['pinned']),
-          shareable: false,
-          expiresAt: null,
           supersededById: null,
           createdAt: Date.now(),
           updatedAt: Date.now(),
@@ -305,29 +255,12 @@ function createMockBackend() {
       }
       case 'episodes.list':
         return { ok: true, value: { projectId: project.projectId, episodes: [...episodes] } }
-      case 'notes.list':
-        return { ok: true, value: { projectId: project.projectId, notes: [...notes] } }
-      case 'notes.create': {
-        const note: NoteRecord = {
-          id: nextNoteId++,
-          projectId: project.projectId,
-          sessionId: payload['sessionOnly'] ? 'sess-ui-1' : null,
-          title: String(payload['title'] ?? ''),
-          content: String(payload['content'] ?? ''),
-          conditionExpr: null,
-          status: 'active',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        }
-        notes.push(note)
-        return { ok: true, value: { note } }
-      }
       case 'doctor':
         return {
           ok: true,
           value: {
             ok: true,
-            schemaVersion: 3,
+            schemaVersion: 4,
             journalMode: 'wal',
             dbPath: '/tmp/.magic-memory/memory.db',
             dbSizeBytes: 98304,
@@ -357,7 +290,6 @@ function createMockBackend() {
             turnsFailed: 0,
             factsPromoted: 2,
             factsDeduplicated: 0,
-            observationsRecorded: 1,
             errors: [],
           },
         }
@@ -375,7 +307,7 @@ function createMockBackend() {
           tag: String(payload['tag'] ?? 'manual'),
           sizeBytes: 73728,
           createdAt: Date.now(),
-          schemaVersion: 3,
+          schemaVersion: 4,
         }
         snapshots.unshift(snap)
         return { ok: true, value: { snapshot: snap } }
@@ -387,17 +319,10 @@ function createMockBackend() {
           tag: 'pre_restore',
           sizeBytes: 73728,
           createdAt: Date.now(),
-          schemaVersion: 3,
+          schemaVersion: 4,
         }
         snapshots.unshift(safetyBackup)
-        return {
-          ok: true,
-          value: {
-            restoredFrom: String(payload['filename'] ?? ''),
-            safetyBackup,
-            generation: 2,
-          },
-        }
+        return { ok: true, value: { restoredFrom: String(payload['filename'] ?? ''), safetyBackup } }
       }
       case 'settings.get':
         return { ok: true, value: buildSettingsResponse() }
@@ -412,16 +337,16 @@ function createMockBackend() {
         settings = {
           ...settings,
           enabled: patch.enabled ?? settings.enabled,
-          dreamer: {
-            ...settings.dreamer,
-            separateModel: patch.dreamer?.separateModel ?? settings.dreamer.separateModel,
-          },
+          autoSearch: { ...settings.autoSearch, ...(patch.autoSearch ?? {}) },
+          extractor: { ...settings.extractor, ...(patch.extractor ?? {}) },
+          dreamer: { ...settings.dreamer, ...(patch.dreamer ?? {}) },
           llm: {
-            ...(settings.llm!),
+            ...settings.llm!,
             ...(patch.llm?.mode ? { mode: patch.llm.mode } : {}),
             ...(patch.llm?.endpoint !== undefined ? { endpoint: patch.llm.endpoint } : {}),
             ...(patch.llm?.model !== undefined ? { model: patch.llm.model } : {}),
             ...(patch.llm?.apiKeyEnv !== undefined ? { apiKeyEnv: patch.llm.apiKeyEnv } : {}),
+            ...(patch.llm?.acpModel !== undefined ? { acpModel: patch.llm.acpModel } : {}),
             hasApiKey: savedHttpLlmApiKey.length > 0,
             apiKeyPreview: savedHttpLlmApiKey ? maskKey(savedHttpLlmApiKey) : '',
           },
@@ -437,7 +362,7 @@ function createMockBackend() {
         }
         return { ok: true, value: buildSettingsResponse() }
       }
-      case 'settings.listHttpModels': {
+      case 'settings.listHttpModels':
         return {
           ok: true,
           value: {
@@ -445,23 +370,12 @@ function createMockBackend() {
             latencyMs: 42,
             endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
             models: [
-              {
-                provider: 'http',
-                providerName: 'Gemini API (HTTP)',
-                id: 'gemini-3.8-flash',
-                name: 'gemini-3.8-flash',
-              },
-              {
-                provider: 'http',
-                providerName: 'Gemini API (HTTP)',
-                id: 'gemini-4-hydrogen',
-                name: 'gemini-4-hydrogen',
-              },
+              { provider: 'http', providerName: 'Gemini API (HTTP)', id: 'gemini-3.8-flash', name: 'gemini-3.8-flash' },
+              { provider: 'http', providerName: 'Gemini API (HTTP)', id: 'gemini-4-hydrogen', name: 'gemini-4-hydrogen' },
             ],
             message: 'Fetched 2 model(s) from Gemini API (HTTP) (42ms)',
           },
         }
-      }
       default:
         return { ok: false, error: { code: 'unknown', message: `Unhandled op ${op}` } }
     }
@@ -471,29 +385,41 @@ function createMockBackend() {
     api: new MagicMemoryApi(transport),
     calls,
     memories,
-    notes,
     getSettings: () => settings,
-    getSavedKeys: () => ({ embedding: savedEmbeddingApiKey, llm: savedHttpLlmApiKey }),
   }
 }
 
-describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host Theme', () => {
-  it('drives all 5 tabs interactively including Harness badges, Turn Queue, WAL Snapshots, Export fallback, and Standalone HTTP LLM settings', async () => {
+describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host Theme', () => {
+  it('drives all 4 tabs interactively including native select, Ops (Dreamer+Queue+Snapshots+Export), and slimmed Settings', async () => {
     const backend = createMockBackend()
 
-    render(React.createElement(MemoryPanel, { api: backend.api, sessionId: 'sess-ui-1', variant: 'sidebar' }))
+    render(
+      React.createElement(MemoryPanel, {
+        api: backend.api,
+        sessionId: 'sess-ui-1',
+        variant: 'sidebar',
+        headerActions: React.createElement('button', { type: 'button', 'data-testid': 'injected-action' }, 'Extra'),
+      }),
+    )
 
-    // Tab 1: Memories loads existing memory with AGY harness badge, opens SelectMenu, creates new memory
+    // Verify 4 tabs and headerActions injection
+    expect(screen.getAllByRole('tab')).toHaveLength(4)
+    expect(screen.getByTestId('injected-action')).toBeTruthy()
+
+    // Tab 1: Memories loads existing memory with AGY harness badge, uses native <select>, creates new memory
     await waitFor(() => {
       expect(screen.getByText(/pluggable MagicMemoryTransport/)).toBeTruthy()
     })
     expect(screen.getByText('AGY')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('combobox', { name: 'Project' }))
-    expect(screen.getByRole('listbox', { name: 'Project' })).toBeTruthy()
-    fireEvent.click(screen.getByRole('option', { name: /UI Demo Repo/i }))
+    const projectSelect = screen.getByRole('combobox', { name: 'Project' }) as HTMLSelectElement
+    expect(projectSelect.tagName).toBe('SELECT')
+    fireEvent.change(projectSelect, { target: { value: 'proj-ui' } })
 
     fireEvent.click(screen.getByRole('button', { name: /\+ New Memory/i }))
+    const categorySelect = screen.getByLabelText('Category') as HTMLSelectElement
+    expect(categorySelect.tagName).toBe('SELECT')
+    fireEvent.change(categorySelect, { target: { value: 'CONSTRAINTS' } })
     fireEvent.change(screen.getByLabelText('Content'), {
       target: { value: 'Always run pnpm run build before packaging.' },
     })
@@ -503,39 +429,26 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       expect(screen.getByText('Always run pnpm run build before packaging.')).toBeTruthy()
     })
     expect(backend.memories).toHaveLength(2)
+    expect(backend.memories[1]?.category).toBe('CONSTRAINTS')
 
-    // Tab 2: Episodes & Notes with DSH harness badge and cooling episode status
-    fireEvent.click(screen.getByRole('tab', { name: /Episodes & Notes/i }))
+    // Tab 2: Episodes with DSH harness badge and cooling episode status (no Notes)
+    fireEvent.click(screen.getByRole('tab', { name: /Episodes/i }))
     await waitFor(() => {
       expect(screen.getByText('Added Shared Multi-Host Memory Panel')).toBeTruthy()
     })
     expect(screen.getByText('DSH')).toBeTruthy()
     expect(screen.getByText('Cooling')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Add Note/i })).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: /\+ Add Note/i }))
-    fireEvent.change(screen.getByPlaceholderText('Note title…'), { target: { value: 'Release Checklist' } })
-    fireEvent.change(screen.getByPlaceholderText('Short working note or reminder…'), {
-      target: { value: 'Verify pack:check output.' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Save Note' }))
+    // Tab 3: Ops (merged Dreamer + Queue + WAL Snapshots + Doctor + Inline Export)
+    fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
     await waitFor(() => {
-      expect(screen.getByText(/Release Checklist/)).toBeTruthy()
-    })
-    expect(backend.notes).toHaveLength(1)
-
-    // Tab 3: Dreamer
-    fireEvent.click(screen.getByRole('tab', { name: /Dreamer/i }))
-    await waitFor(() => {
-      expect(screen.getByText('map-memories')).toBeTruthy()
-      expect(screen.getByText('review-user-memories')).toBeTruthy()
-    })
-
-    // Tab 4: Telemetry — Queue controls, WAL Snapshots (create + guarded restore), Doctor, Export sandboxed fallback
-    fireEvent.click(screen.getByRole('tab', { name: /Telemetry/i }))
-    await waitFor(() => {
+      expect(screen.getByText('housekeep')).toBeTruthy()
+      expect(screen.getByText('curate')).toBeTruthy()
       expect(screen.getByTestId('magic-memory-queue-card')).toBeTruthy()
       expect(screen.getByText('snapshot-20261124-020000-manual.db')).toBeTruthy()
     })
+    expect(screen.getByText(/KV Cache 90% defer/i)).toBeTruthy()
 
     // Requeue failed turns
     fireEvent.click(screen.getByRole('button', { name: 'Requeue Failed' }))
@@ -556,7 +469,7 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       expect(screen.getByText(/Created WAL snapshot snapshot-20261124-023000-manual\.db/i)).toBeTruthy()
     })
 
-    // Guarded restore confirmation: clicking Restore must NOT immediately call snapshots.restore
+    // Guarded 2-step restore confirmation: clicking Restore must NOT immediately call snapshots.restore
     const restoreButtons = screen.getAllByRole('button', { name: 'Restore' })
     fireEvent.click(restoreButtons[0]!)
     expect(backend.calls.some(c => c.op === 'snapshots.restore')).toBe(false)
@@ -568,7 +481,7 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
     })
     expect(backend.calls.some(c => c.op === 'snapshots.restore')).toBe(true)
 
-    // Doctor + Export Markdown + Sandboxed download graceful degradation
+    // Doctor + Inline Export Markdown + Sandboxed download graceful degradation
     fireEvent.click(screen.getByRole('button', { name: 'Run Doctor' }))
     await waitFor(() => {
       expect(screen.getByText(/Database healthy/i)).toBeTruthy()
@@ -576,31 +489,34 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
 
     fireEvent.click(screen.getByRole('button', { name: 'Export Markdown' }))
     await waitFor(() => {
-      expect(screen.getByText(/# Magic Memory Export/)).toBeTruthy()
+      expect(screen.getByDisplayValue(/# Magic Memory Export/)).toBeTruthy()
     })
 
-    // In jsdom URL.createObjectURL is unavailable (mirroring sandboxed iframe restrictions),
-    // so clicking Download gracefully opens the copyable Export modal instead of failing.
+    // In jsdom URL.createObjectURL is unavailable, so Download shows the sandbox fallback notice inline
     fireEvent.click(screen.getByRole('button', { name: 'Download' }))
     await waitFor(() => {
-      expect(screen.getByRole('dialog', { name: /Export \(markdown\)/i })).toBeTruthy()
+      expect(screen.getByText(/Direct download is blocked/i)).toBeTruthy()
     })
-    fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]!)
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
 
-    // Tab 5: Settings — DSH model picker + Separate Dreamer + Standalone HTTP LLM + Embedding config
+    // Tab 4: Settings - unified Background LLM + Automation + Embedding (no cockpit knobs!)
     fireEvent.click(screen.getByRole('tab', { name: /Settings/i }))
     await waitFor(() => {
       expect(screen.getByTestId('magic-memory-settings')).toBeTruthy()
       expect(screen.getByTestId('magic-memory-http-llm-settings')).toBeTruthy()
     })
 
-    const separateCheckbox = screen.getByLabelText('Use a separate model for Dreamer maintenance') as HTMLInputElement
-    expect(separateCheckbox.checked).toBe(false)
-    fireEvent.click(separateCheckbox)
-    expect(separateCheckbox.checked).toBe(true)
+    // Cockpit knobs are gone
+    expect(screen.queryByLabelText(/separate model for Dreamer/i)).toBeNull()
+    expect(screen.queryByLabelText(/Baseline Budget/i)).toBeNull()
+    expect(screen.queryByRole('button', { name: /Hydrogen/i })).toBeNull()
 
-    // Configure HTTP OpenAI-Compatible LLM (with Gemini API preset + live Fetch Models, zero CLI fallback)
-    expect(screen.queryByRole('button', { name: 'HTTP + CLI Fallback' })).toBeNull()
+    // Native <select> with <optgroup> for Host model route
+    const hostModelSelect = screen.getByLabelText('Host Model Route') as HTMLSelectElement
+    expect(hostModelSelect.tagName).toBe('SELECT')
+    expect(hostModelSelect.querySelector('optgroup[label="DeepSeek"]')).not.toBeNull()
+
+    // Configure HTTP LLM preset + Fetch Models + HTTP Only
     fireEvent.click(screen.getByRole('button', { name: 'Gemini API' }))
     expect((screen.getByLabelText('HTTP LLM Base URL / Endpoint') as HTMLInputElement).value).toBe(
       'https://generativelanguage.googleapis.com/v1beta/openai',
@@ -626,7 +542,11 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       target: { value: 'DEEPSEEK_API_KEY' },
     })
 
-    // Configure Embedding (existing labels remain intact & unambiguous)
+    // Auto-search threshold & max hints
+    fireEvent.change(screen.getByLabelText(/Score Threshold/i), { target: { value: '0.65' } })
+    fireEvent.change(screen.getByLabelText(/Max Recall Hints/i), { target: { value: '5' } })
+
+    // Configure Embedding
     fireEvent.click(screen.getByRole('button', { name: 'OpenAI-Compatible API' }))
     fireEvent.change(screen.getByLabelText('API Base URL / Endpoint'), {
       target: { value: 'https://api.example.com/v1' },
@@ -643,20 +563,49 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       expect(screen.getByText(/Magic Memory settings saved/i)).toBeTruthy()
     })
 
+    // Verify save sends ONLY managed fields (never clobbering unshown config fields!)
+    const updateCall = backend.calls.filter(c => c.op === 'settings.update').pop()
+    const sentPatch = updateCall?.payload['patch'] as Record<string, unknown>
+    expect(sentPatch['injectOnStart']).toBeUndefined()
+    expect(sentPatch['baselineBudgetTokens']).toBeUndefined()
+    expect((sentPatch['llm'] as Record<string, unknown>)['timeoutMs']).toBeUndefined()
+    expect((sentPatch['llm'] as Record<string, unknown>)['acpBinaryPath']).toBeUndefined()
+    expect((sentPatch['embedding'] as Record<string, unknown>)['timeoutMs']).toBeUndefined()
+
     const savedSettings = backend.getSettings()
-    expect(savedSettings.dreamer.separateModel).toBe(true)
+    expect(savedSettings.autoSearch.scoreThreshold).toBe(0.65)
+    expect(savedSettings.autoSearch.maxHints).toBe(5)
     expect(savedSettings.llm?.mode).toBe('http-only')
     expect(savedSettings.llm?.endpoint).toBe('https://api.deepseek.com/v1')
     expect(savedSettings.llm?.model).toBe('deepseek-chat')
     expect(savedSettings.llm?.apiKeyEnv).toBe('DEEPSEEK_API_KEY')
     expect(savedSettings.llm?.hasApiKey).toBe(true)
-    expect(savedSettings.llm?.apiKeyPreview).toBe('sk-l••••1234')
+    expect(savedSettings.llm?.apiKeyPreview).toBe('sk-l\u2022\u2022\u2022\u20221234')
+    expect(savedSettings.llm?.acpBinaryPath).toBe('/custom/agy')
 
     expect(savedSettings.embedding.provider).toBe('openai-compatible')
     expect(savedSettings.embedding.endpoint).toBe('https://api.example.com/v1')
     expect(savedSettings.embedding.model).toBe('BAAI/bge-m3')
     expect(savedSettings.embedding.hasApiKey).toBe(true)
-    expect(savedSettings.embedding.apiKeyPreview).toBe('sk-t••••9876')
+    expect(savedSettings.embedding.apiKeyPreview).toBe('sk-t\u2022\u2022\u2022\u20229876')
+  })
+
+  it('syncs initialProjectId changes via useEffect without unmounting or losing active tab state', async () => {
+    const backend = createMockBackend()
+    const { rerender } = render(
+      React.createElement(MemoryPanel, { api: backend.api, initialProjectId: 'proj-ui', variant: 'sidebar' }),
+    )
+    await waitFor(() => expect(screen.getByText(/pluggable MagicMemoryTransport/)).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
+    await waitFor(() => expect(screen.getByTestId('magic-memory-queue-card')).toBeTruthy())
+
+    rerender(React.createElement(MemoryPanel, { api: backend.api, initialProjectId: 'proj-next', variant: 'sidebar' }))
+    await waitFor(() => {
+      expect(backend.calls.some(c => c.op === 'overview' && c.payload['projectId'] === 'proj-next')).toBe(true)
+    })
+    // Active tab stayed on Ops (no remount reset to Memories)
+    expect(screen.getByRole('tab', { name: /Ops/i }).getAttribute('aria-selected')).toBe('true')
   })
 
   it('enforces max-3 in-flight concurrency queue and abort handling in createMcpAppTransport', async () => {
@@ -675,11 +624,8 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
             op,
             resolve: () => {
               activeCalls -= 1
-              // Mix structuredContent and JSON text content formats
               if (op === 'op-2') {
-                resolve({
-                  content: [{ type: 'text', text: JSON.stringify({ ok: true, value: { op } }) }],
-                })
+                resolve({ content: [{ type: 'text', text: JSON.stringify({ ok: true, value: { op } }) }] })
               } else {
                 resolve({ structuredContent: { ok: true, value: { op } } })
               }
@@ -690,7 +636,6 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
     }
 
     const transport = createMcpAppTransport(mockApp)
-
     const queuedAbort = new AbortController()
     const promises = [
       transport('op-1', {}),
@@ -701,20 +646,16 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       transport('op-6', {}),
     ]
 
-    // Immediately after firing 6 concurrent calls, at most 3 are in flight
     await Promise.resolve()
     expect(activeCalls).toBe(3)
     expect(maxObservedActive).toBe(3)
     expect(deferredResolvers).toHaveLength(3)
 
-    // Abort op-4 while it is still waiting in the queue — it should never reach callServerTool
     queuedAbort.abort()
     await expect(promises[3]).rejects.toThrow()
 
-    // Drain the remaining deferred calls one wave at a time
     while (deferredResolvers.length > 0) {
-      const next = deferredResolvers.shift()!
-      next.resolve()
+      deferredResolvers.shift()!.resolve()
       await new Promise(r => setTimeout(r, 0))
     }
 
@@ -756,7 +697,7 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
     expect(headStyle).not.toBeNull()
     expect(headStyle?.getAttribute('data-plugin')).toBe('magic-memory')
 
-    // Also works with ShadowRoot
+    // ShadowRoot injection support
     const host = document.createElement('div')
     const shadow = host.attachShadow({ mode: 'open' })
     ensureMagicMemoryStyles(shadow)
@@ -764,13 +705,13 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
     expect(shadowStyle).not.toBeNull()
     expect(shadowStyle?.getAttribute('data-plugin')).toBe('magic-memory')
 
-    // Verify all 4 host dark-mode selectors exist
+    // All 4 host dark-mode selectors exist
     expect(MAGIC_MEMORY_CSS).toContain('body[data-ds-dark-theme]')
     expect(MAGIC_MEMORY_CSS).toContain(':root[data-theme="dark"]')
     expect(MAGIC_MEMORY_CSS).toContain('html.dark')
     expect(MAGIC_MEMORY_CSS).toContain('[data-dmm-theme="dark"]')
 
-    // Verify AGY MCP App host variables are mapped in the 3-tier cascade
+    // AGY MCP App host variables mapped in the 3-tier cascade
     for (const hostVar of [
       '--color-background-primary',
       '--color-background-secondary',
@@ -786,9 +727,11 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       expect(MAGIC_MEMORY_CSS).toContain(hostVar)
     }
 
-    // Verify dark-theme tokens include all required --dmm-* overrides
-    const darkBlockStart = MAGIC_MEMORY_CSS.indexOf('body[data-ds-dark-theme] .dmm-page')
+    // Dark-theme tokens include all required --dmm-* overrides
+    const darkBlockStart = MAGIC_MEMORY_CSS.indexOf(':is(body[data-ds-dark-theme]')
     const darkBlockEnd = MAGIC_MEMORY_CSS.indexOf('color-scheme: dark;', darkBlockStart)
+    expect(darkBlockStart).toBeGreaterThan(-1)
+    expect(darkBlockEnd).toBeGreaterThan(darkBlockStart)
     const darkBlock = MAGIC_MEMORY_CSS.slice(darkBlockStart, darkBlockEnd)
     for (const token of [
       '--dmm-bg:',
@@ -799,7 +742,6 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       '--dmm-border-2:',
       '--dmm-fg:',
       '--dmm-fg-muted:',
-      '--dmm-fg-subtle:',
       '--dmm-primary:',
       '--dmm-mask:',
       '--dmm-switch-thumb:',
@@ -809,17 +751,17 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       expect(darkBlock).toContain(token)
     }
 
-    // Verify collapsed Settings card header removes redundant bottom border
+    // Collapsed Settings card header removes redundant bottom border
     expect(MAGIC_MEMORY_CSS).toContain('.dmm-settings-head:last-child')
     expect(MAGIC_MEMORY_CSS).toMatch(/\.dmm-settings-head:last-child\s*\{[^}]*border-bottom:\s*none;/)
 
-    // Verify ZERO raw --dsw-* usages outside `--dmm-*: var(--dsw-...)` declarations
+    // ZERO raw --dsw-* usages outside `--dmm-*: var(--dsw-...)` declarations
     const lines = MAGIC_MEMORY_CSS.split('\n')
     const rawDswLines = lines.filter(line => line.includes('--dsw-') && !/^\s*--dmm-[a-z0-9-]+:/.test(line))
     expect(rawDswLines).toEqual([])
   })
 
-  it('integrates end-to-end with real @magic-memory/core MemoryEngine + dispatchMagicMemoryAction (CRUD, snapshots, queue, settings)', async () => {
+  it('integrates end-to-end with real @magic-memory/core MemoryEngine + dispatchMagicMemoryAction', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'magic-memory-ui-e2e-'))
     const dbPath = join(tempDir, 'memory.db')
     const engine = new MemoryEngine({ dbPath })
@@ -854,8 +796,8 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       expect(screen.getByText('AGY')).toBeTruthy()
       expect(screen.getByTestId('magic-memory-panel').getAttribute('data-dmm-theme')).toBe('dark')
 
-      // Switch to Telemetry and verify live WAL snapshot creation & queue pending count
-      fireEvent.click(screen.getByRole('tab', { name: /Telemetry/i }))
+      // Switch to Ops and verify live WAL snapshot creation & queue pending count
+      fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
       await waitFor(() => {
         expect(screen.getByTestId('magic-memory-queue-card')).toBeTruthy()
       })
@@ -866,7 +808,7 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
       })
       expect(engine.snapshots.listSnapshots()).toHaveLength(1)
 
-      // Switch to Settings and persist live Standalone HTTP LLM settings
+      // Switch to Settings and persist live Standalone HTTP LLM + Gemini Embedding settings
       fireEvent.click(screen.getByRole('tab', { name: /Settings/i }))
       await waitFor(() => {
         expect(screen.getByTestId('magic-memory-http-llm-settings')).toBeTruthy()
@@ -878,7 +820,6 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
         target: { value: 'deepseek-chat' },
       })
 
-      // Switch embedding provider to Gemini Native via segmented control + preset and persist
       const embGroup = screen.getByRole('group', { name: 'Embedding Model (Hybrid Semantic Search)' })
       const geminiModeBtn = Array.from(embGroup.querySelectorAll('button')).find(b =>
         /Gemini Native/i.test(b.textContent ?? ''),
@@ -903,7 +844,7 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
     }
   })
 
-  it('exposes Global User Profile (__global__) in the project selector with global episodes and cross-project search', async () => {
+  it('exposes Global User Profile (__global__) in native project selector with global episodes and cross-project search', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'magic-memory-ui-global-'))
     const dbPath = join(tempDir, 'memory.db')
     const engine = new MemoryEngine({ dbPath })
@@ -947,11 +888,9 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
         expect(screen.getByText(/Batch GPU runner probes fast-fail/)).toBeTruthy()
       })
 
-      // Open project selector and switch to Global User Profile (__global__)
-      fireEvent.click(screen.getByRole('combobox', { name: 'Project' }))
-      const globalOpt = screen.getByRole('option', { name: /Global User Profile/i })
-      expect(globalOpt).toBeTruthy()
-      fireEvent.click(globalOpt)
+      // Switch native project <select> to Global User Profile (__global__)
+      const projectSelect = screen.getByRole('combobox', { name: 'Project' }) as HTMLSelectElement
+      fireEvent.change(projectSelect, { target: { value: '__global__' } })
 
       // Memories tab shows global profile count without double-counting (1, not 2)
       await waitFor(() => {
@@ -967,22 +906,22 @@ describe('@magic-memory/ui — MemoryPanel 5-Tab Flow, Transports & Multi-Host T
 
       await waitFor(() => {
         expect(screen.getByText('All Projects')).toBeTruthy()
-        expect(screen.getByText('ComputeLab')).toBeTruthy()
+        expect(screen.getByText('ComputeLab', { selector: '.dmm-badge' })).toBeTruthy()
         expect(screen.getByText(/Batch GPU runner probes fast-fail/)).toBeTruthy()
       })
 
-      // Episodes & Notes tab shows __global__ episodes
-      fireEvent.click(screen.getByRole('tab', { name: /Episodes & Notes/i }))
+      // Episodes tab shows __global__ episodes
+      fireEvent.click(screen.getByRole('tab', { name: /Episodes/i }))
       await waitFor(() => {
         expect(screen.getByText('Weekly environment version audit')).toBeTruthy()
       })
 
-      // Dreamer tab shows only review-user-memories for __global__
-      fireEvent.click(screen.getByRole('tab', { name: /Dreamer/i }))
+      // Ops tab shows only housekeep for __global__ (curate is project-scoped)
+      fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
       await waitFor(() => {
-        expect(screen.getByText('review-user-memories')).toBeTruthy()
+        expect(screen.getByText('housekeep')).toBeTruthy()
       })
-      expect(screen.queryByText('map-memories')).toBeNull()
+      expect(screen.queryByText('curate')).toBeNull()
     } finally {
       engine.dispose()
       rmSync(tempDir, { recursive: true, force: true })

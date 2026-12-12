@@ -28,26 +28,4 @@ export {
 
 export { MAGIC_MEMORY_CSS, ensureMagicMemoryStyles } from './styles.js'
 
-export {
-  MagicMemoryIcon,
-  MemoryPanel,
-  type MemoryPanelProps,
-  type PanelTabKey,
-} from './components/MemoryPanel.js'
-
-export { MemoriesTab, type MemoriesTabProps } from './components/MemoriesTab.js'
-export { EpisodesNotesTab, type EpisodesNotesTabProps } from './components/EpisodesNotesTab.js'
-export { DreamerTab, type DreamerTabProps } from './components/DreamerTab.js'
-export { TelemetryTab, type TelemetryTabProps } from './components/TelemetryTab.js'
-export { SettingsTab, type SettingsTabProps } from './components/SettingsTab.js'
-export { SelectMenu, type SelectMenuProps, type SelectOption } from './components/SelectMenu.js'
-export {
-  CATEGORY_COLORS,
-  CategoryDot,
-  HarnessBadge,
-  getCategoryLabel,
-  getEpisodeStatusLabel,
-  getHarnessLabel,
-  getSourceKindLabel,
-  getVerificationLabel,
-} from './components/ui-helpers.js'
+export { MagicMemoryIcon, MemoryPanel, type MemoryPanelProps, type PanelTabKey } from './components/MemoryPanel.js'

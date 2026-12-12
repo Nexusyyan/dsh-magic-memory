@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { EpisodeStatus, HarnessId, MemoryCategory } from '@magic-memory/core/types'
 import type { MagicMemoryLocaleKey, TranslateFn } from '../locales.js'
 
@@ -11,244 +11,146 @@ export const CATEGORY_COLORS: Record<MemoryCategory, string> = {
   USER_PROFILE: '#22c55e',
 }
 
-export function getCategoryLabel(t: TranslateFn, category: MemoryCategory): string {
-  return t(`cat.${category}` as MagicMemoryLocaleKey)
+const VERIFY_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
+  verified: 'verify.verified', stale: 'verify.stale', conflict: 'verify.conflict', unverified: 'verify.unverified',
+}
+const SOURCE_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
+  user: 'source.user', manual: 'source.user', extractor: 'source.extractor', auto_extracted: 'source.extractor',
+  dreamer: 'source.dreamer', dreamer_promoted: 'source.dreamer', agent: 'source.agent', tool: 'source.agent',
+}
+const HARNESS_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
+  dsh: 'harness.dsh', agy: 'harness.agy', mcp: 'harness.mcp', cli: 'harness.cli', pi: 'harness.pi', unknown: 'harness.unknown',
+}
+const EPISODE_STATUS_KEYS: Readonly<Record<string, MagicMemoryLocaleKey>> = {
+  active: 'episode.status.active', cooling: 'episode.status.cooling', historic: 'episode.status.historic', resolved: 'episode.status.resolved',
 }
 
-export function getVerificationLabel(t: TranslateFn, state: string): string {
-  if (state === 'verified') return t('verify.verified')
-  if (state === 'stale') return t('verify.stale')
-  if (state === 'conflict') return t('verify.conflict')
-  if (state === 'unverified') return t('verify.unverified')
-  return state
+export const getCategoryLabel = (t: TranslateFn, category: MemoryCategory): string => t(`cat.${category}` as MagicMemoryLocaleKey)
+export const getVerificationLabel = (t: TranslateFn, state: string): string => (VERIFY_KEYS[state] ? t(VERIFY_KEYS[state]) : state)
+export const getSourceKindLabel = (t: TranslateFn, kind: string): string => (SOURCE_KEYS[kind] ? t(SOURCE_KEYS[kind]) : kind)
+export const getHarnessLabel = (t: TranslateFn, h: HarnessId | string): string => (HARNESS_KEYS[h] ? t(HARNESS_KEYS[h]) : String(h).toUpperCase())
+export const getEpisodeStatusLabel = (t: TranslateFn, s: EpisodeStatus | string): string => (EPISODE_STATUS_KEYS[s] ? t(EPISODE_STATUS_KEYS[s]) : s)
+
+export function formatShortTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return String(ts)
+  }
 }
 
-export function getSourceKindLabel(t: TranslateFn, sourceKind: string): string {
-  if (sourceKind === 'manual' || sourceKind === 'user') return t('source.user')
-  if (sourceKind === 'auto_extracted' || sourceKind === 'extractor') return t('source.extractor')
-  if (sourceKind === 'dreamer_promoted' || sourceKind === 'dreamer') return t('source.dreamer')
-  if (sourceKind === 'tool' || sourceKind === 'agent') return t('source.agent')
-  if (sourceKind === 'imported') return t('source.imported')
-  return sourceKind
+export function useAsyncData<T>(loader: (signal: AbortSignal) => Promise<T>, deps: readonly unknown[], onError?: (msg: string) => void) {
+  const [data, setData] = useState<T | null>(null)
+  const [loading, setLoading] = useState(false)
+  const refs = useRef({ loader, onError })
+  refs.current = { loader, onError }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+    refs.current.loader(controller.signal)
+      .then(res => { if (!controller.signal.aborted) setData(res) })
+      .catch(err => { if (!controller.signal.aborted) refs.current.onError?.(err instanceof Error ? err.message : String(err)) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, deps)
+
+  return { data, setData, loading }
 }
 
-export function getHarnessLabel(t: TranslateFn, harness: HarnessId | string): string {
-  if (harness === 'dsh') return t('harness.dsh')
-  if (harness === 'agy') return t('harness.agy')
-  if (harness === 'mcp') return t('harness.mcp')
-  if (harness === 'cli') return t('harness.cli')
-  if (harness === 'pi') return t('harness.pi')
-  if (harness === 'unknown') return t('harness.unknown')
-  return String(harness).toUpperCase()
+export function useAsyncAction<TArgs extends unknown[], TResult>(
+  fn: (...args: TArgs) => Promise<TResult>,
+  opts?: { onError?: (msg: string) => void; fallback?: (msg: string) => TResult },
+) {
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<TResult | null>(null)
+  const refs = useRef({ fn, opts })
+  refs.current = { fn, opts }
+
+  const run = useCallback(async (...args: TArgs): Promise<TResult | undefined> => {
+    setBusy(true)
+    try {
+      const res = await refs.current.fn(...args)
+      setResult(res)
+      return res
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (refs.current.opts?.fallback) {
+        const fb = refs.current.opts.fallback(msg)
+        setResult(fb)
+        return fb
+      }
+      refs.current.opts?.onError?.(msg)
+      return undefined
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  return { busy, result, setResult, run }
 }
 
-export function getEpisodeStatusLabel(t: TranslateFn, status: EpisodeStatus | string): string {
-  if (status === 'active') return t('episode.status.active')
-  if (status === 'cooling') return t('episode.status.cooling')
-  if (status === 'historic') return t('episode.status.historic')
-  if (status === 'resolved') return t('episode.status.resolved')
-  return status
-}
-
-export function HarnessBadge({
-  harness,
-  t,
+export function Segmented<T extends string>({
+  ariaLabel,
+  value,
+  options,
+  onChange,
 }: {
-  harness?: HarnessId | string | null
-  t: TranslateFn
-}): React.ReactElement | null {
+  ariaLabel: string
+  value: T
+  options: readonly { readonly value: T; readonly label: string }[]
+  onChange: (next: T) => void
+}) {
+  return (
+    <div className="dmm-segmented" role="group" aria-label={ariaLabel}>
+      {options.map(opt => (
+        <button key={opt.value} type="button" className="dmm-seg-btn" data-active={value === opt.value} onClick={() => onChange(opt.value)}>
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export function SvgIcon({ size = 14, strokeWidth = 1.8, className, children }: { size?: number; strokeWidth?: number; className?: string; children: React.ReactNode }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      {children}
+    </svg>
+  )
+}
+
+export function HarnessBadge({ harness, t }: { harness?: HarnessId | string | null; t: TranslateFn }) {
   if (!harness) return null
   const label = getHarnessLabel(t, harness)
-  return (
-    <span
-      className="dmm-harness-badge"
-      data-harness={harness}
-      title={`Source: ${label}`}
-    >
-      {label}
-    </span>
-  )
+  return <span className="dmm-harness-badge" data-harness={harness} title={t('harness.sourceTitle', { label })}>{label}</span>
 }
 
-export function CategoryDot({ category }: { category: MemoryCategory }): React.ReactElement {
-  return (
-    <span
-      className="dmm-dot"
-      style={{ backgroundColor: CATEGORY_COLORS[category] ?? '#6b7280' }}
-      aria-hidden="true"
-    />
-  )
-}
+export const CategoryDot = ({ category }: { category: MemoryCategory }) => (
+  <span className="dmm-dot" style={{ backgroundColor: CATEGORY_COLORS[category] ?? '#6b7280' }} aria-hidden="true" />
+)
 
-export function RefreshIcon({ size = 14, spinning = false }: { size?: number; spinning?: boolean }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.85}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={spinning ? 'dmm-spin' : undefined}
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-      <path d="M3 3v5h5" />
-      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-      <path d="M16 16h5v5" />
-    </svg>
-  )
-}
-
-export function SearchIcon({ size = 14 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.85}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <circle cx="11" cy="11" r="7" />
-      <path d="m20 20-3.5-3.5" />
-    </svg>
-  )
-}
-
-export function LayersEmptyIcon({ size = 20 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.65}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" />
-      <path d="m3 12 9 4.5 9-4.5" />
-      <path d="m3 16.5 9 4.5 9-4.5" />
-    </svg>
-  )
-}
-
-export function NoteEmptyIcon({ size = 18 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.65}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
-      <path d="M14 2v6h6" />
-      <path d="M8 13h8M8 17h5" />
-    </svg>
-  )
-}
-
-export function HistoryEmptyIcon({ size = 18 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.65}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <circle cx="12" cy="12" r="9" />
-      <path d="M12 7v5l3 2" />
-    </svg>
-  )
-}
-
-export function ActivityEmptyIcon({ size = 18 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.65}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 12h4l3-7 4 14 3-7h4" />
-    </svg>
-  )
-}
-
-export function SettingsIcon({ size = 14 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-    </svg>
-  )
-}
-
-export function CheckMiniIcon({ size = 12 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2.2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M20 6 9 17l-5-5" />
-    </svg>
-  )
-}
-
-export function FolderMiniIcon({ size = 13 }: { size?: number }): React.ReactElement {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-    </svg>
-  )
-}
+export const RefreshIcon = ({ size = 14, spinning = false }: { size?: number; spinning?: boolean }) => (
+  <SvgIcon size={size} strokeWidth={1.85} className={spinning ? 'dmm-spin' : undefined}>
+    <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" />
+    <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" /><path d="M16 16h5v5" />
+  </SvgIcon>
+)
+export const SearchIcon = ({ size = 14 }: { size?: number }) => (
+  <SvgIcon size={size} strokeWidth={1.85}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></SvgIcon>
+)
+export const LayersEmptyIcon = ({ size = 20 }: { size?: number }) => (
+  <SvgIcon size={size} strokeWidth={1.65}><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" /><path d="m3 12 9 4.5 9-4.5" /><path d="m3 16.5 9 4.5 9-4.5" /></SvgIcon>
+)
+export const HistoryEmptyIcon = ({ size = 18 }: { size?: number }) => (
+  <SvgIcon size={size} strokeWidth={1.65}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></SvgIcon>
+)
+export const SettingsIcon = ({ size = 14 }: { size?: number }) => (
+  <SvgIcon size={size}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" /></SvgIcon>
+)
+export const CheckMiniIcon = ({ size = 12 }: { size?: number }) => (
+  <SvgIcon size={size} strokeWidth={2.2}><path d="M20 6 9 17l-5-5" /></SvgIcon>
+)
+export const CloseIcon = ({ size = 13 }: { size?: number }) => (
+  <SvgIcon size={size} strokeWidth={2}><path d="M18 6 6 18M6 6l12 12" /></SvgIcon>
+)
