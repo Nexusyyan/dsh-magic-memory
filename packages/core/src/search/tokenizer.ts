@@ -5,38 +5,39 @@
 
 import { createHash } from 'node:crypto'
 
+export const CJK_CHAR_RE = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu
 const LATIN_WORD_RE = /[A-Za-z0-9_./:-]+/g
 const CAMEL_SPLIT_RE = /([a-z0-9])([A-Z])/g
 
 /** Ultra-common CJK grammatical particles that create noisy cross-word bigrams in FTS queries. */
 const CJK_PARTICLE_CHARS = new Set([
-  '的', '了', '吗', '呢', '吧', '啊', '呀', '嘛', '么', '着', '过', '地', '得',
+  '\u7684', '\u4e86', '\u5417', '\u5462', '\u5427', '\u554a', '\u5440', '\u561b', '\u4e48', '\u7740', '\u8fc7', '\u5730', '\u5f97',
 ])
 
 /** Common CJK function/filler characters used to filter low-signal unigrams and pure-filler bigrams. */
 const CJK_STOP_CHARS = new Set([
   ...CJK_PARTICLE_CHARS,
-  '是', '在', '我', '你', '他', '她', '它', '们', '这', '那', '个', '和', '与', '或',
-  '也', '都', '就', '才', '还', '把', '被', '让', '给', '从', '到', '对', '用', '以',
-  '为', '有', '没', '不', '很', '太', '更', '最', '什', '怎', '哪', '谁', '几', '啥',
-  '下', '上', '里', '中', '来', '去', '看', '做', '搞', '弄', '要', '会', '能', '想',
-  '说', '请', '帮', '问', '查', '写', '改', '走', '跑', '开', '关', '带', '按', '照',
-  '经', '已', '一', '二', '两', '三', '些', '种', '样', '点', '次', '件', '条', '项', '号',
+  '\u662f', '\u5728', '\u6211', '\u4f60', '\u4ed6', '\u5979', '\u5b83', '\u4eec', '\u8fd9', '\u90a3', '\u4e2a', '\u548c', '\u4e0e', '\u6216',
+  '\u4e5f', '\u90fd', '\u5c31', '\u624d', '\u8fd8', '\u628a', '\u88ab', '\u8ba9', '\u7ed9', '\u4ece', '\u5230', '\u5bf9', '\u7528', '\u4ee5',
+  '\u4e3a', '\u6709', '\u6ca1', '\u4e0d', '\u5f88', '\u592a', '\u66f4', '\u6700', '\u4ec0', '\u600e', '\u54ea', '\u8c01', '\u51e0', '\u5565',
+  '\u4e0b', '\u4e0a', '\u91cc', '\u4e2d', '\u6765', '\u53bb', '\u770b', '\u505a', '\u641e', '\u5f04', '\u8981', '\u4f1a', '\u80fd', '\u60f3',
+  '\u8bf4', '\u8bf7', '\u5e2e', '\u95ee', '\u67e5', '\u5199', '\u6539', '\u8d70', '\u8dd1', '\u5f00', '\u5173', '\u5e26', '\u6309', '\u7167',
+  '\u7ecf', '\u5df2', '\u4e00', '\u4e8c', '\u4e24', '\u4e09', '\u4e9b', '\u79cd', '\u6837', '\u70b9', '\u6b21', '\u4ef6', '\u6761', '\u9879', '\u53f7',
 ])
 
 /** High-frequency conversational CJK bigrams that cause cross-topic false positives in OR queries. */
 const CJK_STOP_BIGRAMS = new Set([
-  '什么', '是什', '为什', '怎么', '怎样', '哪儿', '哪里', '哪个', '哪些',
-  '看下', '看看', '一下', '一个', '一些', '一起', '一直', '一般', '可以',
-  '可能', '需要', '应该', '准备', '打算', '计划', '方案', '问题', '原因',
-  '情况', '东西', '内容', '相关', '具体', '觉得', '认为', '知道', '希望',
-  '麻烦', '帮忙', '帮我', '给我', '让我', '查下', '搞定', '处理', '解决',
-  '进行', '使用', '通过', '关于', '按照', '根据', '如果', '但是', '不过',
-  '因为', '所以', '然后', '之后', '之前', '已经', '现在', '目前', '最近',
-  '今天', '刚才', '还是', '或者', '以及', '还有', '没有', '不是', '不要',
-  '不能', '没法', '无法', '顺便', '稍微', '大概', '左右', '直接', '简单',
-  '完整', '详细', '给出', '输出', '产出', '想要', '如何', '是否', '能否',
+  '\u4ec0\u4e48', '\u662f\u4ec0', '\u4e3a\u4ec0', '\u600e\u4e48', '\u600e\u6837', '\u54ea\u513f', '\u54ea\u91cc', '\u54ea\u4e2a', '\u54ea\u4e9b',
+  '\u770b\u4e0b', '\u770b\u770b', '\u4e00\u4e0b', '\u4e00\u4e2a', '\u4e00\u4e9b', '\u4e00\u8d77', '\u4e00\u76f4', '\u4e00\u822c', '\u53ef\u4ee5',
+  '\u53ef\u80fd', '\u9700\u8981', '\u5e94\u8be5', '\u51c6\u5907', '\u6253\u7b97', '\u8ba1\u5212', '\u65b9\u6848', '\u95ee\u9898', '\u539f\u56e0',
+  '\u60c5\u51b5', '\u4e1c\u897f', '\u5185\u5bb9', '\u76f8\u5173', '\u5177\u4f53', '\u89c9\u5f97', '\u8ba4\u4e3a', '\u77e5\u9053', '\u5e0c\u671b',
+  '\u9ebb\u70e6', '\u5e2e\u5fd9', '\u5e2e\u6211', '\u7ed9\u6211', '\u8ba9\u6211', '\u67e5\u4e0b', '\u641e\u5b9a', '\u5904\u7406', '\u89e3\u51b3',
+  '\u8fdb\u884c', '\u4f7f\u7528', '\u901a\u8fc7', '\u5173\u4e8e', '\u6309\u7167', '\u6839\u636e', '\u5982\u679c', '\u4f46\u662f', '\u4e0d\u8fc7',
+  '\u56e0\u4e3a', '\u6240\u4ee5', '\u7136\u540e', '\u4e4b\u540e', '\u4e4b\u524d', '\u5df2\u7ecf', '\u73b0\u5728', '\u76ee\u524d', '\u6700\u8fd1',
+  '\u4eca\u5929', '\u521a\u624d', '\u8fd8\u662f', '\u6216\u8005', '\u4ee5\u53ca', '\u8fd8\u6709', '\u6ca1\u6709', '\u4e0d\u662f', '\u4e0d\u8981',
+  '\u4e0d\u80fd', '\u6ca1\u6cd5', '\u65e0\u6cd5', '\u987a\u4fbf', '\u7a0d\u5fae', '\u5927\u6982', '\u5de6\u53f3', '\u76f4\u63a5', '\u7b80\u5355',
+  '\u5b8c\u6574', '\u8be6\u7ec6', '\u7ed9\u51fa', '\u8f93\u51fa', '\u4ea7\u51fa', '\u60f3\u8981', '\u5982\u4f55', '\u662f\u5426', '\u80fd\u5426',
 ])
 
 /** Common English function words & prompt boilerplate filtered from FTS OR queries. */
@@ -75,11 +76,32 @@ export function computeContentHash(text: string): string {
 }
 
 /**
+ * Extract full lowercase token plus camelCase/path/delimiter sub-tokens (>= 2 chars)
+ * from a single matched Latin/code identifier.
+ */
+export function extractLatinSubtokens(raw: string): string[] {
+  const out: string[] = []
+  const lower = raw.toLowerCase()
+  if (lower.length >= 2) out.push(lower)
+
+  const parts = raw
+    .replace(CAMEL_SPLIT_RE, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+  for (const part of parts) {
+    const p = part.toLowerCase()
+    if (p.length >= 2 && p !== lower) {
+      out.push(p)
+    }
+  }
+  return out
+}
+
+/**
  * Tokenize mixed Chinese/Japanese/Korean + English + code identifiers into a
  * space-delimited FTS5 token stream.
  *
- * - CJK runs emit bigrams + unigrams so both multi-char phrases ("数据库连接池")
- *   and single-char concepts ("锁", "端") match reliably in SQLite FTS5 `unicode61`.
+ * - CJK runs emit bigrams + unigrams so both multi-char phrases and single-char
+ *   concepts match reliably in SQLite FTS5 `unicode61`.
  * - Code identifiers emit both full token and split sub-tokens (`camelCase`,
  *   `snake_case`, `kebab-case`, file path segments).
  */
@@ -89,8 +111,7 @@ export function tokenizeForSearch(input: string): string {
 
   // 1. CJK runs: bigrams + unigrams
   for (const match of normalized.matchAll(CJK_RUN_RE)) {
-    const run = match[0]
-    const chars = Array.from(run)
+    const chars = Array.from(match[0])
     if (chars.length === 1) {
       tokens.push(chars[0]!)
       continue
@@ -105,19 +126,8 @@ export function tokenizeForSearch(input: string): string {
 
   // 2. Latin / code identifiers / paths / numbers
   for (const match of normalized.matchAll(LATIN_WORD_RE)) {
-    const raw = match[0]
-    const lower = raw.toLowerCase()
-    if (lower.length >= 2) tokens.push(lower)
-
-    // Split path/delimiter/camelCase sub-identifiers
-    const parts = raw
-      .replace(CAMEL_SPLIT_RE, '$1 $2')
-      .split(/[^A-Za-z0-9]+/)
-      .map(part => part.toLowerCase())
-      .filter(part => part.length >= 2)
-
-    for (const part of parts) {
-      if (part !== lower) tokens.push(part)
+    for (const sub of extractLatinSubtokens(match[0])) {
+      tokens.push(sub)
     }
   }
 
@@ -151,23 +161,10 @@ export function extractFtsQueryTerms(query: string): string[] {
   const fallbackTerms = new Set<string>()
 
   for (const match of normalized.matchAll(LATIN_WORD_RE)) {
-    const raw = match[0]
-    const lower = raw.toLowerCase()
-    if (lower.length >= 2) {
-      fallbackTerms.add(lower)
-      if (!isStopLatinTerm(lower)) {
-        strongLatin.add(lower)
-      }
-    }
-    const parts = raw
-      .replace(CAMEL_SPLIT_RE, '$1 $2')
-      .split(/[^A-Za-z0-9]+/)
-      .map(p => p.toLowerCase())
-      .filter(p => p.length >= 2)
-    for (const part of parts) {
-      fallbackTerms.add(part)
-      if (!isStopLatinTerm(part)) {
-        strongLatin.add(part)
+    for (const token of extractLatinSubtokens(match[0])) {
+      fallbackTerms.add(token)
+      if (!isStopLatinTerm(token)) {
+        strongLatin.add(token)
       }
     }
   }
@@ -207,20 +204,9 @@ export function extractFtsQueryTerms(query: string): string[] {
   return [...latinList.slice(0, latinQuota), ...cjkList.slice(0, cjkQuota)]
 }
 
-/**
- * Build a safe FTS5 MATCH expression from an arbitrary user/agent query.
- * Uses quoted literals joined by OR so punctuation or FTS operators can never throw syntax errors.
- */
-export function buildSafeFtsQuery(query: string): string | null {
-  const terms = extractFtsQueryTerms(query)
-  if (terms.length === 0) return null
-  return terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ')
-}
-
 /** Extract normalized character bigrams/trigrams for language-agnostic lexical reranking & near-dedupe. */
 export function extractCharNgrams(text: string): Set<string> {
-  const clean = normalizeForHash(text).replace(/\s+/g, ' ')
-  const chars = Array.from(clean)
+  const chars = Array.from(normalizeForHash(text))
   const grams = new Set<string>()
   if (chars.length < 2) {
     if (chars.length === 1) grams.add(chars[0]!)
@@ -237,26 +223,48 @@ export function extractCharNgrams(text: string): Set<string> {
   return grams
 }
 
+/** Symmetric Jaccard similarity over two sets in [0, 1]. */
+export function setJaccard<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let intersection = 0
+  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a]
+  for (const item of smaller) {
+    if (larger.has(item)) intersection += 1
+  }
+  const union = a.size + b.size - intersection
+  return union === 0 ? 0 : intersection / union
+}
+
 /** Jaccard similarity over character n-grams in [0, 1]. */
 export function ngramJaccardSimilarity(a: string, b: string): number {
-  const setA = extractCharNgrams(a)
-  const setB = extractCharNgrams(b)
-  if (setA.size === 0 || setB.size === 0) return 0
-  let intersection = 0
-  const [smaller, larger] = setA.size <= setB.size ? [setA, setB] : [setB, setA]
-  for (const gram of smaller) {
-    if (larger.has(gram)) intersection += 1
+  return setJaccard(extractCharNgrams(a), extractCharNgrams(b))
+}
+
+/**
+ * Language-agnostic near-duplicate similarity in [0, 1], combining normalized
+ * character bigram/trigram Jaccard with stopword-filtered search-term Jaccard
+ * (when both inputs carry >= 3 distinct query terms) to catch reordered rephrasings.
+ */
+export function computeNearDuplicateSimilarity(a: string, b: string): number {
+  const ngramSim = ngramJaccardSimilarity(a, b)
+  const termsA = new Set(extractFtsQueryTerms(a))
+  const termsB = new Set(extractFtsQueryTerms(b))
+  if (termsA.size < 3 || termsB.size < 3) {
+    return ngramSim
   }
-  const union = setA.size + setB.size - intersection
-  return union === 0 ? 0 : intersection / union
+  return Math.max(ngramSim, setJaccard(termsA, termsB))
 }
 
 /**
  * Overlap ratio of query n-grams found in candidate text, in [0, 1].
  * Better than symmetric Jaccard for short queries against longer memories.
  */
-export function queryLexicalOverlap(query: string, candidate: string): number {
-  const qGrams = extractCharNgrams(query)
+export function queryLexicalOverlap(
+  query: string,
+  candidate: string,
+  precomputedQueryNgrams?: ReadonlySet<string>,
+): number {
+  const qGrams = precomputedQueryNgrams ?? extractCharNgrams(query)
   if (qGrams.size === 0) return 0
   const cGrams = extractCharNgrams(candidate)
   if (cGrams.size === 0) return 0
@@ -284,7 +292,6 @@ export function estimateTokens(text: string): number {
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}\b/,
-  /\bsk-proj-[A-Za-z0-9_-]{16,}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,

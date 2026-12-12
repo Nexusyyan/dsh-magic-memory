@@ -1,14 +1,9 @@
 /**
  * Host-agnostic, deterministic KV-cache-stable prompt rendering helpers.
- * Shared across DSH, AGY, and MCP Daemon so baseline snapshots, manual `/ctx-sync`
- * deltas, and tail-only Auto-Search hints use identical formatting & token budgeting.
+ * Shared across DSH, AGY, and MCP Daemon for baseline snapshots, deltas, and Auto-Search hints.
  */
 
-import {
-  estimateTokens,
-  extractFtsQueryTerms,
-  ngramJaccardSimilarity,
-} from '../search/tokenizer.js'
+import { CJK_CHAR_RE, computeNearDuplicateSimilarity, estimateTokens } from '../search/tokenizer.js'
 import {
   CATEGORY_PRIORITY,
   type MemoryMutationRecord,
@@ -18,15 +13,13 @@ import {
   type UnifiedSearchHit,
 } from '../shared/types.js'
 
+export { computeNearDuplicateSimilarity } from '../search/tokenizer.js'
+
 export interface PromptSection {
   readonly name: string
   readonly text: string
 }
 
-/**
- * Deterministic rendering order matching `CATEGORY_PRIORITY` so high-value
- * rules and constraints are always budgeted ahead of architecture/config details.
- */
 export const BASELINE_CATEGORY_ORDER: readonly ProjectMemoryCategory[] = [
   'PROJECT_RULES',
   'CONSTRAINTS',
@@ -35,151 +28,133 @@ export const BASELINE_CATEGORY_ORDER: readonly ProjectMemoryCategory[] = [
   'NAMING',
 ]
 
-export interface BaselineSelectionPolicy {
-  readonly minRuleConstraintImportance?: number
-  readonly minArchitectureImportance?: number
-  readonly maxArchitectureItems?: number
-  readonly minConstraintFloor?: number
-  readonly minArchitectureFloor?: number
-  readonly dedupJaccardThreshold?: number
-  readonly includeConfigAndNamingUnpinned?: boolean
-  readonly maxProjectItems?: number
-  readonly maxItemChars?: number
-}
-
-export const DEFAULT_BASELINE_SELECTION_POLICY: Required<BaselineSelectionPolicy> = {
-  minRuleConstraintImportance: 70,
-  minArchitectureImportance: 82,
-  maxArchitectureItems: 3,
-  minConstraintFloor: 3,
-  minArchitectureFloor: 2,
-  dedupJaccardThreshold: 0.65,
-  includeConfigAndNamingUnpinned: false,
-  maxProjectItems: 12,
-  maxItemChars: 360,
-}
+const MIN_RULE_IMP = 70
+const MIN_ARCH_IMP = 82
+const MAX_ARCH_ITEMS = 3
+const MIN_CONSTRAINTS_FLOOR = 3
+const MIN_ARCH_FLOOR = 2
+const DEDUP_THRESHOLD = 0.65
+const MAX_PROJECT_ITEMS = 12
+const MAX_ITEM_CHARS = 360
 
 const BASELINE_FOOTER =
   '<!-- Only high-priority rules/constraints are preloaded above. Call `ctx_search` for architecture, config, or historical details. If any `[#id]` memory above is outdated, wrong, or duplicated, immediately call `ctx_memory` (`action: "update" | "archive" | "merge"`). -->'
-
 const GLOBAL_ONLY_BASELINE_FOOTER =
   '<!-- No active workspace detected (global-only mode): only global user profile is preloaded. Call `ctx_search` with `all_projects: true` (or `project_id: "*"`) to search memories/episodes across all projects, or pass `cwd` for a specific workspace; use `project_id: "__global__"` and `scope: "global"` when writing cross-session user preferences. -->'
-
 const CONTAINER_DIR_BASELINE_FOOTER =
   '<!-- Multi-repo container workspace detected: project-scoped memories are omitted to avoid cross-repo bleed. Call `ctx_search` with `all_projects: true` (or `project_id: "*"`), or pass `cwd` for a specific child repository, to retrieve project memories and episodes. -->'
 
 const MAX_AUTO_SEARCH_QUERY_CHARS = 500
 const AUTO_SEARCH_HEAD_CHARS = 300
 const AUTO_SEARCH_TAIL_CHARS = 195
+
 const LEADING_SLASH_CMD_RE = /^\/[a-z][a-z0-9_-]{0,24}\s+/i
 const QUOTE_MENTION_RE = /@\[Quote\]/gi
 const CONVERSATION_MENTION_RE = /@\[conversation:"([^"]+)"\]/gi
 const GENERIC_MENTION_RE = /@\[(?:file|item):[^\]]+\]/gi
 const SHELL_PROMPT_PREFIX_RE =
   /^(?:[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n\r]{0,80}?[~$#>]\s+|PS\s+[A-Za-z]:\\[^\n\r>]*>\s+|~\/[^\n\r]{0,80}?\u276f\s+|[A-Za-z]:\\Users\\[^\n\r>]*>\s+)/i
-const GENERIC_POSIX_PATH_RE =
-  /(?:"(?:\/Users\/[^/\r\n"]+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^"\r\n]+|\/private\/tmp\/[^"\r\n]+)"|'(?:\/Users\/[^/\r\n']+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^'\r\n]+|\/private\/tmp\/[^'\r\n]+)'|(?:\/Users\/[^/\s'"]+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^\s'"]+|\/private\/tmp\/[^\s'"]+))/gi
-const GENERIC_WIN_PATH_RE =
-  /(?:"[A-Za-z]:[\\/](?:Users[\\/][^\\/\r\n"]+[\\/](?:Downloads|Desktop|Documents|AppData|\.gemini)|(?:Backup[\\/])?(?:Downloads|Archives|Temp)|(?:[^\\/\r\n"]+[\\/])*ComfyUI[\\/]output)[\\/][^"\r\n]+"|'[A-Za-z]:[\\/](?:Users[\\/][^\\/\r\n']+[\\/](?:Downloads|Desktop|Documents|AppData|\.gemini)|(?:Backup[\\/])?(?:Downloads|Archives|Temp)|(?:[^\\/\r\n']+[\\/])*ComfyUI[\\/]output)[\\/][^'\r\n]+'|[A-Za-z]:[\\/](?:Users[\\/][^\\/\s'"]+[\\/](?:Downloads|Desktop|Documents|AppData|\.gemini)|(?:Backup[\\/])?(?:Downloads|Archives|Temp)|(?:[^\\/\s'"]+[\\/])*ComfyUI[\\/]output)[\\/][^\s'"]+)/gi
-const MEDIA_ARCHIVE_EXT = '(?:png|jpe?g|webp|gif|mp4|mov|zip|7z|rar)'
-const QUOTED_LOCAL_MEDIA_PATH_RE = new RegExp(
-  `(?:"(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])[^"\\r\\n]+?\\.${MEDIA_ARCHIVE_EXT}"|'(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])[^'\\r\\n]+?\\.${MEDIA_ARCHIVE_EXT}')`,
+
+const ATTACHMENT_EXT = '(?:png|jpe?g|webp|gif|mp4|mov|zip|7z|rar|db|log)'
+const LOCAL_PREFIX = '(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])'
+const BARE_BOUNDARY = '(?:^|(?<=[\\s(\\[,;\\uff1a\\uff0c\\u3001]))'
+const QUOTED_ATTACHMENT_RE = new RegExp(
+  `(?:"${LOCAL_PREFIX}[^"\\r\\n]+?\\.${ATTACHMENT_EXT}"|'${LOCAL_PREFIX}[^'\\r\\n]+?\\.${ATTACHMENT_EXT}')`,
   'gi',
 )
-const BARE_LOCAL_MEDIA_PATH_RE = new RegExp(
-  `(?:^|(?<=[\\s(\\[,;\\uff1a\\uff0c\\u3001]))(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])[^\\s'"<>|]+?\\.${MEDIA_ARCHIVE_EXT}(?![A-Za-z0-9_])`,
+const BARE_ATTACHMENT_RE = new RegExp(
+  `${BARE_BOUNDARY}${LOCAL_PREFIX}[^\\s'"<>|]+?\\.${ATTACHMENT_EXT}(?![A-Za-z0-9_])`,
   'gi',
 )
-const EXPLICIT_PROBE_BANNER_RE =
-  /={3,}\s*[^=\n\r]{0,80}\b(?:SANITIZED\s+JSON\s+PROBE|JSON\s+PROBE|SCHEMA\s+PROBE)\b[^=\n\r]{0,80}={3,}/i
-const SECTION_HEADER_RE = /={3,}\s*[^=\n\r]{2,100}?\s*={3,}/g
-const SCHEMA_TYPE_UNIQ_RE = /\btype\s*=\s*[A-Za-z0-9_|,<>[\]().-]+\s*\|\s*uniq\s*=\s*\d+/gi
-const SCHEMA_PRESENT_RE = /\bpresent\s*=\s*\d+\s*\/\s*\d+/gi
-const QUOTED_KV_PAIR_RE =
-  /['"][^'"\n\r]{1,64}['"]\s*:\s*(?:-?\d+(?:\.\d+)?|true|false|null|none|['"\[{])/gi
-const STRUCT_PUNCT_CHAR_RE = /[{}:'[\]"]/g
-const CJK_HAN_CHAR_RE = /[\u3400-\u9fff]/
-const WHITESPACE_CHAR_RE = /\s/
 
-function isMachineProbeOrStructuredDump(rawText: string): boolean {
-  const trimmed = rawText.trim()
-  if (trimmed.length === 0) return false
-
-  if (EXPLICIT_PROBE_BANNER_RE.test(trimmed)) return true
-
-  const sectionHeaders = trimmed.match(SECTION_HEADER_RE)
-  if (sectionHeaders && sectionHeaders.length >= 2) return true
-
-  const typeUniqHits = trimmed.match(SCHEMA_TYPE_UNIQ_RE)?.length ?? 0
-  const presentHits = trimmed.match(SCHEMA_PRESENT_RE)?.length ?? 0
-  if (typeUniqHits >= 1 || presentHits >= 2) return true
-  if (presentHits >= 1 && (trimmed.includes('===') || trimmed.includes('{') || trimmed.includes('|'))) {
-    return true
-  }
-
-  const nonWs = trimmed.replace(/\s+/g, '')
-  if (nonWs.length === 0) return false
-  const kvHits = trimmed.match(QUOTED_KV_PAIR_RE)?.length ?? 0
-  const structPunctHits = nonWs.match(STRUCT_PUNCT_CHAR_RE)?.length ?? 0
-  const structDensity = structPunctHits / nonWs.length
-
-  const isBracketWrapped =
-    (trimmed.startsWith('{') && trimmed.endsWith('}'))
-    || (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  if (isBracketWrapped && nonWs.length >= 24 && (kvHits >= 2 || structDensity >= 0.14)) {
-    return true
-  }
-
-  if (kvHits >= 4 && structDensity >= 0.12) return true
-  if (nonWs.length >= 100 && structDensity >= 0.2) return true
-
-  return false
+// Strip only explicit Downloads / temp directories (never ~/Desktop or source trees)
+function buildTempOrDownloadsRe(quote?: '"' | "'"): RegExp {
+  const seg = quote ? `[^${quote}\\r\\n\\\\/]` : `[^\\s'"<>|\\\\/]`
+  const anyChar = quote ? `[^${quote}\\r\\n]` : `[^\\s'"<>|]`
+  const body =
+    `(?:(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/))${anyChar}*[\\\\/]Downloads[\\\\/]|\\/(?:private\\/)?tmp\\/|[A-Za-z]:[\\\\/](?:Users[\\\\/]${seg}+[\\\\/]AppData[\\\\/]Local[\\\\/])?Temp[\\\\/])${anyChar}+`
+  return quote ? new RegExp(`${quote}${body}${quote}`, 'gi') : new RegExp(`${BARE_BOUNDARY}${body}`, 'gi')
 }
+const DQ_TEMP_OR_DOWNLOADS_RE = buildTempOrDownloadsRe('"')
+const SQ_TEMP_OR_DOWNLOADS_RE = buildTempOrDownloadsRe("'")
+const BARE_TEMP_OR_DOWNLOADS_RE = buildTempOrDownloadsRe()
+
+const BANNER_LINE_RE = /={3,}[^\r\n]*={3,}/g
+const BRACKET_BLOCK_RE = /\{[^{}]*\}|\[[^\[\]]*\]/g
+const KV_TOKEN_RE = /\b[A-Za-z_][A-Za-z0-9_.-]*=[^\s|,;)\]}>]+/g
+const IDENT_LABEL_RE = /\b[A-Za-z_][A-Za-z0-9_.-]*:/g
+const PROSE_WORD_RE = /[A-Za-z]{2,}/g
 
 /**
- * Compute effective prompt length for PreInvocation Auto-Search gating.
- * Weights CJK/Han ideographs (`\u3400-\u9fff`) at 1.4 and other non-whitespace
- * characters at 1.0 (rounded), so dense 10-11 char Chinese questions clear
- * `minPromptChars` (default 13) while short 3-6 char chitchat stays suppressed.
+ * General structural-dump detector: strips banners, bracketed JSON/dict blocks, and dense
+ * key=value rows on a scratch copy and skips only when negligible prose tokens remain.
  */
+function isStructuredDump(rawText: string): boolean {
+  const trimmed = rawText.trim()
+  if (!trimmed || !/[{[\]=]/.test(trimmed)) return false
+
+  let residual = trimmed
+  const bannerCount = residual.match(BANNER_LINE_RE)?.length ?? 0
+  if (bannerCount > 0) residual = residual.replace(BANNER_LINE_RE, ' ')
+  for (let pass = 0; pass < 3; pass++) {
+    const next = residual.replace(BRACKET_BLOCK_RE, ' ')
+    if (next === residual) break
+    residual = next
+  }
+  if ((residual.match(KV_TOKEN_RE)?.length ?? 0) >= 2) {
+    residual = residual.replace(KV_TOKEN_RE, ' ')
+  }
+
+  const origNonWs = trimmed.replace(/\s+/g, '').length
+  const afterStructNonWs = residual.replace(/\s+/g, '').length
+  if (afterStructNonWs === origNonWs) return false
+
+  residual = residual.replace(IDENT_LABEL_RE, ' ')
+  for (const ch of residual) if (CJK_CHAR_RE.test(ch)) return false
+
+  const proseWords = residual.match(PROSE_WORD_RE)?.length ?? 0
+  if (proseWords === 0) return true
+  const strippedRatio = origNonWs > 0 ? (origNonWs - afterStructNonWs) / origNonWs : 0
+  return bannerCount >= 2 && proseWords <= 4 && strippedRatio >= 0.55
+}
+
+/** CJK-weighted prompt length for PreInvocation Auto-Search gating (CJK=1.4, other=1.0). */
 export function effectiveAutoSearchPromptLength(text: string): number {
   let weighted = 0
   for (const ch of text.trim()) {
-    if (WHITESPACE_CHAR_RE.test(ch)) continue
-    weighted += CJK_HAN_CHAR_RE.test(ch) ? 1.4 : 1.0
+    if (/\s/.test(ch)) continue
+    weighted += CJK_CHAR_RE.test(ch) ? 1.4 : 1.0
   }
   return Math.round(weighted)
 }
 
 /**
- * Strip UI mention tags, shell prompt prefixes, machine probe/structured dumps,
- * generic local temp/download/archive/output paths, and local media/archive attachments
- * before running PreInvocation Auto-Search, preserving head + tail on long prompts.
+ * Strip UI mentions, shell prefixes, pure structural dumps, attachment paths, and explicit
+ * temp/Downloads paths before Auto-Search, preserving head + tail on long prompts.
  */
 export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
   let text = rawPrompt.trim()
-  if (text.length === 0) return ''
-  if (isMachineProbeOrStructuredDump(text)) return ''
+  if (!text || isStructuredDump(text)) return ''
 
   text = text
     .replace(QUOTE_MENTION_RE, ' ')
     .replace(CONVERSATION_MENTION_RE, ' $1 ')
     .replace(GENERIC_MENTION_RE, ' ')
-    .replace(GENERIC_POSIX_PATH_RE, ' ')
-    .replace(GENERIC_WIN_PATH_RE, ' ')
-    .replace(QUOTED_LOCAL_MEDIA_PATH_RE, ' ')
-    .replace(BARE_LOCAL_MEDIA_PATH_RE, ' ')
+    .replace(DQ_TEMP_OR_DOWNLOADS_RE, ' ')
+    .replace(SQ_TEMP_OR_DOWNLOADS_RE, ' ')
+    .replace(BARE_TEMP_OR_DOWNLOADS_RE, ' ')
+    .replace(QUOTED_ATTACHMENT_RE, ' ')
+    .replace(BARE_ATTACHMENT_RE, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-
-  text = text.replace(SHELL_PROMPT_PREFIX_RE, '').trim()
-  text = text.replace(LEADING_SLASH_CMD_RE, '').trim()
-  if (text.length === 0) return ''
+    .replace(SHELL_PROMPT_PREFIX_RE, '')
+    .trim()
+    .replace(LEADING_SLASH_CMD_RE, '')
+    .trim()
+  if (!text) return ''
 
   if (text.length > MAX_AUTO_SEARCH_QUERY_CHARS) {
-    const head = text.slice(0, AUTO_SEARCH_HEAD_CHARS).trimEnd()
-    const tail = text.slice(-AUTO_SEARCH_TAIL_CHARS).trimStart()
-    text = `${head} ... ${tail}`
+    text = `${text.slice(0, AUTO_SEARCH_HEAD_CHARS).trimEnd()} ... ${text.slice(-AUTO_SEARCH_TAIL_CHARS).trimStart()}`
   }
   return text
 }
@@ -188,7 +163,7 @@ export const STATIC_MEMORY_SYSTEM_PROMPT = [
   '## Cross-Session Magic Memory',
   'You have durable cross-session memory backed by `ctx_memory`, `ctx_search`, and `ctx_note`:',
   '- High-priority project rules/constraints and user preferences are preloaded at session start (and re-anchored after compaction). Detailed architecture, config values, and naming conventions live in the index and are retrieved on demand.',
-  '- Before modifying unfamiliar modules or relying on prior decisions/configs, call `ctx_search` (especially when a `<memory-recall-hint>` appears). By default `ctx_search` queries `memory`, `episode`, and `note`; explicitly pass `sources: ["session"]` when you need verbatim prior conversation logs.',
+  '- Before modifying unfamiliar modules or relying on prior decisions/configs, call `ctx_search` (especially when a `<memory-recall-hint>` appears). By default `ctx_search` queries `memory` and `episode`; explicitly pass `sources: ["session"]` when you need verbatim prior conversation logs.',
   '- Actively keep memory clean: when you fix a bug, refactor, rename, or spot an injected/recalled `[#id]` memory that is outdated, wrong, duplicated, or ephemeral, immediately call `ctx_memory` with `action: "update"`, `"archive"` (supports single `id` or batch `ids`), or `"merge"` rather than leaving stale records behind.',
   '- When you discover a durable project rule, architectural decision, hard constraint, exact config value, or naming convention -- or when the user asks you to remember something -- call `ctx_memory` (`action: "write"`, concise <= 260 chars).',
   '- Use `ctx_note` for temporary working notes or reminders that should stay separate from permanent project rules.',
@@ -196,257 +171,144 @@ export const STATIC_MEMORY_SYSTEM_PROMPT = [
 ].join('\n')
 
 function compareByBaselinePriority(a: MemoryRecord, b: MemoryRecord): number {
-  const catDiff = (CATEGORY_PRIORITY[a.category] ?? 99) - (CATEGORY_PRIORITY[b.category] ?? 99)
-  if (catDiff !== 0) return catDiff
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-  if (a.importance !== b.importance) return b.importance - a.importance
-  return a.id - b.id
+  return (CATEGORY_PRIORITY[a.category] ?? 99) - (CATEGORY_PRIORITY[b.category] ?? 99)
+    || Number(b.pinned) - Number(a.pinned)
+    || b.importance - a.importance
+    || a.id - b.id
 }
 
-function compareForDedupPreference(a: MemoryRecord, b: MemoryRecord): number {
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-  if (a.importance !== b.importance) return b.importance - a.importance
-  if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
-  return b.id - a.id
-}
-
-/**
- * Language-agnostic near-duplicate similarity in [0, 1], combining normalized
- * character bigram/trigram Jaccard with stopword-filtered search-term Jaccard
- * (when both inputs carry >= 3 distinct query terms) to catch reordered rephrasings.
- */
-export function computeNearDuplicateSimilarity(a: string, b: string): number {
-  const ngramSim = ngramJaccardSimilarity(a, b)
-  const termsA = new Set(extractFtsQueryTerms(a))
-  const termsB = new Set(extractFtsQueryTerms(b))
-  if (termsA.size < 3 || termsB.size < 3) {
-    return ngramSim
-  }
-  let intersection = 0
-  const [smaller, larger] = termsA.size <= termsB.size ? [termsA, termsB] : [termsB, termsA]
-  for (const term of smaller) {
-    if (larger.has(term)) intersection += 1
-  }
-  const union = termsA.size + termsB.size - intersection
-  const tokenSim = union === 0 ? 0 : intersection / union
-  return Math.max(ngramSim, tokenSim)
+function compareForDedup(a: MemoryRecord, b: MemoryRecord): number {
+  return Number(b.pinned) - Number(a.pinned)
+    || b.importance - a.importance
+    || b.updatedAt - a.updatedAt
+    || b.id - a.id
 }
 
 function formatBudgetedContent(memory: MemoryRecord, maxItemChars: number): string {
   const text = memory.content.trim()
   if (maxItemChars <= 0 || text.length <= maxItemChars) return text
   const suffix = `... [ctx_memory get #${memory.id}]`
-  const keep = Math.max(40, maxItemChars - suffix.length)
-  return `${text.slice(0, keep).trimEnd()}${suffix}`
+  return `${text.slice(0, Math.max(40, maxItemChars - suffix.length)).trimEnd()}${suffix}`
+}
+
+function selectFloorProtectedIds(memories: readonly MemoryRecord[]): Set<number> {
+  const ids = new Set<number>(memories.filter(m => m.pinned).map(m => m.id))
+  const reserve = (cat: ProjectMemoryCategory, floor: number) => {
+    let count = memories.filter(m => m.category === cat && ids.has(m.id)).length
+    for (const m of memories) {
+      if (count >= floor) break
+      if (m.category === cat && !ids.has(m.id)) {
+        ids.add(m.id)
+        count += 1
+      }
+    }
+  }
+  reserve('CONSTRAINTS', MIN_CONSTRAINTS_FLOOR)
+  reserve('ARCHITECTURE', Math.min(MIN_ARCH_FLOOR, MAX_ARCH_ITEMS))
+  return ids
 }
 
 /**
- * Filter project/workspace memories eligible for `SessionStart` baseline injection.
- * Deduplicates near-identical candidates within each category, reserves floor quotas
- * for `CONSTRAINTS` and `ARCHITECTURE` so `PROJECT_RULES` cannot starve them at
- * `maxProjectItems`, and fills remaining capacity in deterministic priority order.
+ * Filter project/workspace memories for `SessionStart` baseline: deduplicates within category
+ * and reserves floor quotas (`CONSTRAINTS >= 3`, `ARCHITECTURE >= 2`) before filling remaining slots.
  */
-export function selectBaselineProjectMemories(
-  memories: readonly MemoryRecord[],
-  policy: BaselineSelectionPolicy = {},
-): MemoryRecord[] {
-  const cfg: Required<BaselineSelectionPolicy> = {
-    ...DEFAULT_BASELINE_SELECTION_POLICY,
-    ...policy,
-  }
-
-  const eligible: MemoryRecord[] = []
-  for (const m of memories) {
-    if (m.pinned) {
-      eligible.push(m)
-      continue
-    }
-
-    if (m.category === 'PROJECT_RULES' || m.category === 'CONSTRAINTS') {
-      if (m.importance >= cfg.minRuleConstraintImportance) {
-        eligible.push(m)
-      }
-      continue
-    }
-
-    if (m.category === 'ARCHITECTURE') {
-      if (m.importance >= cfg.minArchitectureImportance) {
-        eligible.push(m)
-      }
-      continue
-    }
-
-    if (m.category === 'CONFIG_VALUES' || m.category === 'NAMING') {
-      if (cfg.includeConfigAndNamingUnpinned && m.importance >= cfg.minRuleConstraintImportance) {
-        eligible.push(m)
-      }
-    }
-  }
-
-  // Within-category near-duplicate deduplication: prefer pinned > higher importance > newer.
+export function selectBaselineProjectMemories(memories: readonly MemoryRecord[]): MemoryRecord[] {
   const byCategory = new Map<string, MemoryRecord[]>()
-  for (const m of eligible) {
+  for (const m of memories) {
+    const ok = m.pinned
+      || ((m.category === 'PROJECT_RULES' || m.category === 'CONSTRAINTS') && m.importance >= MIN_RULE_IMP)
+      || (m.category === 'ARCHITECTURE' && m.importance >= MIN_ARCH_IMP)
+    if (!ok) continue
     const list = byCategory.get(m.category)
     if (list) list.push(m)
     else byCategory.set(m.category, [m])
   }
 
   const deduped: MemoryRecord[] = []
-  for (const [category, group] of byCategory) {
-    const ordered = [...group].sort(compareForDedupPreference)
+  for (const [cat, group] of byCategory) {
     const kept: MemoryRecord[] = []
-    for (const candidate of ordered) {
-      if (candidate.pinned) {
-        kept.push(candidate)
-        continue
-      }
-      const isNearDup =
-        cfg.dedupJaccardThreshold > 0
-        && cfg.dedupJaccardThreshold <= 1
-        && kept.some(
-          existing =>
-            computeNearDuplicateSimilarity(candidate.content, existing.content)
-            >= cfg.dedupJaccardThreshold,
-        )
-      if (!isNearDup) {
-        kept.push(candidate)
+    for (const cand of [...group].sort(compareForDedup)) {
+      if (cand.pinned || !kept.some(e => computeNearDuplicateSimilarity(cand.content, e.content) >= DEDUP_THRESHOLD)) {
+        kept.push(cand)
       }
     }
-
-    if (category === 'ARCHITECTURE') {
-      const pinnedArch = kept.filter(m => m.pinned)
-      const unpinnedArch = kept
-        .filter(m => !m.pinned)
-        .sort(compareByBaselinePriority)
-        .slice(0, Math.max(0, cfg.maxArchitectureItems))
-      deduped.push(...pinnedArch, ...unpinnedArch)
+    if (cat === 'ARCHITECTURE') {
+      deduped.push(
+        ...kept.filter(m => m.pinned),
+        ...kept.filter(m => !m.pinned).sort(compareByBaselinePriority).slice(0, MAX_ARCH_ITEMS),
+      )
     } else {
       deduped.push(...kept)
     }
   }
 
   deduped.sort(compareByBaselinePriority)
+  if (deduped.length <= MAX_PROJECT_ITEMS) return deduped
 
-  if (cfg.maxProjectItems <= 0 || deduped.length <= cfg.maxProjectItems) {
-    return deduped
+  const protectedIds = selectFloorProtectedIds(deduped)
+  const chosen = deduped.filter(m => protectedIds.has(m.id))
+  for (const m of deduped) {
+    if (chosen.length >= MAX_PROJECT_ITEMS) break
+    if (!protectedIds.has(m.id)) chosen.push(m)
   }
-
-  // Never drop pinned items; reserve category floor slots before filling remaining capacity.
-  const pinned = deduped.filter(m => m.pinned)
-  const chosen: MemoryRecord[] = [...pinned]
-  const chosenIds = new Set<number>(pinned.map(m => m.id))
-  let remaining = Math.max(0, cfg.maxProjectItems - chosen.length)
-
-  if (remaining > 0) {
-    const unpinned = deduped.filter(m => !m.pinned)
-
-    const reserveFloor = (category: ProjectMemoryCategory, floor: number): void => {
-      if (remaining <= 0 || floor <= 0) return
-      const alreadySelected = chosen.filter(m => m.category === category).length
-      const needed = Math.max(0, floor - alreadySelected)
-      if (needed <= 0) return
-      let taken = 0
-      for (const m of unpinned) {
-        if (taken >= needed || remaining <= 0) break
-        if (m.category !== category || chosenIds.has(m.id)) continue
-        chosen.push(m)
-        chosenIds.add(m.id)
-        taken += 1
-        remaining -= 1
-      }
-    }
-
-    reserveFloor('CONSTRAINTS', cfg.minConstraintFloor)
-    reserveFloor(
-      'ARCHITECTURE',
-      Math.min(cfg.minArchitectureFloor, Math.max(0, cfg.maxArchitectureItems)),
-    )
-
-    for (const m of unpinned) {
-      if (remaining <= 0) break
-      if (chosenIds.has(m.id)) continue
-      chosen.push(m)
-      chosenIds.add(m.id)
-      remaining -= 1
-    }
-  }
-
   return chosen.sort(compareByBaselinePriority)
 }
 
-function renderBudgetedMemories(
-  memories: readonly MemoryRecord[],
+function renderBudgetedLines<T>(
+  items: readonly T[],
   budgetTokens: number,
-  includeCategoryHeader: boolean,
-  maxItemChars = 0,
-): { text: string; includedIds: number[] } {
-  if (memories.length === 0 || budgetTokens <= 0) {
-    return { text: '', includedIds: [] }
-  }
-
-  const includedIds: number[] = []
-  const sections: string[] = []
-  let usedTokens = 0
-
-  if (!includeCategoryHeader) {
-    const lines: string[] = []
-    for (const m of memories) {
-      const line = `- [#${m.id}] ${formatBudgetedContent(m, maxItemChars)}`
-      const cost = estimateTokens(line)
-      if (usedTokens + cost > budgetTokens && lines.length > 0) break
-      lines.push(line)
-      includedIds.push(m.id)
-      usedTokens += cost
-    }
-    return { text: lines.join('\n'), includedIds }
-  }
-
-  let budgetExhausted = false
-  for (const cat of BASELINE_CATEGORY_ORDER) {
-    if (budgetExhausted) break
-    const group = memories.filter(m => m.category === cat)
-    if (group.length === 0) continue
-    const header = `### ${cat}`
-    const headerCost = estimateTokens(header)
-    const groupLines: string[] = []
-
-    for (const m of group) {
-      const prefix = m.workspaceLabel ? `[${m.workspaceLabel} #${m.id}]` : `[#${m.id}]`
-      const line = `- ${prefix} ${formatBudgetedContent(m, maxItemChars)}`
-      const cost = estimateTokens(line)
-      const projected = usedTokens + (groupLines.length === 0 ? headerCost : 0) + cost
-      if (projected > budgetTokens && includedIds.length > 0) {
-        budgetExhausted = true
-        break
-      }
-      if (groupLines.length === 0) {
-        usedTokens += headerCost
-      }
-      groupLines.push(line)
-      includedIds.push(m.id)
-      usedTokens += cost
-    }
-
-    if (groupLines.length > 0) {
-      sections.push(`${header}\n${groupLines.join('\n')}`)
-    }
-  }
-
-  return { text: sections.join('\n\n'), includedIds }
-}
-
-function renderActiveNotes(notes: readonly NoteRecord[], budgetTokens: number): string {
-  if (notes.length === 0 || budgetTokens <= 0) return ''
+  formatLine: (item: T) => string,
+): { text: string; included: T[] } {
+  if (items.length === 0 || budgetTokens <= 0) return { text: '', included: [] }
   const lines: string[] = []
+  const included: T[] = []
   let used = 0
-  for (const note of notes.slice(0, 10)) {
-    const line = `- [Note #${note.id}] ${note.title}: ${note.content.slice(0, 240)}`
+  for (const item of items) {
+    const line = formatLine(item)
     const cost = estimateTokens(line)
     if (used + cost > budgetTokens && lines.length > 0) break
     lines.push(line)
+    included.push(item)
     used += cost
   }
-  return lines.join('\n')
+  return { text: lines.join('\n'), included }
+}
+
+/** Admit pinned and category floor items first against token budget, then render in canonical order. */
+function renderCategorizedProjectMemories(
+  memories: readonly MemoryRecord[],
+  budgetTokens: number,
+  maxItemChars: number,
+): { text: string; includedIds: number[] } {
+  if (memories.length === 0 || budgetTokens <= 0) return { text: '', includedIds: [] }
+  const protectedIds = selectFloorProtectedIds(memories)
+  const ordered = [...memories.filter(m => protectedIds.has(m.id)), ...memories.filter(m => !protectedIds.has(m.id))]
+  const byCat = new Map<ProjectMemoryCategory, { id: number; line: string }[]>()
+  let used = 0
+  let total = 0
+
+  for (const m of ordered) {
+    const cat = m.category as ProjectMemoryCategory
+    const prefix = m.workspaceLabel ? `[${m.workspaceLabel} #${m.id}]` : `[#${m.id}]`
+    const line = `- ${prefix} ${formatBudgetedContent(m, maxItemChars)}`
+    const bucket = byCat.get(cat)
+    const cost = (bucket ? 0 : estimateTokens(`### ${cat}`)) + estimateTokens(line)
+    if (used + cost > budgetTokens && total > 0) continue
+    if (bucket) bucket.push({ id: m.id, line })
+    else byCat.set(cat, [{ id: m.id, line }])
+    used += cost
+    total += 1
+  }
+
+  const sections: string[] = []
+  const includedIds: number[] = []
+  for (const cat of BASELINE_CATEGORY_ORDER) {
+    const entries = byCat.get(cat)
+    if (!entries?.length) continue
+    sections.push(`### ${cat}\n${entries.map(e => e.line).join('\n')}`)
+    for (const e of entries) includedIds.push(e.id)
+  }
+  return { text: sections.join('\n\n'), includedIds }
 }
 
 export interface RenderedBaselinePayload {
@@ -463,7 +325,6 @@ export function renderBaselinePayload(params: {
   readonly activeNotes: readonly NoteRecord[]
   readonly userProfileBudgetTokens: number
   readonly baselineBudgetTokens: number
-  readonly selectionPolicy?: BaselineSelectionPolicy
   readonly globalOnly?: boolean
   readonly containerDir?: boolean
 }): RenderedBaselinePayload | null {
@@ -471,68 +332,27 @@ export function renderBaselinePayload(params: {
   const includedIds: number[] = []
   const globalOnly = params.globalOnly === true
   const containerDir = params.containerDir === true && !globalOnly
-  const skipProjectSection = globalOnly || containerDir
-  const policy: Required<BaselineSelectionPolicy> = {
-    ...DEFAULT_BASELINE_SELECTION_POLICY,
-    ...(params.selectionPolicy ?? {}),
+
+  const profile = renderBudgetedLines(params.userProfile, params.userProfileBudgetTokens, m => `- [#${m.id}] ${m.content.trim()}`)
+  if (profile.text) {
+    sections.push({ name: 'user-profile', text: `<user-profile>\n${profile.text}\n</user-profile>` })
+    for (const m of profile.included) includedIds.push(m.id)
   }
 
-  const profileRendered = renderBudgetedMemories(
-    params.userProfile,
-    params.userProfileBudgetTokens,
-    false,
-  )
-  if (profileRendered.text.length > 0) {
-    sections.push({
-      name: 'user-profile',
-      text: `<user-profile>\n${profileRendered.text}\n</user-profile>`,
-    })
-    includedIds.push(...profileRendered.includedIds)
-  }
-
-  if (!skipProjectSection) {
-    const combinedProject = selectBaselineProjectMemories(
-      [...params.projectMemories, ...params.workspaceMemories],
-      policy,
-    )
-    const projRendered = renderBudgetedMemories(
-      combinedProject,
-      params.baselineBudgetTokens,
-      true,
-      policy.maxItemChars,
-    )
-    if (projRendered.text.length > 0) {
-      sections.push({
-        name: 'project-memory',
-        text: `<project-memory project="${params.displayName}">\n${projRendered.text}\n</project-memory>`,
-      })
-      includedIds.push(...projRendered.includedIds)
+  if (!globalOnly && !containerDir) {
+    const selected = selectBaselineProjectMemories([...params.projectMemories, ...params.workspaceMemories])
+    const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, MAX_ITEM_CHARS)
+    if (proj.text) {
+      sections.push({ name: 'project-memory', text: `<project-memory project="${params.displayName}">\n${proj.text}\n</project-memory>` })
+      includedIds.push(...proj.includedIds)
     }
-
-    const notesText = renderActiveNotes(params.activeNotes, 400)
-    if (notesText.length > 0) {
-      sections.push({
-        name: 'active-notes',
-        text: `<active-notes>\n${notesText}\n</active-notes>`,
-      })
-    }
+    const notes = renderBudgetedLines(params.activeNotes.slice(0, 10), 400, n => `- [Note #${n.id}] ${n.title}: ${n.content.slice(0, 240)}`)
+    if (notes.text) sections.push({ name: 'active-notes', text: `<active-notes>\n${notes.text}\n</active-notes>` })
   }
 
   if (sections.length === 0) return null
-
-  const footer = globalOnly
-    ? GLOBAL_ONLY_BASELINE_FOOTER
-    : containerDir
-      ? CONTAINER_DIR_BASELINE_FOOTER
-      : BASELINE_FOOTER
-
-  const text = [
-    '<magic-memory-baseline>',
-    ...sections.map(s => s.text),
-    footer,
-    '</magic-memory-baseline>',
-  ].join('\n\n')
-
+  const footer = globalOnly ? GLOBAL_ONLY_BASELINE_FOOTER : containerDir ? CONTAINER_DIR_BASELINE_FOOTER : BASELINE_FOOTER
+  const text = ['<magic-memory-baseline>', ...sections.map(s => s.text), footer, '</magic-memory-baseline>'].join('\n\n')
   return { text, sections, includedIds }
 }
 
@@ -547,34 +367,14 @@ export function renderDeltaPayload(params: {
   readonly mutations: readonly MemoryMutationRecord[]
   readonly budgetTokens: number
 }): RenderedDeltaPayload | null {
-  const lines: string[] = []
-  const includedIds: number[] = []
-  let used = 0
-
-  for (const m of params.newMemories) {
-    const line = `- [NEW ${m.category} #${m.id}] ${m.content}`
-    const cost = estimateTokens(line)
-    if (used + cost > params.budgetTokens && lines.length > 0) break
-    lines.push(line)
-    includedIds.push(m.id)
-    used += cost
-  }
-
-  for (const mut of params.mutations) {
-    const line = `- [${mut.op.toUpperCase()} #${mut.memoryId}] ${mut.summary}`
-    const cost = estimateTokens(line)
-    if (used + cost > params.budgetTokens && lines.length > 0) break
-    lines.push(line)
-    used += cost
-  }
-
-  if (lines.length === 0) return null
-  const text = `<memory-updates>\n${lines.join('\n')}\n</memory-updates>`
-  return {
-    text,
-    sections: [{ name: 'memory-updates', text }],
-    includedIds,
-  }
+  const entries = [
+    ...params.newMemories.map(m => ({ id: m.id as number | null, line: `- [NEW ${m.category} #${m.id}] ${m.content}` })),
+    ...params.mutations.map(mut => ({ id: null as number | null, line: `- [${mut.op.toUpperCase()} #${mut.memoryId}] ${mut.summary}` })),
+  ]
+  const rendered = renderBudgetedLines(entries, params.budgetTokens, e => e.line)
+  if (!rendered.text) return null
+  const text = `<memory-updates>\n${rendered.text}\n</memory-updates>`
+  return { text, sections: [{ name: 'memory-updates', text }], includedIds: rendered.included.map(e => e.id).filter((id): id is number => id !== null) }
 }
 
 export interface RenderedAutoSearchHint {
@@ -583,30 +383,18 @@ export interface RenderedAutoSearchHint {
   readonly qualifiedHits: readonly UnifiedSearchHit[]
 }
 
-export function renderAutoSearchHint(
-  hits: readonly UnifiedSearchHit[],
-  scoreThreshold: number,
-): RenderedAutoSearchHint | null {
+export function renderAutoSearchHint(hits: readonly UnifiedSearchHit[], scoreThreshold: number): RenderedAutoSearchHint | null {
   const qualified = hits.filter(h => h.score >= scoreThreshold)
   if (qualified.length === 0) return null
-
-  const hasCrossProject = qualified.some(h => Boolean(h.projectName))
+  const hasCross = qualified.some(h => Boolean(h.projectName))
   const hintLines = qualified.map(h => {
     const snippet = h.content.replace(/\s+/g, ' ').slice(0, 120)
     const projectTag = h.projectName ? `, project=${h.projectName}` : ''
     return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}) ${h.title}: ${snippet}`
   })
-
-  const guidance = hasCrossProject
+  const guidance = hasCross
     ? 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` (pass `all_projects: true` for cross-project items) for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'
     : 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'
-
-  const text = [
-    '<memory-recall-hint>',
-    guidance,
-    ...hintLines,
-    '</memory-recall-hint>',
-  ].join('\n')
-
+  const text = ['<memory-recall-hint>', guidance, ...hintLines, '</memory-recall-hint>'].join('\n')
   return { text, hitCount: qualified.length, qualifiedHits: qualified }
 }

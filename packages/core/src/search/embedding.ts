@@ -2,7 +2,6 @@
  * Optional remote embedding client (OpenAI-compatible & Native Gemini `embedContent` /
  * `batchEmbedContents` with asymmetric retrieval task conditioning) + Float32Array SQLite BLOB codec
  * + persistent `vector_index_jobs` outbox with exponential backoff retry.
- * Zero native dependencies: uses Node.js built-in `fetch` and in-memory Float32Array cosine math.
  */
 
 import type { EmbeddingConfig } from '../config.js'
@@ -26,12 +25,8 @@ export interface EmbedInputItem {
   readonly title?: string
 }
 
-export interface StoredEmbeddingRow {
-  readonly targetKind: EmbeddingTargetKind
-  readonly targetId: number
+export interface StoredEmbeddingVector {
   readonly providerModel: string
-  readonly contentHash: string
-  readonly dims: number
   readonly vector: Float32Array
 }
 
@@ -43,14 +38,19 @@ export interface VectorDrainResult {
   readonly skipped: boolean
 }
 
+type EmbedRequestOutcome =
+  | { readonly ok: true; readonly vectors: Float32Array[]; readonly endpoint: string; readonly model: string }
+  | { readonly ok: false; readonly error: string; readonly endpoint: string; readonly model: string }
+
 const MAX_VECTOR_JOB_ATTEMPTS = 5
+const CONNECTIVITY_PROBE_TEXT = 'Magic Memory embedding connectivity check'
 
 export function serializeVector(vector: Float32Array): Uint8Array {
   return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength).slice()
 }
 
 export function deserializeVector(blob: Uint8Array): Float32Array {
-  // Always copy into an aligned ArrayBuffer to avoid misaligned TypedArray views
+  // Always copy into a 4-byte aligned ArrayBuffer to avoid misaligned TypedArray views
   const copy = new Uint8Array(blob.byteLength)
   copy.set(blob)
   return new Float32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4))
@@ -74,35 +74,26 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
 }
 
 export function resolveEmbeddingApiKey(config: Readonly<EmbeddingConfig>): string {
-  if (config.apiKey && config.apiKey.trim().length > 0) {
-    return config.apiKey.trim()
-  }
-  if (config.apiKeyEnv && config.apiKeyEnv.trim().length > 0) {
-    return (process.env[config.apiKeyEnv.trim()] ?? '').trim()
-  }
+  if (config.apiKey?.trim()) return config.apiKey.trim()
+  if (config.apiKeyEnv?.trim()) return (process.env[config.apiKeyEnv.trim()] ?? '').trim()
   return ''
 }
 
 export function resolveEmbeddingEndpoint(rawEndpoint: string): string {
   const trimmed = rawEndpoint.trim().replace(/\/+$/, '')
-  if (trimmed.length === 0) return ''
-  if (trimmed.endsWith('/embeddings')) return trimmed
-  return `${trimmed}/embeddings`
+  if (!trimmed) return ''
+  return trimmed.endsWith('/embeddings') ? trimmed : `${trimmed}/embeddings`
 }
 
 export function normalizeGeminiModelId(rawModel: string): string {
   return rawModel.trim().replace(/^models\//i, '')
 }
 
-/**
- * Resolve a native Gemini Embedding REST endpoint (`:embedContent` for single item,
- * `:batchEmbedContents` for multiple items). Accepts bare host/base URLs, `/v1`,
- * `/v1/embeddings`, `/v1beta`, or pre-formatted `:embedContent` URLs cleanly.
- */
+/** Resolve native Gemini Embedding REST endpoint (`:embedContent` or `:batchEmbedContents`). */
 export function resolveGeminiEmbedEndpoint(rawEndpoint: string, rawModel: string, batch: boolean): string {
   const trimmed = rawEndpoint.trim().replace(/\/+$/, '')
   const model = normalizeGeminiModelId(rawModel)
-  if (trimmed.length === 0 || model.length === 0) return ''
+  if (!trimmed || !model) return ''
   const action = batch ? 'batchEmbedContents' : 'embedContent'
   if (/:(?:embedContent|batchEmbedContents)$/i.test(trimmed)) {
     return trimmed.replace(/:(?:embedContent|batchEmbedContents)$/i, `:${action}`)
@@ -113,31 +104,18 @@ export function resolveGeminiEmbedEndpoint(rawEndpoint: string, rawModel: string
     .replace(/\/v1beta$/i, '')
     .replace(/\/v1$/i, '')
     .replace(/\/+$/, '')
-  if (root.length === 0) return ''
-  return `${root}/v1beta/models/${encodeURIComponent(model)}:${action}`
+  return root ? `${root}/v1beta/models/${encodeURIComponent(model)}:${action}` : ''
 }
 
-/**
- * Gemini Embedding 2 (`gemini-embedding-2*`) conditions asymmetric retrieval via official
- * text task instruction prefixes rather than the legacy `taskType` parameter alone.
- */
 export function usesGemini2TaskPrefixes(rawModel: string): boolean {
   return /^gemini-embedding-2\b/i.test(normalizeGeminiModelId(rawModel))
 }
 
-export function formatGeminiInputText(
-  item: EmbedInputItem,
-  purpose: EmbedPurpose,
-  rawModel: string,
-): string {
-  if (!usesGemini2TaskPrefixes(rawModel)) {
-    return item.text
-  }
-  if (purpose === 'query') {
-    return `task: search result | query: ${item.text}`
-  }
-  const cleanTitle = item.title?.trim()
-  return `title: ${cleanTitle && cleanTitle.length > 0 ? cleanTitle : 'none'} | text: ${item.text}`
+export function formatGeminiInputText(item: EmbedInputItem, purpose: EmbedPurpose, rawModel: string): string {
+  if (!usesGemini2TaskPrefixes(rawModel)) return item.text
+  if (purpose === 'query') return `task: search result | query: ${item.text}`
+  const title = item.title?.trim()
+  return `title: ${title || 'none'} | text: ${item.text}`
 }
 
 export function providerModelKey(config: Readonly<EmbeddingConfig>): string {
@@ -165,7 +143,6 @@ export class EmbeddingService {
     return false
   }
 
-  /** Enqueue an upsert or delete job into the persistent `vector_index_jobs` outbox. */
   enqueueVectorJob(
     targetKind: EmbeddingTargetKind,
     targetId: number,
@@ -180,23 +157,24 @@ export class EmbeddingService {
              target_kind, target_id, op, content_hash, status, attempts, next_attempt_at, last_error, updated_at
            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, ?)
            ON CONFLICT(target_kind, target_id) DO UPDATE SET
-             op = excluded.op,
-             content_hash = excluded.content_hash,
-             status = 'pending',
-             attempts = 0,
-             next_attempt_at = excluded.next_attempt_at,
-             last_error = NULL,
-             updated_at = excluded.updated_at`,
+             op = excluded.op, content_hash = excluded.content_hash, status = 'pending',
+             attempts = 0, next_attempt_at = excluded.next_attempt_at, last_error = NULL, updated_at = excluded.updated_at`,
         )
         .run(targetKind, targetId, op, contentHash, now, now)
     })
   }
 
-  removeVectorJob(targetKind: EmbeddingTargetKind, targetId: number): void {
+  removeVectorJob(targetKind: EmbeddingTargetKind, targetId: number, expectedHash?: string): void {
     this.storage.transaction(() => {
-      this.storage.db
-        .prepare('DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?')
-        .run(targetKind, targetId)
+      if (expectedHash !== undefined) {
+        this.storage.db
+          .prepare('DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ? AND content_hash = ?')
+          .run(targetKind, targetId, expectedHash)
+      } else {
+        this.storage.db
+          .prepare('DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?')
+          .run(targetKind, targetId)
+      }
     })
   }
 
@@ -207,33 +185,22 @@ export class EmbeddingService {
     return Number(row?.cnt ?? 0)
   }
 
-  /**
-   * Drain due `vector_index_jobs` outbox rows with batching and exponential backoff on error.
-   */
   async drainVectorJobs(
     config: Readonly<EmbeddingConfig>,
-    options: {
-      readonly batchSize?: number
-      readonly maxJobs?: number
-      readonly now?: number
-      readonly signal?: AbortSignal
-    } = {},
+    options: { readonly batchSize?: number; readonly maxJobs?: number; readonly now?: number; readonly signal?: AbortSignal } = {},
   ): Promise<VectorDrainResult> {
     if (!this.isConfigured(config)) {
       return { processed: 0, succeeded: 0, deleted: 0, failed: 0, skipped: true }
     }
-
     const now = options.now ?? Date.now()
     const batchSize = Math.max(1, Math.min(64, options.batchSize ?? 16))
     const maxJobs = Math.max(1, Math.min(256, options.maxJobs ?? 64))
 
     const jobs = this.storage.db
       .prepare(
-        `SELECT target_kind, target_id, op, content_hash, attempts
-         FROM vector_index_jobs
+        `SELECT target_kind, target_id, op, content_hash, attempts FROM vector_index_jobs
          WHERE status IN ('pending', 'retry') AND next_attempt_at <= ?
-         ORDER BY next_attempt_at ASC, updated_at ASC
-         LIMIT ?`,
+         ORDER BY next_attempt_at ASC, updated_at ASC LIMIT ?`,
       )
       .all(now, maxJobs) as {
       target_kind: EmbeddingTargetKind
@@ -242,16 +209,14 @@ export class EmbeddingService {
       content_hash: string
       attempts: number
     }[]
-
-    if (jobs.length === 0) {
-      return { processed: 0, succeeded: 0, deleted: 0, failed: 0, skipped: false }
-    }
+    if (jobs.length === 0) return { processed: 0, succeeded: 0, deleted: 0, failed: 0, skipped: false }
 
     let processed = 0
     let succeeded = 0
     let deleted = 0
     let failed = 0
 
+    const deleteJobs: { targetKind: EmbeddingTargetKind; targetId: number; op: VectorJobOp; contentHash: string }[] = []
     const upsertItems: {
       targetKind: EmbeddingTargetKind
       targetId: number
@@ -262,36 +227,11 @@ export class EmbeddingService {
     }[] = []
 
     for (const job of jobs) {
-      if (job.op === 'delete') {
-        this.storage.transaction(() => {
-          this.storage.db
-            .prepare('DELETE FROM memory_embeddings WHERE target_kind = ? AND target_id = ?')
-            .run(job.target_kind, job.target_id)
-          this.storage.db
-            .prepare('DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?')
-            .run(job.target_kind, job.target_id)
-        })
-        processed += 1
-        deleted += 1
-        continue
-      }
-
-      const resolved = this.loadTargetText(job.target_kind, job.target_id)
+      const resolved = job.op === 'delete' ? null : this.loadTargetText(job.target_kind, job.target_id)
       if (!resolved) {
-        // Target no longer active/exists -> clean outbox & stale vector
-        this.storage.transaction(() => {
-          this.storage.db
-            .prepare('DELETE FROM memory_embeddings WHERE target_kind = ? AND target_id = ?')
-            .run(job.target_kind, job.target_id)
-          this.storage.db
-            .prepare('DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ?')
-            .run(job.target_kind, job.target_id)
-        })
-        processed += 1
-        deleted += 1
+        deleteJobs.push({ targetKind: job.target_kind, targetId: job.target_id, op: job.op, contentHash: job.content_hash })
         continue
       }
-
       upsertItems.push({
         targetKind: job.target_kind,
         targetId: job.target_id,
@@ -299,6 +239,21 @@ export class EmbeddingService {
         attempts: job.attempts,
         text: resolved.text,
         title: resolved.title,
+      })
+    }
+
+    if (deleteJobs.length > 0) {
+      this.storage.transaction(() => {
+        const delEmb = this.storage.db.prepare('DELETE FROM memory_embeddings WHERE target_kind = ? AND target_id = ?')
+        const delJob = this.storage.db.prepare(
+          'DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ? AND op = ? AND content_hash = ?',
+        )
+        for (const job of deleteJobs) {
+          delEmb.run(job.targetKind, job.targetId)
+          delJob.run(job.targetKind, job.targetId, job.op, job.contentHash)
+          processed += 1
+          deleted += 1
+        }
       })
     }
 
@@ -315,9 +270,8 @@ export class EmbeddingService {
       if (!vectors || vectors.length !== batch.length) {
         this.storage.transaction(() => {
           const failStmt = this.storage.db.prepare(
-            `UPDATE vector_index_jobs
-             SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
-             WHERE target_kind = ? AND target_id = ?`,
+            `UPDATE vector_index_jobs SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+             WHERE target_kind = ? AND target_id = ? AND op = 'upsert' AND content_hash = ?`,
           )
           for (const item of batch) {
             const nextAttempts = item.attempts + 1
@@ -331,6 +285,7 @@ export class EmbeddingService {
               finishNow,
               item.targetKind,
               item.targetId,
+              item.contentHash,
             )
             processed += 1
             failed += 1
@@ -339,23 +294,32 @@ export class EmbeddingService {
         continue
       }
 
-      for (let j = 0; j < batch.length; j++) {
-        const item = batch[j]!
-        const vec = vectors[j]!
-        const saved = this.saveEmbeddingIfHashMatches(item.targetKind, item.targetId, item.contentHash, config, vec)
-        this.removeVectorJob(item.targetKind, item.targetId)
-        processed += 1
-        if (saved) succeeded += 1
-      }
+      // Single batch transaction + hash-guarded delete prevents losing concurrent edit/archive jobs.
+      this.storage.transaction(() => {
+        const delJob = this.storage.db.prepare(
+          "DELETE FROM vector_index_jobs WHERE target_kind = ? AND target_id = ? AND op = 'upsert' AND content_hash = ?",
+        )
+        for (let j = 0; j < batch.length; j++) {
+          const item = batch[j]!
+          const saved = this.saveEmbeddingIfHashMatchesInTx(
+            item.targetKind,
+            item.targetId,
+            item.contentHash,
+            config,
+            vectors[j]!,
+            finishNow,
+          )
+          delJob.run(item.targetKind, item.targetId, item.contentHash)
+          processed += 1
+          if (saved) succeeded += 1
+        }
+      })
     }
 
     return { processed, succeeded, deleted, failed, skipped: false }
   }
 
-  private loadTargetText(
-    kind: EmbeddingTargetKind,
-    id: number,
-  ): { text: string; title?: string; contentHash: string } | null {
+  private loadTargetText(kind: EmbeddingTargetKind, id: number): { text: string; title?: string; contentHash: string } | null {
     if (kind === 'memory') {
       const row = this.storage.db
         .prepare("SELECT category, content, content_hash FROM memories WHERE id = ? AND status = 'active'")
@@ -366,16 +330,12 @@ export class EmbeddingService {
       const row = this.storage.db
         .prepare('SELECT title, summary FROM session_episodes WHERE id = ?')
         .get(id) as { title: string; summary: string } | undefined
-      return row
-        ? { text: `${row.title}\n${row.summary}`, title: row.title, contentHash: computeContentHash(row.summary) }
-        : null
+      return row ? { text: `${row.title}\n${row.summary}`, title: row.title, contentHash: computeContentHash(row.summary) } : null
     }
     const row = this.storage.db
       .prepare("SELECT title, content FROM notes WHERE id = ? AND status != 'dismissed'")
       .get(id) as { title: string; content: string } | undefined
-    return row
-      ? { text: `${row.title}\n${row.content}`, title: row.title, contentHash: computeContentHash(row.content) }
-      : null
+    return row ? { text: `${row.title}\n${row.content}`, title: row.title, contentHash: computeContentHash(row.content) } : null
   }
 
   async testConnectivity(
@@ -390,70 +350,61 @@ export class EmbeddingService {
       : resolveEmbeddingEndpoint(config.endpoint)
 
     if (config.provider === 'off') {
-      return {
-        ok: false,
-        latencyMs: 0,
-        endpoint,
-        model,
-        message: 'Embedding provider is currently disabled (off).',
-      }
+      return { ok: false, latencyMs: 0, endpoint, model, message: 'Embedding provider is currently disabled (off).' }
     }
     if (!config.endpoint.trim() || !endpoint) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        endpoint,
-        model,
-        message: 'Embedding endpoint URL is required.',
-      }
+      return { ok: false, latencyMs: 0, endpoint, model, message: 'Embedding endpoint URL is required.' }
     }
     if (!model) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        endpoint,
-        model,
-        message: 'Embedding model name is required.',
-      }
+      return { ok: false, latencyMs: 0, endpoint, model, message: 'Embedding model name is required.' }
     }
 
-    const apiKey = resolveEmbeddingApiKey(config)
+    const res = await this.requestEmbeddings([{ text: CONNECTIVITY_PROBE_TEXT }], config, 'query', signal)
+    const latencyMs = Date.now() - startedAt
+    if (!res.ok) {
+      return { ok: false, latencyMs, endpoint: res.endpoint, model: res.model, message: res.error }
+    }
+    const dims = res.vectors[0]!.length
+    const hint = isGemini
+      ? `${usesGemini2TaskPrefixes(res.model) ? 'Gemini native + task prefix' : 'Gemini native'}, `
+      : ''
+    return {
+      ok: true,
+      latencyMs,
+      dims,
+      endpoint: res.endpoint,
+      model: res.model,
+      message: `Connected (${hint}${dims} dims in ${latencyMs}ms)`,
+    }
+  }
+
+  async embedItems(
+    items: readonly EmbedInputItem[],
+    config: Readonly<EmbeddingConfig>,
+    options: { readonly purpose?: EmbedPurpose; readonly signal?: AbortSignal } = {},
+  ): Promise<Float32Array[] | null> {
+    if (!this.isConfigured(config) || items.length === 0) return null
+    const res = await this.requestEmbeddings(items, config, options.purpose ?? 'document', options.signal)
+    return res.ok ? res.vectors : null
+  }
+
+  private async postJsonWithTimeout(
+    url: string,
+    headers: Record<string, string>,
+    body: unknown,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ readonly ok: true; readonly json: unknown } | { readonly ok: false; readonly error: string }> {
     const timeoutController = new AbortController()
-    const timer = setTimeout(
-      () => timeoutController.abort(new Error(`Timed out after ${config.timeoutMs}ms`)),
-      config.timeoutMs,
-    )
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, timeoutController.signal])
-      : timeoutController.signal
-
+    const timer = setTimeout(() => timeoutController.abort(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
     try {
-      const headers: Record<string, string> = { 'content-type': 'application/json' }
-      let payload: unknown
-      if (isGemini) {
-        if (apiKey.length > 0) headers['x-goog-api-key'] = apiKey
-        const sampleText = formatGeminiInputText(
-          { text: 'Magic Memory embedding connectivity check' },
-          'query',
-          model,
-        )
-        payload = {
-          model: `models/${model}`,
-          content: { parts: [{ text: sampleText }] },
-          taskType: 'RETRIEVAL_QUERY',
-        }
-      } else {
-        if (apiKey.length > 0) headers['authorization'] = `Bearer ${apiKey}`
-        payload = { model, input: ['Magic Memory embedding connectivity check'] }
-      }
-
-      const response = await this.fetchImpl(endpoint, {
+      const response = await this.fetchImpl(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
         signal: combinedSignal,
       })
-      const latencyMs = Date.now() - startedAt
       if (!response.ok) {
         let detail = ''
         try {
@@ -462,225 +413,86 @@ export class EmbeddingService {
         } catch {
           // Ignore body read error
         }
-        return {
-          ok: false,
-          latencyMs,
-          endpoint,
-          model,
-          message: `HTTP ${response.status} ${response.statusText ?? ''}${detail}`.trim(),
-        }
+        return { ok: false, error: `HTTP ${response.status} ${response.statusText ?? ''}${detail}`.trim() }
       }
-
-      if (isGemini) {
-        const json = (await response.json()) as { embedding?: { values?: unknown } }
-        const values = json.embedding?.values
-        if (!Array.isArray(values) || values.length === 0) {
-          return {
-            ok: false,
-            latencyMs,
-            endpoint,
-            model,
-            message: 'Response missing valid embedding.values array.',
-          }
-        }
-        const modeHint = usesGemini2TaskPrefixes(model) ? 'Gemini native + task prefix' : 'Gemini native'
-        return {
-          ok: true,
-          latencyMs,
-          dims: values.length,
-          endpoint,
-          model,
-          message: `Connected (${modeHint}, ${values.length} dims in ${latencyMs}ms)`,
-        }
-      }
-
-      const json = (await response.json()) as { data?: Array<{ embedding?: unknown }> }
-      const first = Array.isArray(json.data) ? json.data[0] : undefined
-      if (!first || !Array.isArray(first.embedding) || first.embedding.length === 0) {
-        return {
-          ok: false,
-          latencyMs,
-          endpoint,
-          model,
-          message: 'Response missing valid data[0].embedding array.',
-        }
-      }
-      return {
-        ok: true,
-        latencyMs,
-        dims: first.embedding.length,
-        endpoint,
-        model,
-        message: `Connected (${first.embedding.length} dims in ${latencyMs}ms)`,
-      }
+      return { ok: true, json: await response.json() }
     } catch (err: unknown) {
-      return {
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        endpoint,
-        model,
-        message: err instanceof Error ? err.message : String(err),
-      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
     } finally {
       clearTimeout(timer)
     }
   }
 
-  async embedTexts(
-    texts: readonly string[],
-    config: Readonly<EmbeddingConfig>,
-    signal?: AbortSignal,
-    purpose: EmbedPurpose = 'document',
-  ): Promise<Float32Array[] | null> {
-    return this.embedItems(
-      texts.map(text => ({ text })),
-      config,
-      { purpose, signal },
-    )
-  }
-
-  async embedItems(
-    items: readonly EmbedInputItem[],
-    config: Readonly<EmbeddingConfig>,
-    options: {
-      readonly purpose?: EmbedPurpose
-      readonly signal?: AbortSignal
-    } = {},
-  ): Promise<Float32Array[] | null> {
-    if (!this.isConfigured(config) || items.length === 0) return null
-    if (config.provider === 'gemini') {
-      return this.embedItemsGemini(items, config, options.purpose ?? 'document', options.signal)
-    }
-    return this.embedItemsOpenAi(items, config, options.signal)
-  }
-
-  private async embedItemsOpenAi(
-    items: readonly EmbedInputItem[],
-    config: Readonly<EmbeddingConfig>,
-    signal?: AbortSignal,
-  ): Promise<Float32Array[] | null> {
-    const url = resolveEmbeddingEndpoint(config.endpoint)
-    const apiKey = resolveEmbeddingApiKey(config)
-
-    const timeoutController = new AbortController()
-    const timer = setTimeout(() => timeoutController.abort(new Error('embedding request timed out')), config.timeoutMs)
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, timeoutController.signal])
-      : timeoutController.signal
-
-    try {
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-      }
-      if (apiKey.length > 0) {
-        headers['authorization'] = `Bearer ${apiKey}`
-      }
-      const response = await this.fetchImpl(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: config.model.trim(),
-          input: items.map(item => item.text),
-        }),
-        signal: combinedSignal,
-      })
-      if (!response.ok) {
-        return null
-      }
-      const json = (await response.json()) as {
-        data?: Array<{ index?: number; embedding?: unknown }>
-      }
-      if (!Array.isArray(json.data) || json.data.length !== items.length) {
-        return null
-      }
-
-      const ordered = [...json.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
-      return parseVectorList(ordered.map(item => item.embedding))
-    } catch {
-      return null
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
-  private async embedItemsGemini(
+  private async requestEmbeddings(
     items: readonly EmbedInputItem[],
     config: Readonly<EmbeddingConfig>,
     purpose: EmbedPurpose,
     signal?: AbortSignal,
-  ): Promise<Float32Array[] | null> {
-    const cleanModel = normalizeGeminiModelId(config.model)
+  ): Promise<EmbedRequestOutcome> {
+    const isGemini = config.provider === 'gemini'
     const isBatch = items.length > 1
-    const url = resolveGeminiEmbedEndpoint(config.endpoint, cleanModel, isBatch)
-    if (!url) return null
+    const model = isGemini ? normalizeGeminiModelId(config.model) : config.model.trim()
+    const endpoint = isGemini
+      ? resolveGeminiEmbedEndpoint(config.endpoint, model, isBatch)
+      : resolveEmbeddingEndpoint(config.endpoint)
+    if (!endpoint || !model) {
+      return { ok: false, error: 'Embedding provider is not configured.', endpoint, model }
+    }
+
     const apiKey = resolveEmbeddingApiKey(config)
-    const taskType = purpose === 'query' ? 'RETRIEVAL_QUERY' : 'RETRIEVAL_DOCUMENT'
-    const usePrefixes = usesGemini2TaskPrefixes(cleanModel)
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    let payload: unknown
 
-    const buildRequest = (item: EmbedInputItem) => {
-      const text = formatGeminiInputText(item, purpose, cleanModel)
-      const cleanTitle = item.title?.trim()
-      return {
-        model: `models/${cleanModel}`,
-        content: { parts: [{ text }] },
-        taskType,
-        ...(purpose === 'document' && !usePrefixes && cleanTitle && cleanTitle.length > 0
-          ? { title: cleanTitle }
-          : {}),
+    if (isGemini) {
+      if (apiKey) headers['x-goog-api-key'] = apiKey
+      const taskType = purpose === 'query' ? 'RETRIEVAL_QUERY' : 'RETRIEVAL_DOCUMENT'
+      const usePrefixes = usesGemini2TaskPrefixes(model)
+      const buildReq = (item: EmbedInputItem) => {
+        const cleanTitle = item.title?.trim()
+        return {
+          model: `models/${model}`,
+          content: { parts: [{ text: formatGeminiInputText(item, purpose, model) }] },
+          taskType,
+          ...(purpose === 'document' && !usePrefixes && cleanTitle ? { title: cleanTitle } : {}),
+        }
       }
+      payload = isBatch ? { requests: items.map(buildReq) } : buildReq(items[0]!)
+    } else {
+      if (apiKey) headers['authorization'] = `Bearer ${apiKey}`
+      payload = { model, input: items.map(item => item.text) }
     }
 
-    const timeoutController = new AbortController()
-    const timer = setTimeout(() => timeoutController.abort(new Error('embedding request timed out')), config.timeoutMs)
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, timeoutController.signal])
-      : timeoutController.signal
+    const http = await this.postJsonWithTimeout(endpoint, headers, payload, config.timeoutMs, signal)
+    if (!http.ok) return { ok: false, error: http.error, endpoint, model }
 
-    try {
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-      }
-      if (apiKey.length > 0) {
-        headers['x-goog-api-key'] = apiKey
-      }
-      const body = isBatch
-        ? { requests: items.map(buildRequest) }
-        : buildRequest(items[0]!)
-      const response = await this.fetchImpl(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: combinedSignal,
-      })
-      if (!response.ok) {
-        return null
-      }
-
+    let rawVectors: unknown[] | null = null
+    let missingMsg = 'Response missing valid data[0].embedding array.'
+    if (isGemini) {
       if (isBatch) {
-        const json = (await response.json()) as {
-          embeddings?: Array<{ values?: unknown }>
+        const json = http.json as { embeddings?: Array<{ values?: unknown }> }
+        missingMsg = 'Response missing valid embeddings array.'
+        if (Array.isArray(json.embeddings) && json.embeddings.length === items.length) {
+          rawVectors = json.embeddings.map(e => e.values)
         }
-        if (!Array.isArray(json.embeddings) || json.embeddings.length !== items.length) {
-          return null
-        }
-        return parseVectorList(json.embeddings.map(entry => entry.values))
+      } else {
+        const json = http.json as { embedding?: { values?: unknown } }
+        missingMsg = 'Response missing valid embedding.values array.'
+        if (json.embedding?.values !== undefined) rawVectors = [json.embedding.values]
       }
-
-      const json = (await response.json()) as {
-        embedding?: { values?: unknown }
+    } else {
+      const json = http.json as { data?: Array<{ index?: number; embedding?: unknown }> }
+      if (Array.isArray(json.data) && json.data.length === items.length) {
+        rawVectors = [...json.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)).map(e => e.embedding)
       }
-      return parseVectorList([json.embedding?.values])
-    } catch {
-      return null
-    } finally {
-      clearTimeout(timer)
     }
+
+    const vectors = rawVectors ? parseVectorList(rawVectors) : null
+    if (!vectors || vectors.length !== items.length) {
+      return { ok: false, error: missingMsg, endpoint, model }
+    }
+    return { ok: true, vectors, endpoint, model }
   }
 
-  /**
-   * Persist an embedding vector only if the target record's `content_hash` still
-   * matches `expectedHash`, preventing stale async responses from overwriting newer text.
-   */
   saveEmbeddingIfHashMatches(
     targetKind: EmbeddingTargetKind,
     targetId: number,
@@ -688,45 +500,43 @@ export class EmbeddingService {
     config: Readonly<EmbeddingConfig>,
     vector: Float32Array,
   ): boolean {
-    const modelKey = providerModelKey(config)
-    const blob = serializeVector(vector)
-    const now = Date.now()
-
-    return this.storage.transaction(() => {
-      if (targetKind === 'memory') {
-        const row = this.storage.db
-          .prepare('SELECT content_hash FROM memories WHERE id = ?')
-          .get(targetId) as { content_hash?: string } | undefined
-        if (!row || row.content_hash !== expectedHash) {
-          return false
-        }
-      }
-      this.storage.db
-        .prepare(
-          `INSERT INTO memory_embeddings (target_kind, target_id, provider_model, content_hash, dims, vector_blob, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(target_kind, target_id) DO UPDATE SET
-             provider_model = excluded.provider_model,
-             content_hash = excluded.content_hash,
-             dims = excluded.dims,
-             vector_blob = excluded.vector_blob,
-             updated_at = excluded.updated_at`,
-        )
-        .run(targetKind, targetId, modelKey, expectedHash, vector.length, blob, now)
-      return true
-    })
+    return this.storage.transaction(() =>
+      this.saveEmbeddingIfHashMatchesInTx(targetKind, targetId, expectedHash, config, vector, Date.now()),
+    )
   }
 
-  loadEmbeddingsForKind(
+  private saveEmbeddingIfHashMatchesInTx(
     targetKind: EmbeddingTargetKind,
+    targetId: number,
+    expectedHash: string,
     config: Readonly<EmbeddingConfig>,
-  ): Map<number, Float32Array> {
+    vector: Float32Array,
+    now: number,
+  ): boolean {
+    if (targetKind === 'memory') {
+      const row = this.storage.db
+        .prepare("SELECT content_hash FROM memories WHERE id = ? AND status = 'active'")
+        .get(targetId) as { content_hash?: string } | undefined
+      if (!row || row.content_hash !== expectedHash) return false
+    }
+    this.storage.db
+      .prepare(
+        `INSERT INTO memory_embeddings (target_kind, target_id, provider_model, content_hash, dims, vector_blob, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(target_kind, target_id) DO UPDATE SET
+           provider_model = excluded.provider_model, content_hash = excluded.content_hash,
+           dims = excluded.dims, vector_blob = excluded.vector_blob, updated_at = excluded.updated_at`,
+      )
+      .run(targetKind, targetId, providerModelKey(config), expectedHash, vector.length, serializeVector(vector), now)
+    return true
+  }
+
+  loadEmbeddingsForKind(targetKind: EmbeddingTargetKind, config: Readonly<EmbeddingConfig>): Map<number, Float32Array> {
     const result = new Map<number, Float32Array>()
     if (!this.isConfigured(config)) return result
-    const modelKey = providerModelKey(config)
     const rows = this.storage.db
       .prepare('SELECT target_id, vector_blob FROM memory_embeddings WHERE target_kind = ? AND provider_model = ?')
-      .all(targetKind, modelKey) as { target_id: number; vector_blob: Uint8Array }[]
+      .all(targetKind, providerModelKey(config)) as { target_id: number; vector_blob: Uint8Array }[]
     for (const row of rows) {
       if (row.vector_blob && row.vector_blob.byteLength >= 4) {
         result.set(row.target_id, deserializeVector(row.vector_blob))
@@ -735,21 +545,35 @@ export class EmbeddingService {
     return result
   }
 
-  countEmbeddedMemories(projectId?: string): number {
-    if (projectId) {
-      const row = this.storage.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM memory_embeddings e
-           JOIN memories m ON m.id = e.target_id
-           WHERE e.target_kind = 'memory' AND m.status = 'active' AND m.project_id = ?`,
-        )
-        .get(projectId) as { cnt: number }
-      return Number(row?.cnt ?? 0)
+  loadEmbeddingsByIds(targetKind: EmbeddingTargetKind, ids: readonly number[]): Map<number, StoredEmbeddingVector> {
+    const result = new Map<number, StoredEmbeddingVector>()
+    if (ids.length === 0) return result
+    const ph = ids.map(() => '?').join(', ')
+    const rows = this.storage.db
+      .prepare(`SELECT target_id, provider_model, vector_blob FROM memory_embeddings WHERE target_kind = ? AND target_id IN (${ph})`)
+      .all(targetKind, ...ids) as { target_id: number; provider_model: string; vector_blob: Uint8Array }[]
+    for (const row of rows) {
+      if (row.vector_blob && row.vector_blob.byteLength >= 4) {
+        result.set(row.target_id, { providerModel: row.provider_model, vector: deserializeVector(row.vector_blob) })
+      }
     }
-    const row = this.storage.db
-      .prepare("SELECT COUNT(*) AS cnt FROM memory_embeddings WHERE target_kind = 'memory'")
-      .get() as { cnt: number }
+    return result
+  }
+
+  countEmbeddedMemories(projectId?: string): number {
+    const row = (
+      projectId
+        ? this.storage.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM memory_embeddings e
+               JOIN memories m ON m.id = e.target_id
+               WHERE e.target_kind = 'memory' AND m.status = 'active' AND m.project_id = ?`,
+            )
+            .get(projectId)
+        : this.storage.db
+            .prepare("SELECT COUNT(*) AS cnt FROM memory_embeddings WHERE target_kind = 'memory'")
+            .get()
+    ) as { cnt: number } | undefined
     return Number(row?.cnt ?? 0)
   }
 }

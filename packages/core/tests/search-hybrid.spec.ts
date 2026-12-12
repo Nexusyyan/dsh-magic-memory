@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
 import { dispatchMagicMemoryAction } from '../src/engine/rpc-dispatcher.js'
-import { sanitizeAutoSearchPrompt } from '../src/prompt/builder.js'
+import {
+  renderBaselinePayload,
+  sanitizeAutoSearchPrompt,
+} from '../src/prompt/builder.js'
 import {
   ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
@@ -12,10 +15,22 @@ import {
   type FetchLike,
 } from '../src/search/embedding.js'
 import {
-  buildSafeFtsQuery,
+  DEFAULT_SEARCH_SOURCES,
+  calibrateVectorScore,
+  computeContinuousIdfScale,
+  computeNoisyOrScore,
+  computeTermIdf,
+  evaluateAutoSearchGate,
+} from '../src/search/unified-search.js'
+import {
   computeContentHash,
+  computeNearDuplicateSimilarity,
   containsSecretPattern,
+  extractCharNgrams,
   extractFtsQueryTerms,
+  extractLatinSubtokens,
+  queryLexicalOverlap,
+  setJaccard,
   tokenizeForSearch,
 } from '../src/search/tokenizer.js'
 
@@ -55,10 +70,36 @@ describe('CJK + Code Tokenizer & FTS5 query safety', () => {
     expect(tokens).toContain('pool')
   })
 
-  it('escapes FTS5 operators & punctuation safely without throwing syntax errors', () => {
-    const expr = buildSafeFtsQuery('foo:bar (baz) * -AND NOT OR "quoted" [a/b]')
-    expect(expr).toBeTruthy()
-    expect(expr).not.toContain(':*')
+  it('extracts safe FTS5 terms, latin subtokens, setJaccard, and precomputed n-gram overlap cleanly', () => {
+    const terms = extractFtsQueryTerms('foo:bar (baz) * -AND NOT OR "quoted" [a/b]')
+    expect(terms.length).toBeGreaterThan(0)
+    expect(terms).toContain('foo')
+    expect(terms).toContain('bar')
+    expect(terms).toContain('baz')
+    expect(terms).toContain('quoted')
+
+    expect(extractLatinSubtokens('useAuthToken_v2')).toEqual([
+      'useauthtoken_v2',
+      'use',
+      'auth',
+      'token',
+      'v2',
+    ])
+    expect(setJaccard(new Set(['a', 'b', 'c']), new Set(['b', 'c', 'd']))).toBeCloseTo(0.5, 5)
+    expect(
+      computeNearDuplicateSimilarity(
+        'Always bump package.json and Cargo.toml before tagging a release',
+        'Before tagging a release always bump Cargo.toml and package.json',
+      ),
+    ).toBeGreaterThanOrEqual(0.75)
+
+    const qGrams = extractCharNgrams('SQLite WAL checkpoint')
+    expect(
+      queryLexicalOverlap('SQLite WAL checkpoint', 'SQLite WAL checkpoint mode', qGrams),
+    ).toBeCloseTo(
+      queryLexicalOverlap('SQLite WAL checkpoint', 'SQLite WAL checkpoint mode'),
+      6,
+    )
   })
 
   it('filters conversational CJK/English stopwords and retains technical identifiers in long prompts', () => {
@@ -312,7 +353,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     expect(engine.embeddings.countEmbeddedMemories(pid)).toBe(1)
   })
 
-  it('enforces read-only workspace category sharing and blocks secret-containing sibling memories', async () => {
+  it('isolates single-project search from sibling projects and marks secret-containing memories non-shareable', async () => {
     const engine = createTestEngine()
     engine.upsertProject('repo-api', 'API Service', '/repo-api')
     engine.upsertProject('repo-web', 'Web App', '/repo-web')
@@ -340,23 +381,22 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     }).memory
     expect(secretMem.shareable).toBe(false)
 
-    const baseline = engine.getBaselineMemories('repo-web')
-    expect(baseline.workspaceMemories.map(m => m.id)).toEqual([sharedConstraint.id])
-    expect(baseline.workspaceMemories[0]?.workspaceLabel).toBe('API Service')
-
-    const search = await engine.search({
+    // Scoped search on repo-web stays strictly isolated (no dead 5-table workspace JOIN)
+    const scopedSearch = await engine.search({
       query: 'Tenant-Id header',
       projectId: 'repo-web',
       sources: ['memory'],
     })
-    expect(search.hits.some(h => h.id === sharedConstraint.id && h.workspaceLabel === 'API Service')).toBe(true)
+    expect(scopedSearch.hits.some(h => h.id === sharedConstraint.id)).toBe(false)
 
-    const secretSearch = await engine.search({
-      query: 'smoke tests token',
+    // Cross-project search via allProjects=true still finds repo-api constraints cleanly
+    const crossSearch = await engine.search({
+      query: 'Tenant-Id header',
       projectId: 'repo-web',
+      allProjects: true,
       sources: ['memory'],
     })
-    expect(secretSearch.hits.some(h => h.id === secretMem.id)).toBe(false)
+    expect(crossSearch.hits.some(h => h.id === sharedConstraint.id && h.projectName === 'API Service')).toBe(true)
   })
 
   it('suppresses context-visible memories by default and increments retrieval_count only when recordRetrieval=true', async () => {
@@ -669,7 +709,8 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     ).toBe('Legacy doc body')
   })
 
-  it('defaults to structured sources (memory/episode/note) and only searches raw session_highlights when explicitly requested', async () => {
+  it('defaults to memory + episode sources and only searches note or session_highlights when explicitly requested', async () => {
+    expect(DEFAULT_SEARCH_SOURCES).toEqual(['memory', 'episode'])
     const engine = createTestEngine()
     const pid = 'proj-default-sources'
     engine.upsertProject(pid, 'DefaultSources', '/default-sources')
@@ -704,7 +745,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       'agy',
     )
 
-    // 1. Default search (sources omitted) MUST exclude raw session_highlights
+    // 1. Default search (sources omitted) queries memory + episode, excluding note and session_highlights
     const defaultRes = await engine.search({
       query: 'relay gateway port 8080',
       projectId: pid,
@@ -713,8 +754,18 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     })
     expect(defaultRes.hits.some(h => h.source === 'memory' && h.id === mem.id)).toBe(true)
     expect(defaultRes.hits.some(h => h.source === 'episode' && h.id === ep.id)).toBe(true)
-    expect(defaultRes.hits.some(h => h.source === 'note' && h.id === note.id)).toBe(true)
+    expect(defaultRes.hits.some(h => h.source === 'note')).toBe(false)
     expect(defaultRes.hits.some(h => h.source === 'session')).toBe(false)
+
+    // 1b. Explicit sources: ['note'] recalls matching note cleanly
+    const noteOnlyRes = await engine.search({
+      query: 'relay gateway port 8080',
+      projectId: pid,
+      sessionId: 'sess-current',
+      sources: ['note'],
+      limit: 10,
+    })
+    expect(noteOnlyRes.hits.some(h => h.source === 'note' && h.id === note.id)).toBe(true)
 
     // 2. Explicit sources: ['session'] recalls verbatim session_highlights
     const sessionOnlyRes = await engine.search({
@@ -924,7 +975,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     expect(visibleRes.hits.some(h => h.source === 'memory' && h.id === priorMem.id)).toBe(true)
   })
 
-  it('sanitizes local download paths, UI mentions, shell prompts, and long dumps for Auto-Search', () => {
+  it('sanitizes attachment/temp/Downloads paths, UI mentions, shell prompts, and pure JSON dumps while preserving Desktop source paths', () => {
     expect(sanitizeAutoSearchPrompt('/Users/demo/Downloads/proxy-2026-12-08-130836.db')).toBe('')
     expect(
       sanitizeAutoSearchPrompt(
@@ -938,9 +989,27 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     ).toBe('Memory Usage Audit Why is AppShell memory footprint high?')
     expect(
       sanitizeAutoSearchPrompt(
-        'user@HOST-01 ~ python C:\\Users\\Admin\\.gemini\\antigravity\\brain\\abc\\scratch\\trace.py burst',
+        'user@HOST-01 ~ python C:\\Users\\Admin\\AppData\\Local\\Temp\\trace.py burst',
       ),
     ).toBe('python burst')
+    // Desktop source code paths MUST NEVER be stripped (user codebases live in ~/Desktop/dev/...)
+    expect(
+      sanitizeAutoSearchPrompt('Fix null check in /Users/demo/Desktop/dev/app/src/main.ts'),
+    ).toBe('Fix null check in /Users/demo/Desktop/dev/app/src/main.ts')
+    expect(
+      sanitizeAutoSearchPrompt('Inspect ~/Desktop/dev/magic-memory/packages/core/src/search/unified-search.ts'),
+    ).toContain('~/Desktop/dev/magic-memory/packages/core/src/search/unified-search.ts')
+    // Attachments (.png/.zip/.log) and /tmp/ paths ARE stripped
+    expect(
+      sanitizeAutoSearchPrompt('See /Users/demo/Desktop/dev/app/shot.png and /tmp/run.txt why did auth fail?'),
+    ).toBe('See and why did auth fail?')
+    expect(sanitizeAutoSearchPrompt('/private/tmp/bundle.zip')).toBe('')
+    // Pure JSON / structured dumps are skipped, while real questions pasting a JSON snippet or diff stay intact
+    expect(sanitizeAutoSearchPrompt('{"timeout": 5000, "retries": [1, 2, 3]}')).toBe('')
+    expect(sanitizeAutoSearchPrompt('[{"id": 1, "ok": true}, {"id": 2, "ok": false}]')).toBe('')
+    expect(
+      sanitizeAutoSearchPrompt('Why does {"timeout": 5000} fail in /Users/demo/Desktop/dev/app/src/main.ts?'),
+    ).toBe('Why does {"timeout": 5000} fail in /Users/demo/Desktop/dev/app/src/main.ts?')
     // Non-home domain paths (e.g., D:\MediaLab\...) are preserved for domain recall
     expect(
       sanitizeAutoSearchPrompt('Render D:\\MediaLab\\RenderEngine\\scenes\\project.blend with Blender'),
@@ -1584,5 +1653,301 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       expect(val.hits.some(h => h.source === 'memory' && h.id === weakMem.id)).toBe(false)
       expect(val.hits.filter(h => h.source === 'episode' && h.sessionId === 'sess-rpc')).toHaveLength(1)
     }
+  })
+
+  it('satisfies strict Noisy-OR monotonicity across the full (v, t) grid and smooth small-corpus calibration', () => {
+    const grid: number[] = []
+    for (let i = 0; i <= 20; i++) grid.push(i / 20)
+
+    for (const boost of [0, 0.5, 0.7, 1.0]) {
+      for (const v of grid) {
+        let prev = -1
+        for (const t of grid) {
+          const score = computeNoisyOrScore(t, v, boost)
+          expect(score).toBeGreaterThanOrEqual(prev - 1e-12)
+          expect(score).toBeGreaterThanOrEqual(0)
+          expect(score).toBeLessThanOrEqual(1)
+          prev = score
+        }
+      }
+      for (const t of grid) {
+        let prev = -1
+        for (const v of grid) {
+          const score = computeNoisyOrScore(t, v, boost)
+          expect(score).toBeGreaterThanOrEqual(prev - 1e-12)
+          prev = score
+        }
+      }
+    }
+
+    // Key analytical operating points: strong cross-lingual passes cleanly, weak anisotropic stays silent
+    expect(computeNoisyOrScore(0, 0.70, 0.70)).toBeCloseTo(0.665, 4)
+    expect(computeNoisyOrScore(0, 0.70, 0.70)).toBeGreaterThanOrEqual(0.50)
+    expect(computeNoisyOrScore(0, 0.18, 0.70)).toBeCloseTo(0.223, 4)
+    expect(computeNoisyOrScore(0, 0.18, 0.70)).toBeLessThan(0.40)
+
+    // Smooth small-corpus vector calibration eliminates the 0.219 -> 0.220 jump
+    const smallCal = { floor: 0.22, span: 0.78 }
+    expect(calibrateVectorScore(0.219, smallCal)).toBe(0)
+    expect(calibrateVectorScore(0.220, smallCal)).toBe(0)
+    expect(calibrateVectorScore(0.221, smallCal)).toBeLessThan(0.01)
+    expect(calibrateVectorScore(1.0, smallCal)).toBeCloseTo(1.0, 6)
+  })
+
+  it('applies continuous within-project IDF smoothly in both offline and online modes and separates Auto-Search gate', async () => {
+    // Unit-level monotonicity of continuous IDF
+    const idfRare = computeTermIdf(1, 50)
+    const idfMid = computeTermIdf(10, 50)
+    const idfUbiq = computeTermIdf(30, 50)
+    expect(idfRare).toBeGreaterThan(idfMid)
+    expect(idfMid).toBeGreaterThan(idfUbiq)
+    expect(computeContinuousIdfScale([idfRare])).toBeGreaterThan(0.8)
+    expect(computeContinuousIdfScale([idfUbiq, idfUbiq])).toBeLessThan(0.30)
+
+    // Offline end-to-end: ubiquitous Mac/Windows tokens decay smoothly while rare DXGI/SQLITE_BUSY stay high
+    const engine = createTestEngine()
+    const pid = 'proj-offline-idf'
+    engine.upsertProject(pid, 'OfflineIdf', '/offline-idf')
+
+    for (let i = 0; i < 6; i++) {
+      engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: `Cross-platform note ${i}: Mac and Windows tray build uses Cargo release profiles.`,
+        importance: 75,
+      })
+    }
+    const rareDxgi = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Windows DXGI cursor plane polling prevents SQLITE_BUSY contention during frame capture.',
+      importance: 75,
+    }).memory
+    const ubiqOnly = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Mac and Windows installer packaging signs Mac and Windows binaries cleanly.',
+      importance: 75,
+    }).memory
+
+    const ubiqSearch = await engine.search({
+      query: 'Mac Windows',
+      projectId: pid,
+      sources: ['memory'],
+      limit: 10,
+    })
+    expect(ubiqSearch.usedVectorSearch).toBe(false)
+    const ubiqHit = ubiqSearch.hits.find(h => h.id === ubiqOnly.id)!
+    expect(ubiqHit).toBeDefined()
+    expect(ubiqHit.score).toBeLessThan(0.35)
+
+    const rareSearch = await engine.search({
+      query: 'DXGI SQLITE_BUSY',
+      projectId: pid,
+      sources: ['memory'],
+      limit: 10,
+    })
+    expect(rareSearch.hits[0]?.id).toBe(rareDxgi.id)
+    expect(rareSearch.hits[0]!.score).toBeGreaterThan(ubiqHit.score + 0.30)
+
+    // evaluateAutoSearchGate separates recall from threshold, session throttling, maxHints, and rerank hook
+    const gatedSilent = evaluateAutoSearchGate(ubiqSearch.hits, { scoreThreshold: 0.50, maxHints: 2 })
+    expect(gatedSilent.shouldInject).toBe(false)
+    expect(gatedSilent.qualifiedHits).toHaveLength(0)
+
+    const gatedPass = evaluateAutoSearchGate(rareSearch.hits, {
+      scoreThreshold: 0.50,
+      maxHints: 1,
+      rerank: list => [...list].reverse(),
+    })
+    expect(gatedPass.shouldInject).toBe(true)
+    expect(gatedPass.qualifiedHits).toHaveLength(1)
+  })
+
+  it('prevents drainVectorJobs concurrency race from deleting newly queued jobs after concurrent edit or archive', async () => {
+    let onFirstEmbedInFlight: (() => void) | null = null
+    let failFireAndForgetCall = false
+    let callCount = 0
+    const mockFetch: FetchLike = async (_url, init) => {
+      callCount += 1
+      if (callCount === 1 && onFirstEmbedInFlight) {
+        failFireAndForgetCall = true
+        onFirstEmbedInFlight()
+      } else if (failFireAndForgetCall) {
+        // Simulate fire-and-forget embed failing transiently so the newer v2 job stays queued in outbox
+        failFireAndForgetCall = false
+        return {
+          ok: false,
+          status: 503,
+          statusText: 'Transient Busy',
+          json: async () => ({}),
+          text: async () => 'busy',
+        }
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const data = body.input.map((text, index) => {
+        const vec = text.toLowerCase().includes('version-two') ? [0, 1, 0] : [1, 0, 0]
+        return { index, embedding: vec }
+      })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data }),
+        text: async () => JSON.stringify({ data }),
+      }
+    }
+
+    const engine = createTestEngine(
+      {
+        embedding: {
+          provider: 'openai-compatible',
+          endpoint: 'https://mock.embed/v1/embeddings',
+          apiKey: 'test-key',
+          model: 'mock-race-3d',
+          timeoutMs: 3000,
+        },
+      },
+      mockFetch,
+    )
+
+    const pid = 'proj-race'
+    engine.upsertProject(pid, 'RaceProj', '/race')
+    await engine.updateSettings({ embedding: { provider: 'off' } })
+    const mem = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Version-one architecture notes before concurrent update.',
+      importance: 80,
+    }).memory
+    await engine.updateSettings({
+      embedding: {
+        provider: 'openai-compatible',
+        endpoint: 'https://mock.embed/v1/embeddings',
+        apiKey: 'test-key',
+        model: 'mock-race-3d',
+      },
+    })
+    expect(engine.embeddings.countPendingVectorJobs()).toBe(1)
+
+    // Mutate memory content while the first drain's HTTP request is in flight!
+    onFirstEmbedInFlight = () => {
+      engine.updateMemory({
+        id: mem.id,
+        projectId: pid,
+        content: 'Version-two architecture notes after concurrent update.',
+      })
+    }
+
+    const firstDrain = await engine.drainVectorJobs()
+    await engine.flushPendingEmbeddings()
+    expect(firstDrain.processed).toBe(1)
+    expect(firstDrain.succeeded).toBe(0)
+    // Newer hash_v2 job MUST survive in vector_index_jobs and stale vector v1 MUST NOT be stored!
+    expect(engine.embeddings.countPendingVectorJobs()).toBe(1)
+    expect(engine.embeddings.countEmbeddedMemories(pid)).toBe(0)
+
+    // Second drain indexes version-two cleanly
+    onFirstEmbedInFlight = null
+    const secondDrain = await engine.drainVectorJobs()
+    expect(secondDrain.succeeded).toBe(1)
+    expect(engine.embeddings.countPendingVectorJobs()).toBe(0)
+    expect(engine.embeddings.countEmbeddedMemories(pid)).toBe(1)
+
+    const stored = engine.embeddings.loadEmbeddingsByIds('memory', [mem.id]).get(mem.id)
+    expect(stored?.vector[1]).toBeCloseTo(1.0, 5)
+
+    // Also verify concurrent archive (op='delete' with SAME content_hash) during upsert flight is never lost
+    await engine.updateSettings({ embedding: { provider: 'off' } })
+    const mem2 = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Memory archived mid-flight during vector drain.',
+      importance: 80,
+    }).memory
+    await engine.updateSettings({
+      embedding: {
+        provider: 'openai-compatible',
+        endpoint: 'https://mock.embed/v1/embeddings',
+        apiKey: 'test-key',
+        model: 'mock-race-3d',
+      },
+    })
+    callCount = 0
+    onFirstEmbedInFlight = () => {
+      engine.archiveMemory(mem2.id, pid, 'archived while embedding in flight')
+      failFireAndForgetCall = false
+    }
+    const archiveRaceDrain = await engine.drainVectorJobs()
+    expect(archiveRaceDrain.succeeded).toBe(0)
+    expect(engine.embeddings.countPendingVectorJobs()).toBe(1)
+    const cleanupDrain = await engine.drainVectorJobs()
+    expect(cleanupDrain.deleted).toBe(1)
+    expect(engine.embeddings.countPendingVectorJobs()).toBe(0)
+    expect(engine.embeddings.loadEmbeddingsByIds('memory', [mem2.id]).size).toBe(0)
+  })
+
+  it('preserves CONSTRAINTS and ARCHITECTURE baseline floor quotas even under tight token budgets', () => {
+    const engine = createTestEngine()
+    const pid = 'proj-tight-budget'
+    engine.upsertProject(pid, 'TightBudget', '/tight')
+
+    for (let i = 0; i < 7; i++) {
+      engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: `Project rule #${i}: ${'verbose coding standard guideline detail '.repeat(6)}`,
+        importance: 95 - i,
+      })
+    }
+    const c1 = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Constraint 1: zero native C++ addons allowed.',
+      importance: 88,
+    }).memory
+    const c2 = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Constraint 2: pure 7-bit ASCII across all TS files.',
+      importance: 86,
+    }).memory
+    const c3 = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Constraint 3: never touch production DB in tests.',
+      importance: 84,
+    }).memory
+    const a1 = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Architecture 1: SQLite WAL + FTS5 hybrid search core.',
+      importance: 92,
+    }).memory
+    const a2 = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Architecture 2: loopback Bearer RPC daemon bridge.',
+      importance: 88,
+    }).memory
+
+    // Tight budget (220 tokens): big enough for floor items + 1-2 rules, NOT all 7 verbose rules!
+    const rendered = renderBaselinePayload({
+      displayName: 'TightBudget',
+      userProfile: [],
+      projectMemories: engine.getBaselineMemories(pid).projectMemories,
+      workspaceMemories: [],
+      activeNotes: [],
+      userProfileBudgetTokens: 200,
+      baselineBudgetTokens: 220,
+    })
+    expect(rendered).not.toBeNull()
+    for (const floorMem of [c1, c2, c3, a1, a2]) {
+      expect(rendered!.includedIds).toContain(floorMem.id)
+    }
+    // Canonical BASELINE_CATEGORY_ORDER is preserved in rendered text
+    const constraintsIdx = rendered!.text.indexOf('### CONSTRAINTS')
+    const archIdx = rendered!.text.indexOf('### ARCHITECTURE')
+    expect(constraintsIdx).toBeGreaterThan(-1)
+    expect(archIdx).toBeGreaterThan(constraintsIdx)
   })
 })

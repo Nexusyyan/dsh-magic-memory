@@ -1,10 +1,9 @@
 /**
- * Unified hybrid search across project memories, workspace shared memories,
- * global user profile, extracted session episodes (with status weighting),
- * notes, and opt-in session highlights (`sources: ['session']`).
+ * Unified hybrid search across project memories, global user profile, session episodes,
+ * opt-in notes, and opt-in session highlights.
  *
- * Offline default: CJK-aware SQLite FTS5 BM25 + character n-gram overlap + recency/importance.
- * Optional enhancement: OpenAI-compatible vector cosine similarity fused with FTS5.
+ * Strictly monotonic Noisy-OR fusion + continuous within-project IDF specificity scaling
+ * + adaptive p50/IQR anisotropy calibration (offline mode simply sets v = 0).
  */
 
 import type { ResolvedConfig } from '../config.js'
@@ -15,7 +14,6 @@ import {
   type HarnessId,
   type MemoryCategory,
   type MemoryScope,
-  type ProjectMemoryCategory,
   type SearchSource,
   type UnifiedSearchHit,
   type UnifiedSearchRequest,
@@ -25,11 +23,13 @@ import {
 import type { MemoryDatabase } from '../storage/database.js'
 import {
   cosineSimilarity,
-  deserializeVector,
   providerModelKey,
   type EmbeddingService,
+  type StoredEmbeddingVector,
 } from './embedding.js'
 import {
+  CJK_CHAR_RE,
+  extractCharNgrams,
   extractFtsQueryTerms,
   ngramJaccardSimilarity,
   normalizeForHash,
@@ -37,37 +37,79 @@ import {
   tokenizeForSearch,
 } from './tokenizer.js'
 
-export const DEFAULT_SEARCH_SOURCES: readonly SearchSource[] = ['memory', 'episode', 'note']
+export const DEFAULT_SEARCH_SOURCES: readonly SearchSource[] = ['memory', 'episode']
+
 const MIN_ADAPTIVE_VECTOR_CORPUS = 8
 const STATIC_VECTOR_FLOOR = 0.22
-const CJK_CHAR_RE = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/
+const MIN_VECTOR_CANDIDATE_SCORE = 0.12
 const MIN_PROJECT_DOCS_FOR_IDF = 5
-const UBIQUITOUS_TERM_DF_RATIO = 0.30
+const IDF_SPECIFICITY_POWER = 1.5
 const BASELINE_NEAR_DUP_COSINE_THRESHOLD = 0.88
 const EPISODE_TITLE_DEDUP_JACCARD = 0.72
 const EPISODE_CONSECUTIVE_WINDOW_MS = 24 * 3_600_000
 
-interface VectorCalibration {
+export interface VectorCalibration {
   readonly floor: number
   readonly span: number
-  readonly adaptive: boolean
 }
 
-interface QuerySignalProfile {
-  readonly hasCjk: boolean
-  readonly isSparseLatinCjk: boolean
-  readonly cjkTerms: readonly string[]
-  readonly ubiquitousTerms: ReadonlySet<string>
-  readonly specificTerms: readonly string[]
+export interface AutoSearchGateOptions {
+  readonly scoreThreshold: number
+  readonly maxHints?: number
+  readonly maxEpisodesPerSession?: number
+  readonly rerank?: (hits: readonly UnifiedSearchHit[]) => readonly UnifiedSearchHit[]
 }
 
-interface StoredVectorEntry {
-  readonly providerModel: string
-  readonly vector: Float32Array
+export interface AutoSearchGateDecision {
+  readonly shouldInject: boolean
+  readonly qualifiedHits: readonly UnifiedSearchHit[]
+  readonly topScore: number
 }
 
-interface BaselineEmbeddingEntry extends StoredVectorEntry {
+interface QueryIdfProfile {
+  readonly termIdfs: ReadonlyMap<string, number>
+  readonly totalIdfSum: number
+  readonly minTermPower: number
+}
+
+interface SourceVectorScores {
+  readonly rawById: Map<number, number>
+  readonly calById: Map<number, number>
+  readonly candidateIds: number[]
+}
+
+interface SearchContext {
+  readonly req: UnifiedSearchRequest
+  readonly now: number
+  readonly hasQuery: boolean
+  readonly searchAllProjects: boolean
+  readonly projectNames: ReadonlyMap<string, string> | null
+  readonly queryTermCount: number
+  readonly normalizedQueryTerms: readonly string[]
+  readonly ftsExpr: string | null
+  readonly queryNgrams: ReadonlySet<string>
+  readonly idfProfile: QueryIdfProfile | null
+  readonly categoryFilter: ReadonlySet<MemoryCategory> | null
+  readonly fromMs: number | null
+  readonly toMs: number | null
+  readonly injectedMemoryIds: ReadonlySet<number>
+  readonly excludeKeySet: ReadonlySet<string>
+  readonly activeEmbeddingModelKey: string | null
+}
+
+interface CandidateScoreInput {
   readonly id: number
+  readonly text: string
+  readonly searchTokens?: string
+  readonly defaultEmptyLex: number
+  readonly bm25ById: ReadonlyMap<number, number>
+  readonly vectors: SourceVectorScores | null
+  readonly importance: number
+  readonly recencyTs: number
+  readonly scoreMultiplier?: number
+  readonly scoreBonus?: number
+  readonly sessionId?: string | null
+  readonly createdAt: number
 }
 
 const EPISODE_STATUS_WEIGHT: Readonly<Record<EpisodeStatus, number>> = {
@@ -78,188 +120,98 @@ const EPISODE_STATUS_WEIGHT: Readonly<Record<EpisodeStatus, number>> = {
 }
 
 export function episodeStatusWeight(status: string | undefined): number {
-  if (!status) return 1.0
-  return EPISODE_STATUS_WEIGHT[status as EpisodeStatus] ?? 0.8
+  return !status ? 1.0 : (EPISODE_STATUS_WEIGHT[status as EpisodeStatus] ?? 0.8)
 }
 
 export function parseDateBound(raw: string | undefined, endOfDay: boolean): number | null {
-  if (!raw || raw.trim().length === 0) return null
-  const trimmed = raw.trim()
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const suffix = endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'
-    const ms = Date.parse(trimmed + suffix)
-    return Number.isFinite(ms) ? ms : null
-  }
-  const ms = Date.parse(trimmed)
+  const trimmed = raw?.trim()
+  if (!trimmed) return null
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
+    : trimmed
+  const ms = Date.parse(iso)
   return Number.isFinite(ms) ? ms : null
 }
 
-function normalizeBm25(rawRank: number, queryTermCount = 1): number {
-  // SQLite FTS5 bm25() yields negative scores where more negative = stronger match.
-  // Scale damping with OR-query width so 1-2 incidental matches in a long prompt do not saturate.
-  const magnitude = rawRank < 0 ? -rawRank : 0
-  const damping = 3.5 + 0.65 * Math.max(0, queryTermCount - 1)
-  return magnitude / (magnitude + damping)
+/** Continuous within-project IDF in [0, 1]: clamp(ln((N+1)/(df+0.5))/ln(N+1), 0, 1). */
+export function computeTermIdf(df: number, totalDocs: number): number {
+  if (totalDocs <= 0) return 1
+  const denom = Math.log(totalDocs + 1)
+  if (denom <= 0) return 1
+  return Math.max(0, Math.min(1, Math.log((totalDocs + 1) / (Math.max(0, df) + 0.5)) / denom))
 }
 
-function computeVectorCalibration(
-  queryVector: Float32Array,
-  embeddingMaps: readonly ReadonlyMap<number, Float32Array>[],
-): VectorCalibration {
-  const sims: number[] = []
-  for (const map of embeddingMaps) {
-    for (const vec of map.values()) {
-      sims.push(cosineSimilarity(queryVector, vec))
-    }
+/** Strictly monotonic Noisy-OR aggregation of per-term specificity evidence in [0, 1]. */
+export function computeContinuousIdfScale(matchedIdfs: readonly number[], fallbackScale = 1): number {
+  if (matchedIdfs.length === 0) return Math.max(0, Math.min(1, fallbackScale))
+  let complement = 1
+  for (const rawIdf of matchedIdfs) {
+    const clamped = Math.max(0, Math.min(1, rawIdf))
+    complement *= 1 - Math.pow(clamped, IDF_SPECIFICITY_POWER)
   }
-  if (sims.length < MIN_ADAPTIVE_VECTOR_CORPUS) {
-    return { floor: STATIC_VECTOR_FLOOR, span: 1, adaptive: false }
-  }
-  sims.sort((a, b) => a - b)
-  const p50 = sims[Math.min(sims.length - 1, Math.floor(sims.length * 0.5))]!
-  const p75 = sims[Math.min(sims.length - 1, Math.floor(sims.length * 0.75))]!
-  const iqr = Math.max(0.03, p75 - p50)
-  // Anisotropic models (e.g. Gemini embeddings) often place unrelated pairs around 0.45-0.58;
-  // anchoring the floor to corpus p50 + max(0.06, IQR) and scaling span by corpus IQR adapts
-  // automatically to both narrow-cone and wide-cone embedding spaces without model hardcoding.
-  const floor = Math.max(0.28, p50 + Math.max(0.06, iqr))
-  const span = Math.max(0.16, Math.min(0.24, 5 * iqr))
-  return { floor, span, adaptive: true }
+  return Math.max(0, Math.min(1, 1 - complement))
 }
 
-function calibrateVectorScore(rawSim: number, calibration: VectorCalibration): number {
-  if (!calibration.adaptive) {
-    return rawSim >= calibration.floor ? rawSim : 0
-  }
-  if (rawSim <= calibration.floor) return 0
+/** Single strictly monotonic Noisy-OR fusion formula (offline supplies v = 0). */
+export function computeNoisyOrScore(textScore: number, calibratedVectorScore: number, boost: number): number {
+  const t = Math.max(0, Math.min(1, textScore))
+  const v = Math.max(0, Math.min(1, calibratedVectorScore))
+  const b = Math.max(0, Math.min(1, boost))
+  const rel = 1 - (1 - 0.85 * v) * (1 - 0.80 * t)
+  return Math.min(1, rel + 0.10 * b)
+}
+
+/** Smooth continuous calibration mapping raw cosine similarity into [0, 1] with zero cliffs. */
+export function calibrateVectorScore(rawSim: number, calibration: VectorCalibration): number {
+  if (rawSim <= calibration.floor || calibration.span <= 0) return 0
   return Math.min(1, (rawSim - calibration.floor) / calibration.span)
 }
 
+function buildVectorCalibration(allRawSims: readonly number[]): VectorCalibration {
+  if (allRawSims.length < MIN_ADAPTIVE_VECTOR_CORPUS) {
+    return { floor: STATIC_VECTOR_FLOOR, span: 1 - STATIC_VECTOR_FLOOR }
+  }
+  const sorted = [...allRawSims].sort((a, b) => a - b)
+  const p50 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.5))]!
+  const p75 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.75))]!
+  const iqr = Math.max(0.03, p75 - p50)
+  return {
+    floor: Math.max(0.28, p50 + Math.max(0.06, iqr)),
+    span: Math.max(0.16, Math.min(0.24, 5 * iqr)),
+  }
+}
+
+function normalizeBm25(rawRank: number, queryTermCount = 1): number {
+  const magnitude = rawRank < 0 ? -rawRank : 0
+  return magnitude / (magnitude + 2.0 + 0.35 * Math.max(0, queryTermCount - 1))
+}
+
 function normalizeQueryTermForMatch(term: string): string {
-  if (CJK_CHAR_RE.test(term)) return term
-  return term.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
+  return CJK_CHAR_RE.test(term) ? term : term.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
 }
 
-function isLowIdfLexicalOnlyMatch(
-  profile: QuerySignalProfile,
-  bm25Score: number,
-  lexicalScore: number,
-  searchTokens: string | undefined,
-  fallbackText: string,
-): boolean {
-  if (bm25Score === 0 && lexicalScore < 0.05) return false
-  if (!profile.isSparseLatinCjk && profile.ubiquitousTerms.size === 0) return false
-
-  const rawTokens = searchTokens && searchTokens.length > 0 ? searchTokens : tokenizeForSearch(fallbackText)
-  const tokenSet = new Set(rawTokens.split(/\s+/).filter(Boolean))
-
-  if (profile.isSparseLatinCjk) {
-    if (profile.cjkTerms.length === 0) return true
-    let matchedCjk = false
-    for (const term of profile.cjkTerms) {
-      if (tokenSet.has(term)) {
-        matchedCjk = true
-        break
-      }
-    }
-    if (!matchedCjk) return true
-  }
-
-  if (profile.ubiquitousTerms.size > 0) {
-    let matchedSpecific = false
-    for (const term of profile.specificTerms) {
-      if (tokenSet.has(term)) {
-        matchedSpecific = true
-        break
-      }
-    }
-    if (!matchedSpecific) {
-      if (bm25Score > 0) return true
-      for (const term of profile.ubiquitousTerms) {
-        if (tokenSet.has(term)) return true
-      }
-    }
-  }
-
-  return false
+function computeBoost(importance: number, updatedAt: number, now: number): number {
+  const impNorm = Math.max(0, Math.min(1, importance / 100))
+  const recency = 1 / (1 + Math.max(0, (now - updatedAt) / 86_400_000) / 45)
+  return 0.65 * impNorm + 0.35 * recency
 }
 
-function computeHybridScore(
-  bm25Score: number,
-  lexicalScore: number,
-  calibratedVectorScore: number | null,
-  boost: number,
-  options?: {
-    readonly rawVectorScore?: number | null
-    readonly lowIdfLexicalOnly?: boolean
-  },
-): number {
-  if (calibratedVectorScore !== null) {
-    const rawVectorScore = options?.rawVectorScore ?? null
-
-    // Cross-lingual / zero-lexical strong semantic match rebalance:
-    // Shift fusion heavily toward calibrated vector similarity when lexical overlap
-    // is near zero (e.g. CJK query against English repository memory), while keeping
-    // weak anisotropic noise suppressed.
-    const isZeroLexical = bm25Score === 0 && lexicalScore < 0.05
-    const isStrongSemantic =
-      calibratedVectorScore >= 0.45
-      || (rawVectorScore !== null && rawVectorScore >= 0.68 && calibratedVectorScore >= 0.25)
-    if (isZeroLexical && isStrongSemantic) {
-      const textScore = 0.70 * bm25Score + 0.30 * lexicalScore
-      return Math.min(1, 0.85 * calibratedVectorScore + 0.15 * textScore + 0.12 * boost)
-    }
-
-    // Low-IDF / sparse-Latin lexical collision dampening:
-    // Prevent ubiquitous project tokens (>30% project DF) or 1-2 platform Latin tokens
-    // alongside CJK text from letting weak-vector collisions outrank stronger semantic hits.
-    if (options?.lowIdfLexicalOnly === true) {
-      const vectorGate = 0.15 + 0.25 * calibratedVectorScore
-      const dampenedBm25 = bm25Score * vectorGate
-      const dampenedLex = lexicalScore * vectorGate
-      return Math.min(
-        1,
-        0.85 * calibratedVectorScore + 0.12 * dampenedBm25 + 0.06 * dampenedLex + 0.10 * boost,
-      )
-    }
-
-    const primary = Math.max(bm25Score, calibratedVectorScore)
-    const agreement = Math.min(bm25Score, calibratedVectorScore)
-    return 0.50 * primary + 0.28 * agreement + 0.12 * lexicalScore + 0.10 * boost
-  }
-  return 0.60 * bm25Score + 0.25 * lexicalScore + 0.15 * boost
+function isHiddenSameSession(req: UnifiedSearchRequest, hitSessionId: string | null | undefined, createdAt: number): boolean {
+  if (req.includeVisible === true || !req.sessionId || hitSessionId !== req.sessionId) return false
+  return req.sessionVisibleSinceMs === undefined || createdAt >= req.sessionVisibleSinceMs
 }
 
-function applySameSessionBeforeVisiblePenalty(
-  score: number,
-  req: UnifiedSearchRequest,
-  hitSessionId: string | null | undefined,
-  createdAt: number,
-): number {
-  const penalty = req.sameSessionBeforeVisiblePenalty
-  if (
-    typeof penalty !== 'number'
-    || !Number.isFinite(penalty)
-    || penalty <= 0
-    || !req.sessionId
-    || req.sessionVisibleSinceMs === undefined
-  ) {
-    return score
-  }
-  if (hitSessionId === req.sessionId && createdAt < req.sessionVisibleSinceMs) {
-    return Math.max(0, score - penalty)
+function applySameSessionPenalty(score: number, req: UnifiedSearchRequest, hitSessionId: string | null | undefined, createdAt: number): number {
+  const p = req.sameSessionBeforeVisiblePenalty
+  if (typeof p === 'number' && Number.isFinite(p) && p > 0 && req.sessionId && req.sessionVisibleSinceMs !== undefined) {
+    if (hitSessionId === req.sessionId && createdAt < req.sessionVisibleSinceMs) return Math.max(0, score - p)
   }
   return score
 }
 
-function applyEpisodeSessionThrottle(
-  rankedHits: readonly UnifiedSearchHit[],
-  maxEpisodesPerSession: number,
-): UnifiedSearchHit[] {
+function applyEpisodeSessionThrottle(rankedHits: readonly UnifiedSearchHit[], maxEpisodesPerSession: number): UnifiedSearchHit[] {
   const maxPerSession = Math.floor(maxEpisodesPerSession)
-  if (!Number.isFinite(maxPerSession) || maxPerSession <= 0) {
-    return [...rankedHits]
-  }
+  if (!Number.isFinite(maxPerSession) || maxPerSession <= 0) return [...rankedHits]
   const out: UnifiedSearchHit[] = []
   const countBySession = new Map<string, number>()
   const keptEpisodes: UnifiedSearchHit[] = []
@@ -269,71 +221,39 @@ function applyEpisodeSessionThrottle(
       out.push(hit)
       continue
     }
-
     const sessKey = hit.sessionId?.trim() ?? ''
-    if (sessKey.length > 0) {
-      const current = countBySession.get(sessKey) ?? 0
-      if (current >= maxPerSession) {
-        continue
-      }
-    }
+    if (sessKey && (countBySession.get(sessKey) ?? 0) >= maxPerSession) continue
 
-    const isNearDuplicateEpisode = keptEpisodes.some(prev => {
+    const isDup = keptEpisodes.some(prev => {
       if (prev.projectId !== hit.projectId) return false
-      const sameSession = sessKey.length > 0 && prev.sessionId?.trim() === sessKey
-      const closeInTime = Math.abs(hit.createdAt - prev.createdAt) <= EPISODE_CONSECUTIVE_WINDOW_MS
-      if (!sameSession && !closeInTime) return false
+      const sameSess = sessKey.length > 0 && prev.sessionId?.trim() === sessKey
+      if (!sameSess && Math.abs(hit.createdAt - prev.createdAt) > EPISODE_CONSECUTIVE_WINDOW_MS) return false
       const normA = normalizeForHash(prev.title)
       const normB = normalizeForHash(hit.title)
-      if (normA.length > 0 && normA === normB) return true
-      return ngramJaccardSimilarity(prev.title, hit.title) >= EPISODE_TITLE_DEDUP_JACCARD
+      return (normA.length > 0 && normA === normB) || ngramJaccardSimilarity(prev.title, hit.title) >= EPISODE_TITLE_DEDUP_JACCARD
     })
-    if (isNearDuplicateEpisode) {
-      continue
-    }
+    if (isDup) continue
 
-    if (sessKey.length > 0) {
-      countBySession.set(sessKey, (countBySession.get(sessKey) ?? 0) + 1)
-    }
+    if (sessKey) countBySession.set(sessKey, (countBySession.get(sessKey) ?? 0) + 1)
     keptEpisodes.push(hit)
     out.push(hit)
   }
-
   return out
 }
 
-function scoreVectorMap(
-  queryVector: Float32Array | null,
-  vectorMap: ReadonlyMap<number, Float32Array> | null,
-  calibration: VectorCalibration | null,
-): { rawById: Map<number, number>; calById: Map<number, number> } {
-  const rawById = new Map<number, number>()
-  const calById = new Map<number, number>()
-  if (!queryVector || !vectorMap || !calibration) {
-    return { rawById, calById }
-  }
-  for (const [id, vec] of vectorMap.entries()) {
-    const sim = cosineSimilarity(queryVector, vec)
-    rawById.set(id, sim)
-    const cal = calibrateVectorScore(sim, calibration)
-    if (cal >= 0.12) {
-      calById.set(id, cal)
-    }
-  }
-  return { rawById, calById }
-}
-
-function computeBoost(importance: number, updatedAt: number, now: number): number {
-  const impNorm = Math.max(0, Math.min(1, importance / 100))
-  const ageDays = Math.max(0, (now - updatedAt) / 86_400_000)
-  const recency = 1 / (1 + ageDays / 45)
-  return 0.65 * impNorm + 0.35 * recency
-}
-
-interface WorkspaceShareInfo {
-  readonly projectId: string
-  readonly displayName: string
-  readonly categories: ReadonlySet<ProjectMemoryCategory>
+/** Explicit Auto-Search injection gate separated from recall (threshold + throttling + optional reranker). */
+export function evaluateAutoSearchGate(hits: readonly UnifiedSearchHit[], options: AutoSearchGateOptions): AutoSearchGateDecision {
+  const ordered = options.rerank ? [...options.rerank(hits)] : [...hits]
+  const throttled =
+    typeof options.maxEpisodesPerSession === 'number' && Number.isFinite(options.maxEpisodesPerSession) && options.maxEpisodesPerSession > 0
+      ? applyEpisodeSessionThrottle(ordered, options.maxEpisodesPerSession)
+      : ordered
+  const qualified = throttled.filter(hit => hit.score >= options.scoreThreshold)
+  const cap = typeof options.maxHints === 'number' && Number.isFinite(options.maxHints) && options.maxHints > 0
+    ? Math.floor(options.maxHints)
+    : qualified.length
+  const selected = qualified.slice(0, cap)
+  return { shouldInject: selected.length > 0, qualifiedHits: selected, topScore: selected[0]?.score ?? 0 }
 }
 
 export class UnifiedSearchEngine {
@@ -349,978 +269,548 @@ export class UnifiedSearchEngine {
     signal?: AbortSignal,
   ): Promise<UnifiedSearchResponse> {
     const now = Date.now()
+    const hasQuery = req.query.trim().length > 0
     const searchAllProjects = req.allProjects === true || req.projectId === ALL_PROJECTS_SCOPE
-    const projectNames = searchAllProjects ? this.loadProjectDisplayNames() : null
-    const sources = new Set<SearchSource>(
-      req.sources && req.sources.length > 0 ? req.sources : DEFAULT_SEARCH_SOURCES,
-    )
-    const categoryFilter = req.categories && req.categories.length > 0 ? new Set<MemoryCategory>(req.categories) : null
-    const fromMs = parseDateBound(req.from, false)
-    const toMs = parseDateBound(req.to, true)
+    const sources = new Set<SearchSource>(req.sources && req.sources.length > 0 ? req.sources : DEFAULT_SEARCH_SOURCES)
     const limit = Math.max(1, Math.min(50, req.limit ?? 10))
     const queryTerms = extractFtsQueryTerms(req.query)
-    const queryTermCount = Math.max(1, queryTerms.length)
-    const ftsExpr = queryTerms.length > 0
-      ? queryTerms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ')
-      : null
+    const normalizedQueryTerms = Array.from(
+      new Set(queryTerms.map(normalizeQueryTermForMatch).filter(t => t.length >= 2 || CJK_CHAR_RE.test(t))),
+    )
+    const ftsExpr = queryTerms.length > 0 ? queryTerms.map(t => `"${t.replaceAll('"', '""')}"`).join(' OR ') : null
 
-    // Optional query vector for hybrid semantic recall
     let queryVector: Float32Array | null = null
-    if (req.query.trim().length > 0 && this.embeddings.isConfigured(config.embedding)) {
-      const vecs = await this.embeddings.embedTexts([req.query], config.embedding, signal, 'query')
+    if (hasQuery && this.embeddings.isConfigured(config.embedding)) {
+      const vecs = await this.embeddings.embedItems([{ text: req.query }], config.embedding, { purpose: 'query', signal })
       queryVector = vecs?.[0] ?? null
     }
-    const usedVectorSearch = queryVector !== null
+    const vecBundle = queryVector ? this.prepareVectorScores(queryVector, sources, config) : null
 
-    let memVecMap: Map<number, Float32Array> | null = null
-    let epVecMap: Map<number, Float32Array> | null = null
-    let noteVecMap: Map<number, Float32Array> | null = null
-    let vectorCalibration: VectorCalibration | null = null
-    let activeEmbeddingModelKey: string | null = null
-
-    if (queryVector) {
-      activeEmbeddingModelKey = providerModelKey(config.embedding)
-      memVecMap = sources.has('memory') ? this.embeddings.loadEmbeddingsForKind('memory', config.embedding) : null
-      epVecMap = sources.has('episode') ? this.embeddings.loadEmbeddingsForKind('episode', config.embedding) : null
-      noteVecMap = sources.has('note') ? this.embeddings.loadEmbeddingsForKind('note', config.embedding) : null
-
-      const calibrationMaps: ReadonlyMap<number, Float32Array>[] = []
-      if (memVecMap) calibrationMaps.push(memVecMap)
-      if (epVecMap) calibrationMaps.push(epVecMap)
-      if (noteVecMap) calibrationMaps.push(noteVecMap)
-      const loadedCount = calibrationMaps.reduce((acc, m) => acc + m.size, 0)
-      if (loadedCount < MIN_ADAPTIVE_VECTOR_CORPUS && !memVecMap) {
-        const refMemMap = this.embeddings.loadEmbeddingsForKind('memory', config.embedding)
-        if (refMemMap.size > 0) calibrationMaps.push(refMemMap)
-      }
-      vectorCalibration = computeVectorCalibration(queryVector, calibrationMaps)
+    const ctx: SearchContext = {
+      req,
+      now,
+      hasQuery,
+      searchAllProjects,
+      projectNames: searchAllProjects ? this.loadProjectDisplayNames() : null,
+      queryTermCount: Math.max(1, queryTerms.length),
+      normalizedQueryTerms,
+      ftsExpr,
+      queryNgrams: hasQuery ? extractCharNgrams(req.query) : new Set(),
+      idfProfile: hasQuery ? this.buildQueryIdfProfile(normalizedQueryTerms, searchAllProjects, req.projectId, now) : null,
+      categoryFilter: req.categories?.length ? new Set<MemoryCategory>(req.categories) : null,
+      fromMs: parseDateBound(req.from, false),
+      toMs: parseDateBound(req.to, true),
+      injectedMemoryIds,
+      excludeKeySet: new Set<string>(req.excludeKeys ?? []),
+      activeEmbeddingModelKey: queryVector ? providerModelKey(config.embedding) : null,
     }
-
-    const queryProfile = usedVectorSearch
-      ? this.buildQuerySignalProfile(req.query, queryTerms, searchAllProjects, req.projectId, now)
-      : null
 
     const candidates: UnifiedSearchHit[] = []
     let suppressedCount = 0
-    const excludeKeySet = new Set<string>(req.excludeKeys ?? [])
-
     if (sources.has('memory')) {
-      const memRes = this.searchMemories(
-        req,
-        searchAllProjects,
-        projectNames,
-        ftsExpr,
-        queryTermCount,
-        queryProfile,
-        queryVector,
-        memVecMap,
-        activeEmbeddingModelKey,
-        vectorCalibration,
-        categoryFilter,
-        fromMs,
-        toMs,
-        injectedMemoryIds,
-        excludeKeySet,
-        now,
-      )
-      candidates.push(...memRes.hits)
-      suppressedCount += memRes.suppressed
+      const res = this.searchMemories(ctx, vecBundle?.memVecMap ?? null, vecBundle?.memory ?? null)
+      candidates.push(...res.hits)
+      suppressedCount += res.suppressed
     }
-
     if (sources.has('episode')) {
-      const epRes = this.searchEpisodes(
-        req,
-        searchAllProjects,
-        projectNames,
-        ftsExpr,
-        queryTermCount,
-        queryProfile,
-        queryVector,
-        epVecMap,
-        vectorCalibration,
-        fromMs,
-        toMs,
-        excludeKeySet,
-        now,
-      )
-      candidates.push(...epRes.hits)
-      suppressedCount += epRes.suppressed
+      const res = this.searchTableSource<EpisodeRowRaw>(ctx, vecBundle?.episode ?? null, {
+        source: 'episode',
+        ftsTable: 'episode_fts',
+        table: 'session_episodes',
+        cols: 'id, session_id, project_id, source_harness, status, title, summary, search_tokens, importance, created_at',
+        orderBy: 'created_at DESC',
+        ftsLimit: ctx.searchAllProjects ? 80 : 60,
+        fallbackLimit: ctx.searchAllProjects ? 60 : 50,
+        adapt: row => {
+          const status = (row.status || 'active') as EpisodeStatus
+          return {
+            id: row.id,
+            projectId: row.project_id,
+            sessionId: row.session_id,
+            createdAt: row.created_at,
+            updatedAt: row.created_at,
+            text: `${row.title}\n${row.summary}`,
+            searchTokens: row.search_tokens,
+            defaultEmptyLex: 0.45,
+            importance: row.importance,
+            scoreMultiplier: episodeStatusWeight(status),
+            checkSessionVisibility: true,
+            title: row.title,
+            content: row.summary,
+            sourceHarness: (row.source_harness || 'dsh') as HarnessId,
+            episodeStatus: status,
+          }
+        },
+      })
+      candidates.push(...res.hits)
+      suppressedCount += res.suppressed
     }
-
     if (sources.has('note')) {
-      const noteRes = this.searchNotes(
-        req,
-        searchAllProjects,
-        projectNames,
-        ftsExpr,
-        queryTermCount,
-        queryProfile,
-        queryVector,
-        noteVecMap,
-        vectorCalibration,
-        fromMs,
-        toMs,
-        excludeKeySet,
-        now,
-      )
-      candidates.push(...noteRes.hits)
-      suppressedCount += noteRes.suppressed
+      const res = this.searchTableSource<NoteRowRaw>(ctx, vecBundle?.note ?? null, {
+        source: 'note',
+        ftsTable: 'note_fts',
+        table: 'notes',
+        cols: 'id, project_id, session_id, title, content, search_tokens, created_at, updated_at',
+        orderBy: 'updated_at DESC',
+        ftsLimit: ctx.searchAllProjects ? 50 : 40,
+        fallbackLimit: ctx.searchAllProjects ? 80 : 60,
+        extraWhere: "status != 'dismissed'",
+        adapt: row => ({
+          id: row.id,
+          projectId: row.project_id,
+          sessionId: row.session_id,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          text: `${row.title}\n${row.content}`,
+          searchTokens: row.search_tokens,
+          defaultEmptyLex: 0.45,
+          importance: 60,
+          checkSessionVisibility: false,
+          title: row.title,
+          content: row.content,
+        }),
+      })
+      candidates.push(...res.hits)
+      suppressedCount += res.suppressed
     }
-
     if (sources.has('session')) {
-      candidates.push(
-        ...this.searchSessionHighlights(
-          req,
-          searchAllProjects,
-          projectNames,
-          ftsExpr,
-          queryTermCount,
-          fromMs,
-          toMs,
-          now,
-        ),
-      )
+      const res = this.searchTableSource<HighlightRowRaw>(ctx, null, {
+        source: 'session',
+        ftsTable: 'session_highlights_fts',
+        table: 'session_highlights',
+        cols: 'id, session_id, project_id, source_harness, seq, role, content, created_at',
+        orderBy: 'created_at DESC',
+        ftsLimit: ctx.searchAllProjects ? 50 : 40,
+        fallbackLimit: 50,
+        requireFts: true,
+        adapt: row => ({
+          id: row.id,
+          projectId: row.project_id,
+          sessionId: row.session_id,
+          createdAt: row.created_at,
+          updatedAt: row.created_at,
+          text: row.content,
+          defaultEmptyLex: 0.4,
+          importance: 45,
+          skipSameSessionOnly: true,
+          title: `Session ${row.session_id.slice(0, 8)} #${row.seq} (${row.role})`,
+          content: row.content,
+          sourceHarness: (row.source_harness || 'dsh') as HarnessId,
+        }),
+      })
+      candidates.push(...res.hits)
     }
 
     candidates.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || b.id - a.id)
 
-    let filteredCandidates = candidates
+    let filtered = candidates
     if (typeof req.minScore === 'number' && Number.isFinite(req.minScore) && req.minScore > 0) {
-      const minFloor = req.minScore
-      filteredCandidates = filteredCandidates.filter(hit => hit.score >= minFloor)
+      filtered = filtered.filter(hit => hit.score >= req.minScore!)
     }
-    if (
-      typeof req.maxEpisodesPerSession === 'number'
-      && Number.isFinite(req.maxEpisodesPerSession)
-      && req.maxEpisodesPerSession > 0
-    ) {
-      filteredCandidates = applyEpisodeSessionThrottle(filteredCandidates, req.maxEpisodesPerSession)
+    if (typeof req.maxEpisodesPerSession === 'number' && Number.isFinite(req.maxEpisodesPerSession) && req.maxEpisodesPerSession > 0) {
+      filtered = applyEpisodeSessionThrottle(filtered, req.maxEpisodesPerSession)
     }
 
-    const topHits = filteredCandidates.slice(0, limit)
-
+    const topHits = filtered.slice(0, limit)
     if (req.recordRetrieval === true && !this.storage.readOnly) {
-      const hitMemoryIds = topHits.filter(h => h.source === 'memory').map(h => h.id)
-      if (hitMemoryIds.length > 0) {
+      const memIds = topHits.filter(h => h.source === 'memory').map(h => h.id)
+      if (memIds.length > 0) {
         this.storage.transaction(() => {
-          const stmt = this.storage.db.prepare(
-            'UPDATE memories SET retrieval_count = retrieval_count + 1 WHERE id = ?',
-          )
-          for (const id of hitMemoryIds) {
-            stmt.run(id)
-          }
+          const stmt = this.storage.db.prepare('UPDATE memories SET retrieval_count = retrieval_count + 1 WHERE id = ?')
+          for (const id of memIds) stmt.run(id)
         })
       }
     }
 
-    return {
-      hits: topHits,
-      suppressedCount,
-      usedVectorSearch,
-      totalCandidates: filteredCandidates.length,
-    }
+    return { hits: topHits, suppressedCount, usedVectorSearch: queryVector !== null, totalCandidates: filtered.length }
   }
 
-  private buildQuerySignalProfile(
-    query: string,
-    queryTerms: readonly string[],
-    searchAllProjects: boolean,
-    projectId: string,
-    now: number,
-  ): QuerySignalProfile {
-    const hasCjk = CJK_CHAR_RE.test(query)
-    const cjkTermSet = new Set<string>()
-    const latinTermSet = new Set<string>()
-    const allTermSet = new Set<string>()
+  private prepareVectorScores(
+    queryVector: Float32Array,
+    sources: ReadonlySet<SearchSource>,
+    config: ResolvedConfig,
+  ): {
+    memVecMap: Map<number, Float32Array> | null
+    memory: SourceVectorScores | null
+    episode: SourceVectorScores | null
+    note: SourceVectorScores | null
+  } {
+    const loadRaw = (kind: 'memory' | 'episode' | 'note') => {
+      if (!sources.has(kind)) return { map: null, raw: null }
+      const map = this.embeddings.loadEmbeddingsForKind(kind, config.embedding)
+      const raw = new Map<number, number>()
+      for (const [id, vec] of map.entries()) raw.set(id, cosineSimilarity(queryVector, vec))
+      return { map, raw }
+    }
+    const mem = loadRaw('memory')
+    const ep = loadRaw('episode')
+    const note = loadRaw('note')
 
-    for (const rawTerm of queryTerms) {
-      const norm = normalizeQueryTermForMatch(rawTerm)
-      if (CJK_CHAR_RE.test(norm)) {
-        cjkTermSet.add(norm)
-        allTermSet.add(norm)
-      } else if (norm.length >= 2) {
-        latinTermSet.add(norm)
-        allTermSet.add(norm)
+    const allSims: number[] = []
+    for (const raw of [mem.raw, ep.raw, note.raw]) {
+      if (raw) for (const s of raw.values()) allSims.push(s)
+    }
+    if (allSims.length < MIN_ADAPTIVE_VECTOR_CORPUS && !mem.map) {
+      for (const vec of this.embeddings.loadEmbeddingsForKind('memory', config.embedding).values()) {
+        allSims.push(cosineSimilarity(queryVector, vec))
       }
     }
 
-    const cjkTerms = Array.from(cjkTermSet)
-    const allTerms = Array.from(allTermSet)
-    const isSparseLatinCjk = hasCjk && latinTermSet.size >= 1 && latinTermSet.size <= 2
-    const ubiquitousTerms = new Set<string>()
-
-    if (!searchAllProjects && projectId !== GLOBAL_PROJECT_ID && allTerms.length > 0) {
-      const countRow = this.storage.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM memories
-           WHERE project_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)`,
-        )
-        .get(projectId, now) as { cnt?: number } | undefined
-      const totalActive = Number(countRow?.cnt ?? 0)
-      if (totalActive >= MIN_PROJECT_DOCS_FOR_IDF) {
-        const dfStmt = this.storage.db.prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM memory_fts f
-           JOIN memories m ON m.id = f.rowid
-           WHERE memory_fts MATCH ? AND m.project_id = ? AND m.status = 'active' AND (m.expires_at IS NULL OR m.expires_at > ?)`,
-        )
-        for (const term of allTerms) {
-          const expr = `"${term.replaceAll('"', '""')}"`
-          const dfRow = dfStmt.get(expr, projectId, now) as { cnt?: number } | undefined
-          const df = Number(dfRow?.cnt ?? 0)
-          if (df / totalActive > UBIQUITOUS_TERM_DF_RATIO) {
-            ubiquitousTerms.add(term)
-          }
+    const cal = buildVectorCalibration(allSims)
+    const finalize = (rawById: Map<number, number> | null): SourceVectorScores | null => {
+      if (!rawById) return null
+      const calById = new Map<number, number>()
+      const candidateIds: number[] = []
+      for (const [id, rawSim] of rawById.entries()) {
+        const score = calibrateVectorScore(rawSim, cal)
+        if (score > 0) {
+          calById.set(id, score)
+          if (score >= MIN_VECTOR_CANDIDATE_SCORE) candidateIds.push(id)
         }
       }
+      return { rawById, calById, candidateIds }
     }
-
-    const specificTerms = allTerms.filter(t => !ubiquitousTerms.has(t))
-    return { hasCjk, isSparseLatinCjk, cjkTerms, ubiquitousTerms, specificTerms }
+    return { memVecMap: mem.map, memory: finalize(mem.raw), episode: finalize(ep.raw), note: finalize(note.raw) }
   }
 
-  private loadVisibleBaselineEmbeddings(
-    injectedMemoryIds: ReadonlySet<number>,
-  ): Map<string, BaselineEmbeddingEntry[]> {
-    const byBucket = new Map<string, BaselineEmbeddingEntry[]>()
-    if (injectedMemoryIds.size === 0) return byBucket
-    const ids = Array.from(injectedMemoryIds)
-    const ph = ids.map(() => '?').join(', ')
-    const rows = this.storage.db
-      .prepare(
-        `SELECT m.id, m.project_id, m.category, e.provider_model, e.vector_blob
-         FROM memories m
-         JOIN memory_embeddings e ON e.target_kind = 'memory' AND e.target_id = m.id
-         WHERE m.id IN (${ph})`,
-      )
-      .all(...ids) as {
-        id: number
-        project_id: string
-        category: string
-        provider_model: string
-        vector_blob: Uint8Array
-      }[]
+  private buildQueryIdfProfile(terms: readonly string[], searchAll: boolean, projectId: string, now: number): QueryIdfProfile | null {
+    if (searchAll || projectId === GLOBAL_PROJECT_ID || terms.length === 0) return null
+    const countRow = this.storage.db
+      .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE project_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)")
+      .get(projectId, now) as { cnt?: number } | undefined
+    const totalActive = Number(countRow?.cnt ?? 0)
+    if (totalActive < MIN_PROJECT_DOCS_FOR_IDF) return null
 
+    const dfStmt = this.storage.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM memory_fts f JOIN memories m ON m.id = f.rowid
+       WHERE memory_fts MATCH ? AND m.project_id = ? AND m.status = 'active' AND (m.expires_at IS NULL OR m.expires_at > ?)`,
+    )
+    const termIdfs = new Map<string, number>()
+    let totalIdfSum = 0
+    let minTermPower = 1
+    for (const term of terms) {
+      const dfRow = dfStmt.get(`"${term.replaceAll('"', '""')}"`, projectId, now) as { cnt?: number } | undefined
+      const idf = computeTermIdf(Number(dfRow?.cnt ?? 0), totalActive)
+      termIdfs.set(term, idf)
+      totalIdfSum += idf
+      minTermPower = Math.min(minTermPower, Math.pow(idf, IDF_SPECIFICITY_POWER))
+    }
+    return { termIdfs, totalIdfSum, minTermPower }
+  }
+
+  private runFtsQuery(
+    ftsTable: 'memory_fts' | 'episode_fts' | 'note_fts' | 'session_highlights_fts',
+    ctx: SearchContext,
+    limit: number,
+    scopeByProject: boolean,
+  ): Map<number, number> {
+    const bm25ById = new Map<number, number>()
+    if (!ctx.ftsExpr) return bm25ById
+    const sql = scopeByProject
+      ? `SELECT rowid AS id, bm25(${ftsTable}) AS rank FROM ${ftsTable} WHERE ${ftsTable} MATCH ? AND project_id = ? ORDER BY rank ASC LIMIT ?`
+      : `SELECT rowid AS id, bm25(${ftsTable}) AS rank FROM ${ftsTable} WHERE ${ftsTable} MATCH ? ORDER BY rank ASC LIMIT ?`
+    const rows = (scopeByProject
+      ? this.storage.db.prepare(sql).all(ctx.ftsExpr, ctx.req.projectId, limit)
+      : this.storage.db.prepare(sql).all(ctx.ftsExpr, limit)) as { id: number; rank: number }[]
+    for (const row of rows) bm25ById.set(row.id, normalizeBm25(row.rank, ctx.queryTermCount))
+    return bm25ById
+  }
+
+  private scoreCandidate(ctx: SearchContext, input: CandidateScoreInput): {
+    score: number
+    bm25Score: number
+    lexicalScore: number
+    vectorScore: number | null
+  } | null {
+    const bm25Score = input.bm25ById.get(input.id) ?? 0
+    const lexicalScore = ctx.hasQuery ? queryLexicalOverlap(ctx.req.query, input.text, ctx.queryNgrams) : input.defaultEmptyLex
+    const vectorScore = input.vectors?.rawById.has(input.id) ? input.vectors.rawById.get(input.id)! : null
+    const calibratedVector = input.vectors?.calById.get(input.id) ?? 0
+    if (ctx.hasQuery && bm25Score === 0 && lexicalScore < 0.15 && calibratedVector < 0.15) return null
+
+    let textScore: number
+    if (!ctx.hasQuery) {
+      textScore = 0.28 * lexicalScore
+    } else if (ctx.normalizedQueryTerms.length === 0) {
+      textScore = 0.72 * bm25Score + 0.28 * lexicalScore
+    } else {
+      const tokenSet = new Set((input.searchTokens || tokenizeForSearch(input.text)).split(/\s+/).filter(Boolean))
+      const matchedIdfs: number[] = []
+      let matchedIdfSum = 0
+      for (const term of ctx.normalizedQueryTerms) {
+        if (!tokenSet.has(term)) continue
+        const wIdf = ctx.idfProfile ? (ctx.idfProfile.termIdfs.get(term) ?? 1) : 1
+        matchedIdfSum += wIdf
+        matchedIdfs.push(wIdf)
+      }
+      const totalIdf = ctx.idfProfile ? ctx.idfProfile.totalIdfSum : ctx.normalizedQueryTerms.length
+      const termRecall = totalIdf > 0 ? matchedIdfSum / totalIdf : 0
+      const idfScale = ctx.idfProfile ? computeContinuousIdfScale(matchedIdfs, ctx.idfProfile.minTermPower) : 1
+      textScore = (0.72 * Math.max(bm25Score, 0.50 * termRecall) + 0.28 * lexicalScore) * idfScale
+    }
+
+    const base = computeNoisyOrScore(textScore, calibratedVector, computeBoost(input.importance, input.recencyTs, ctx.now))
+    const adjusted = Math.min(1, base * (input.scoreMultiplier ?? 1) + (input.scoreBonus ?? 0))
+    return {
+      score: applySameSessionPenalty(adjusted, ctx.req, input.sessionId, input.createdAt),
+      bm25Score,
+      lexicalScore,
+      vectorScore,
+    }
+  }
+
+  private resolveProjectName(ctx: SearchContext, projectId: string): string | undefined {
+    return ctx.searchAllProjects && projectId !== GLOBAL_PROJECT_ID ? ctx.projectNames?.get(projectId) : undefined
+  }
+
+  private loadProjectDisplayNames(): Map<string, string> {
+    const rows = this.storage.db.prepare('SELECT project_id, display_name FROM projects').all() as { project_id: string; display_name: string }[]
+    const map = new Map<string, string>()
+    for (const r of rows) if (r.display_name?.trim()) map.set(r.project_id, r.display_name.trim())
+    return map
+  }
+
+  private loadVisibleBaselineEmbeddings(injectedIds: ReadonlySet<number>): Map<string, StoredEmbeddingVector[]> {
+    const byBucket = new Map<string, StoredEmbeddingVector[]>()
+    if (injectedIds.size === 0) return byBucket
+    const embById = this.embeddings.loadEmbeddingsByIds('memory', Array.from(injectedIds))
+    if (embById.size === 0) return byBucket
+    const ids = Array.from(embById.keys())
+    const rows = this.storage.db
+      .prepare(`SELECT id, project_id, category FROM memories WHERE id IN (${ids.map(() => '?').join(', ')})`)
+      .all(...ids) as { id: number; project_id: string; category: string }[]
     for (const row of rows) {
-      if (!row.vector_blob || row.vector_blob.byteLength < 4) continue
-      const bucketKey = `${row.project_id}\0${row.category}`
-      const list = byBucket.get(bucketKey) ?? []
-      list.push({
-        id: row.id,
-        providerModel: row.provider_model,
-        vector: deserializeVector(row.vector_blob),
-      })
-      byBucket.set(bucketKey, list)
+      const emb = embById.get(row.id)
+      if (!emb) continue
+      const key = `${row.project_id}\0${row.category}`
+      const list = byBucket.get(key)
+      if (list) list.push(emb)
+      else byBucket.set(key, [emb])
     }
     return byBucket
   }
 
-  private loadLocalMemoryEmbeddings(ids: readonly number[]): Map<number, StoredVectorEntry> {
-    const map = new Map<number, StoredVectorEntry>()
-    if (ids.length === 0) return map
-    const ph = ids.map(() => '?').join(', ')
-    const rows = this.storage.db
-      .prepare(
-        `SELECT target_id, provider_model, vector_blob
-         FROM memory_embeddings
-         WHERE target_kind = 'memory' AND target_id IN (${ph})`,
-      )
-      .all(...ids) as { target_id: number; provider_model: string; vector_blob: Uint8Array }[]
-
-    for (const row of rows) {
-      if (!row.vector_blob || row.vector_blob.byteLength < 4) continue
-      map.set(row.target_id, {
-        providerModel: row.provider_model,
-        vector: deserializeVector(row.vector_blob),
-      })
-    }
-    return map
-  }
-
-  private loadProjectDisplayNames(): Map<string, string> {
-    const rows = this.storage.db
-      .prepare('SELECT project_id, display_name FROM projects')
-      .all() as { project_id: string; display_name: string }[]
-    const map = new Map<string, string>()
-    for (const row of rows) {
-      if (row.display_name && row.display_name.trim().length > 0) {
-        map.set(row.project_id, row.display_name.trim())
-      }
-    }
-    return map
-  }
-
-  private getWorkspaceSiblings(projectId: string): Map<string, WorkspaceShareInfo> {
-    const map = new Map<string, WorkspaceShareInfo>()
-    const rows = this.storage.db
-      .prepare(
-        `SELECT wm2.project_id, p.display_name, w.share_categories_json
-         FROM workspace_members wm1
-         JOIN workspaces w ON w.id = wm1.workspace_id
-         JOIN workspace_members wm2 ON wm2.workspace_id = w.id
-         JOIN projects p ON p.project_id = wm2.project_id
-         WHERE wm1.project_id = ? AND wm2.project_id != ?`,
-      )
-      .all(projectId, projectId) as {
-      project_id: string
-      display_name: string
-      share_categories_json: string
-    }[]
-
-    for (const row of rows) {
-      let cats: ProjectMemoryCategory[] = ['CONSTRAINTS']
-      try {
-        const parsed = JSON.parse(row.share_categories_json) as unknown
-        if (Array.isArray(parsed)) {
-          cats = parsed.filter((x): x is ProjectMemoryCategory => typeof x === 'string')
-        }
-      } catch {
-        // Use default share categories
-      }
-      map.set(row.project_id, {
-        projectId: row.project_id,
-        displayName: row.display_name,
-        categories: new Set(cats),
-      })
-    }
-    return map
-  }
-
   private searchMemories(
-    req: UnifiedSearchRequest,
-    searchAllProjects: boolean,
-    projectNames: ReadonlyMap<string, string> | null,
-    ftsExpr: string | null,
-    queryTermCount: number,
-    queryProfile: QuerySignalProfile | null,
-    queryVector: Float32Array | null,
+    ctx: SearchContext,
     vectorMap: ReadonlyMap<number, Float32Array> | null,
-    activeEmbeddingModelKey: string | null,
-    calibration: VectorCalibration | null,
-    categoryFilter: ReadonlySet<MemoryCategory> | null,
-    fromMs: number | null,
-    toMs: number | null,
-    injectedMemoryIds: ReadonlySet<number>,
-    excludeKeySet: ReadonlySet<string>,
-    now: number,
+    vectors: SourceVectorScores | null,
   ): { hits: UnifiedSearchHit[]; suppressed: number } {
-    const siblings = searchAllProjects
-      ? new Map<string, WorkspaceShareInfo>()
-      : this.getWorkspaceSiblings(req.projectId)
-    const allowedProjects = new Set<string>([req.projectId, GLOBAL_PROJECT_ID, ...siblings.keys()])
-    const bm25ById = new Map<number, number>()
+    const allowedProjects = new Set<string>([ctx.req.projectId, GLOBAL_PROJECT_ID])
+    const bm25ById = this.runFtsQuery('memory_fts', ctx, 120, false)
+    const candidateIds = new Set<number>([...bm25ById.keys(), ...(vectors?.candidateIds ?? [])])
+    const cols = 'id, project_id, category, content, search_tokens, importance, scope, source_session_id, source_harness, verification_state, created_at, updated_at'
 
-    if (ftsExpr !== null) {
-      const ftsRows = this.storage.db
-        .prepare(
-          `SELECT f.rowid AS id, bm25(memory_fts) AS rank
-           FROM memory_fts f
-           WHERE memory_fts MATCH ?
-           ORDER BY rank ASC
-           LIMIT 120`,
-        )
-        .all(ftsExpr) as { id: number; rank: number }[]
-      for (const row of ftsRows) {
-        bm25ById.set(row.id, normalizeBm25(row.rank, queryTermCount))
-      }
-    }
+    const rows = (
+      ctx.hasQuery && candidateIds.size > 0
+        ? this.storage.db
+            .prepare(`SELECT ${cols} FROM memories WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND id IN (${Array.from(candidateIds).map(() => '?').join(', ')})`)
+            .all(ctx.now, ...candidateIds)
+        : this.storage.db
+            .prepare(`SELECT ${cols} FROM memories WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?) ORDER BY ${ctx.hasQuery ? 'importance DESC, updated_at DESC LIMIT 150' : 'pinned DESC, importance DESC, updated_at DESC LIMIT 200'}`)
+            .all(ctx.now)
+    ) as unknown as MemoryRowRaw[]
 
-    const { rawById: rawVecById, calById: calVecById } = scoreVectorMap(queryVector, vectorMap, calibration)
-
-    const candidateIds = new Set<number>([...bm25ById.keys(), ...calVecById.keys()])
-    let rows: MemoryRowRaw[]
-
-    if (req.query.trim().length === 0) {
-      rows = this.storage.db
-        .prepare(
-          `SELECT id, project_id, category, content, search_tokens, importance, scope, source_session_id, source_harness, verification_state, shareable, expires_at, created_at, updated_at
-           FROM memories
-           WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)
-           ORDER BY pinned DESC, importance DESC, updated_at DESC
-           LIMIT 200`,
-        )
-        .all(now) as unknown as MemoryRowRaw[]
-    } else if (candidateIds.size === 0) {
-      rows = this.storage.db
-        .prepare(
-          `SELECT id, project_id, category, content, search_tokens, importance, scope, source_session_id, source_harness, verification_state, shareable, expires_at, created_at, updated_at
-           FROM memories
-           WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)
-           ORDER BY importance DESC, updated_at DESC
-           LIMIT 150`,
-        )
-        .all(now) as unknown as MemoryRowRaw[]
-    } else {
-      const ids = Array.from(candidateIds)
-      const placeholders = ids.map(() => '?').join(', ')
-      rows = this.storage.db
-        .prepare(
-          `SELECT id, project_id, category, content, search_tokens, importance, scope, source_session_id, source_harness, verification_state, shareable, expires_at, created_at, updated_at
-           FROM memories
-           WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND id IN (${placeholders})`,
-        )
-        .all(now, ...ids) as unknown as MemoryRowRaw[]
-    }
-
-    // Semantic baseline near-duplicate suppression (zero network calls; local SQLite only).
-    const visibleBaselineByBucket =
-      req.includeVisible !== true && injectedMemoryIds.size > 0
-        ? this.loadVisibleBaselineEmbeddings(injectedMemoryIds)
+    const visibleByBucket =
+      ctx.req.includeVisible !== true && ctx.injectedMemoryIds.size > 0
+        ? this.loadVisibleBaselineEmbeddings(ctx.injectedMemoryIds)
         : null
-    let fallbackCandidateEmbMap: Map<number, StoredVectorEntry> | null = null
-    if (visibleBaselineByBucket && visibleBaselineByBucket.size > 0 && vectorMap === null) {
-      const idsNeedingEmb: number[] = []
-      for (const row of rows) {
-        if (injectedMemoryIds.has(row.id) || excludeKeySet.has(`memory:${row.id}`)) continue
-        if (visibleBaselineByBucket.has(`${row.project_id}\0${row.category}`)) {
-          idsNeedingEmb.push(row.id)
-        }
-      }
-      if (idsNeedingEmb.length > 0) {
-        fallbackCandidateEmbMap = this.loadLocalMemoryEmbeddings(idsNeedingEmb)
-      }
+    let fallbackEmbMap: Map<number, StoredEmbeddingVector> | null = null
+    if (visibleByBucket && visibleByBucket.size > 0 && vectorMap === null) {
+      const needIds = rows
+        .filter(r => !ctx.injectedMemoryIds.has(r.id) && !ctx.excludeKeySet.has(`memory:${r.id}`) && visibleByBucket.has(`${r.project_id}\0${r.category}`))
+        .map(r => r.id)
+      if (needIds.length > 0) fallbackEmbMap = this.embeddings.loadEmbeddingsByIds('memory', needIds)
     }
 
     const hits: UnifiedSearchHit[] = []
     let suppressed = 0
-
     for (const row of rows) {
-      let sibling: WorkspaceShareInfo | undefined
-      if (!searchAllProjects) {
-        if (!allowedProjects.has(row.project_id)) continue
-        sibling = siblings.get(row.project_id)
-        if (sibling) {
-          if (row.shareable !== 1) continue
-          if (!sibling.categories.has(row.category as ProjectMemoryCategory)) continue
-        }
-      }
-      if (categoryFilter && !categoryFilter.has(row.category as MemoryCategory)) continue
-      if (fromMs !== null && row.updated_at < fromMs) continue
-      if (toMs !== null && row.updated_at > toMs) continue
-
-      if (req.includeVisible !== true) {
-        if (injectedMemoryIds.has(row.id) || excludeKeySet.has(`memory:${row.id}`)) {
-          suppressed += 1
-          continue
-        }
-        if (
-          req.sessionId
-          && row.source_session_id === req.sessionId
-          && (req.sessionVisibleSinceMs === undefined || row.created_at >= req.sessionVisibleSinceMs)
-        ) {
-          suppressed += 1
-          continue
-        }
-      }
-
-      const bm25Score = bm25ById.get(row.id) ?? 0
-      const lexicalScore = req.query.trim().length > 0 ? queryLexicalOverlap(req.query, row.content) : 0.5
-      const vectorScore = rawVecById.has(row.id) ? rawVecById.get(row.id)! : null
-      const calibratedVectorScore = vectorScore !== null && calibration
-        ? calibrateVectorScore(vectorScore, calibration)
-        : null
-      const boost = computeBoost(row.importance, row.updated_at, now)
-
-      if (req.query.trim().length > 0 && bm25Score === 0 && lexicalScore < 0.15 && (calibratedVectorScore ?? 0) < 0.15) {
+      if (!ctx.searchAllProjects && !allowedProjects.has(row.project_id)) continue
+      if (ctx.categoryFilter && !ctx.categoryFilter.has(row.category as MemoryCategory)) continue
+      if ((ctx.fromMs !== null && row.updated_at < ctx.fromMs) || (ctx.toMs !== null && row.updated_at > ctx.toMs)) continue
+      if (
+        ctx.req.includeVisible !== true
+        && (ctx.injectedMemoryIds.has(row.id) || ctx.excludeKeySet.has(`memory:${row.id}`) || isHiddenSameSession(ctx.req, row.source_session_id, row.created_at))
+      ) {
+        suppressed += 1
         continue
       }
 
-      if (visibleBaselineByBucket && visibleBaselineByBucket.size > 0) {
-        const bucket = visibleBaselineByBucket.get(`${row.project_id}\0${row.category}`)
-        if (bucket && bucket.length > 0) {
-          const candEmb: StoredVectorEntry | undefined =
-            vectorMap && activeEmbeddingModelKey && vectorMap.has(row.id)
-              ? { providerModel: activeEmbeddingModelKey, vector: vectorMap.get(row.id)! }
-              : fallbackCandidateEmbMap?.get(row.id)
-          if (
-            candEmb
-            && bucket.some(
-              vis =>
-                vis.providerModel === candEmb.providerModel
-                && cosineSimilarity(candEmb.vector, vis.vector) >= BASELINE_NEAR_DUP_COSINE_THRESHOLD,
-            )
-          ) {
-            suppressed += 1
-            continue
-          }
+      const scored = this.scoreCandidate(ctx, {
+        id: row.id,
+        text: row.content,
+        searchTokens: row.search_tokens,
+        defaultEmptyLex: 0.5,
+        bm25ById,
+        vectors,
+        importance: row.importance,
+        recencyTs: row.updated_at,
+        scoreBonus: row.project_id === ctx.req.projectId ? 0.03 : 0,
+        sessionId: row.source_session_id,
+        createdAt: row.created_at,
+      })
+      if (!scored) continue
+
+      const bucket = visibleByBucket?.get(`${row.project_id}\0${row.category}`)
+      if (bucket && bucket.length > 0) {
+        const candEmb = vectorMap && ctx.activeEmbeddingModelKey && vectorMap.has(row.id)
+          ? { providerModel: ctx.activeEmbeddingModelKey, vector: vectorMap.get(row.id)! }
+          : fallbackEmbMap?.get(row.id)
+        if (candEmb && bucket.some(v => v.providerModel === candEmb.providerModel && cosineSimilarity(candEmb.vector, v.vector) >= BASELINE_NEAR_DUP_COSINE_THRESHOLD)) {
+          suppressed += 1
+          continue
         }
       }
 
-      const lowIdfLexicalOnly =
-        queryProfile !== null && calibratedVectorScore !== null
-          ? isLowIdfLexicalOnlyMatch(queryProfile, bm25Score, lexicalScore, row.search_tokens, row.content)
-          : false
-
-      const combined = computeHybridScore(bm25Score, lexicalScore, calibratedVectorScore, boost, {
-        rawVectorScore: vectorScore,
-        lowIdfLexicalOnly,
-      })
-
-      const projectBonus = row.project_id === req.projectId ? 0.03 : 0
-      const finalScore = applySameSessionBeforeVisiblePenalty(
-        Math.min(1, combined + projectBonus),
-        req,
-        row.source_session_id,
-        row.created_at,
-      )
-      const projectName =
-        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
-          ? projectNames?.get(row.project_id)
-          : undefined
-
+      const projectName = this.resolveProjectName(ctx, row.project_id)
       hits.push({
         source: 'memory',
         id: row.id,
-        score: finalScore,
-        bm25Score,
-        lexicalScore,
-        vectorScore,
+        ...scored,
         title: `[${row.category}] #${row.id}`,
         content: row.content,
         category: row.category as MemoryCategory,
         scope: row.scope as MemoryScope,
         projectId: row.project_id,
         ...(projectName ? { projectName } : {}),
-        workspaceLabel: sibling?.displayName,
         sourceHarness: (row.source_harness || 'dsh') as HarnessId,
         verificationState: row.verification_state as VerificationState,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       })
     }
-
     return { hits, suppressed }
   }
 
-  private searchEpisodes(
-    req: UnifiedSearchRequest,
-    searchAllProjects: boolean,
-    projectNames: ReadonlyMap<string, string> | null,
-    ftsExpr: string | null,
-    queryTermCount: number,
-    queryProfile: QuerySignalProfile | null,
-    queryVector: Float32Array | null,
-    vecMap: ReadonlyMap<number, Float32Array> | null,
-    calibration: VectorCalibration | null,
-    fromMs: number | null,
-    toMs: number | null,
-    excludeKeySet: ReadonlySet<string>,
-    now: number,
+  private searchTableSource<Row>(
+    ctx: SearchContext,
+    vectors: SourceVectorScores | null,
+    spec: {
+      readonly source: 'episode' | 'note' | 'session'
+      readonly ftsTable: 'episode_fts' | 'note_fts' | 'session_highlights_fts'
+      readonly table: 'session_episodes' | 'notes' | 'session_highlights'
+      readonly cols: string
+      readonly orderBy: string
+      readonly ftsLimit: number
+      readonly fallbackLimit: number
+      readonly extraWhere?: string
+      readonly requireFts?: boolean
+      readonly adapt: (row: Row) => {
+        readonly id: number
+        readonly projectId: string
+        readonly sessionId: string | null
+        readonly createdAt: number
+        readonly updatedAt: number
+        readonly text: string
+        readonly searchTokens?: string
+        readonly defaultEmptyLex: number
+        readonly importance: number
+        readonly scoreMultiplier?: number
+        readonly checkSessionVisibility?: boolean
+        readonly skipSameSessionOnly?: boolean
+        readonly title: string
+        readonly content: string
+        readonly sourceHarness?: HarnessId
+        readonly episodeStatus?: EpisodeStatus
+      }
+    },
   ): { hits: UnifiedSearchHit[]; suppressed: number } {
-    const bm25ById = new Map<number, number>()
-    if (ftsExpr !== null) {
-      const ftsRows = (
-        searchAllProjects
-          ? this.storage.db
-              .prepare(
-                `SELECT rowid AS id, bm25(episode_fts) AS rank
-                 FROM episode_fts
-                 WHERE episode_fts MATCH ?
-                 ORDER BY rank ASC
-                 LIMIT 80`,
-              )
-              .all(ftsExpr)
-          : this.storage.db
-              .prepare(
-                `SELECT rowid AS id, bm25(episode_fts) AS rank
-                 FROM episode_fts
-                 WHERE episode_fts MATCH ? AND project_id = ?
-                 ORDER BY rank ASC
-                 LIMIT 60`,
-              )
-              .all(ftsExpr, req.projectId)
-      ) as { id: number; rank: number }[]
-      for (const row of ftsRows) bm25ById.set(row.id, normalizeBm25(row.rank, queryTermCount))
+    if (spec.requireFts && !ctx.ftsExpr) return { hits: [], suppressed: 0 }
+    const bm25ById = this.runFtsQuery(spec.ftsTable, ctx, spec.ftsLimit, !ctx.searchAllProjects)
+    if (spec.requireFts && bm25ById.size === 0) return { hits: [], suppressed: 0 }
+
+    const candidateIds = new Set<number>([...bm25ById.keys(), ...(vectors?.candidateIds ?? [])])
+    const clauses: string[] = []
+    const params: (string | number)[] = []
+    if (!ctx.searchAllProjects) {
+      clauses.push('project_id = ?')
+      params.push(ctx.req.projectId)
     }
+    if (spec.extraWhere) clauses.push(spec.extraWhere)
 
-    const { rawById: rawVecById, calById: calVecById } = scoreVectorMap(queryVector, vecMap, calibration)
-
-    const candidateIds = new Set<number>([...bm25ById.keys(), ...calVecById.keys()])
-    let rows: EpisodeRowRaw[]
-    if (req.query.trim().length === 0 || candidateIds.size === 0) {
-      rows = (
-        searchAllProjects
-          ? this.storage.db
-              .prepare(
-                `SELECT id, session_id, project_id, source_harness, status, title, summary, search_tokens, importance, created_at
-                 FROM session_episodes
-                 ORDER BY created_at DESC
-                 LIMIT 60`,
-              )
-              .all()
-          : this.storage.db
-              .prepare(
-                `SELECT id, session_id, project_id, source_harness, status, title, summary, search_tokens, importance, created_at
-                 FROM session_episodes
-                 WHERE project_id = ?
-                 ORDER BY created_at DESC
-                 LIMIT 50`,
-              )
-              .all(req.projectId)
-      ) as unknown as EpisodeRowRaw[]
-    } else {
+    let rows: Row[]
+    if (ctx.hasQuery && candidateIds.size > 0) {
       const ids = Array.from(candidateIds)
-      const ph = ids.map(() => '?').join(', ')
-      rows = (
-        searchAllProjects
-          ? this.storage.db
-              .prepare(
-                `SELECT id, session_id, project_id, source_harness, status, title, summary, search_tokens, importance, created_at
-                 FROM session_episodes
-                 WHERE id IN (${ph})`,
-              )
-              .all(...ids)
-          : this.storage.db
-              .prepare(
-                `SELECT id, session_id, project_id, source_harness, status, title, summary, search_tokens, importance, created_at
-                 FROM session_episodes
-                 WHERE project_id = ? AND id IN (${ph})`,
-              )
-              .all(req.projectId, ...ids)
-      ) as unknown as EpisodeRowRaw[]
+      clauses.push(`id IN (${ids.map(() => '?').join(', ')})`)
+      params.push(...ids)
+      rows = this.storage.db
+        .prepare(`SELECT ${spec.cols} FROM ${spec.table} WHERE ${clauses.join(' AND ')}`)
+        .all(...params) as unknown as Row[]
+    } else {
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+      rows = this.storage.db
+        .prepare(`SELECT ${spec.cols} FROM ${spec.table} ${where} ORDER BY ${spec.orderBy} LIMIT ?`)
+        .all(...params, spec.fallbackLimit) as unknown as Row[]
     }
 
     const hits: UnifiedSearchHit[] = []
     let suppressed = 0
-    for (const row of rows) {
-      if (fromMs !== null && row.created_at < fromMs) continue
-      if (toMs !== null && row.created_at > toMs) continue
-      if (req.includeVisible !== true) {
-        if (excludeKeySet.has(`episode:${row.id}`)) {
-          suppressed += 1
-          continue
-        }
-        if (
-          req.sessionId
-          && row.session_id === req.sessionId
-          && (req.sessionVisibleSinceMs === undefined || row.created_at >= req.sessionVisibleSinceMs)
+    for (const raw of rows) {
+      const item = spec.adapt(raw)
+      if ((ctx.fromMs !== null && item.updatedAt < ctx.fromMs) || (ctx.toMs !== null && item.updatedAt > ctx.toMs)) {
+        continue
+      }
+      if (ctx.req.includeVisible !== true) {
+        if (item.skipSameSessionOnly) {
+          if (ctx.req.sessionId && item.sessionId === ctx.req.sessionId) continue
+        } else if (
+          ctx.excludeKeySet.has(`${spec.source}:${item.id}`)
+          || (item.checkSessionVisibility && isHiddenSameSession(ctx.req, item.sessionId, item.createdAt))
         ) {
           suppressed += 1
           continue
         }
       }
-      const fullText = `${row.title}\n${row.summary}`
-      const bm25Score = bm25ById.get(row.id) ?? 0
-      const lexicalScore = req.query.trim().length > 0 ? queryLexicalOverlap(req.query, fullText) : 0.45
-      const vectorScore = rawVecById.has(row.id) ? rawVecById.get(row.id)! : null
-      const calibratedVectorScore = vectorScore !== null && calibration
-        ? calibrateVectorScore(vectorScore, calibration)
-        : null
-      if (req.query.trim().length > 0 && bm25Score === 0 && lexicalScore < 0.15 && (calibratedVectorScore ?? 0) < 0.15) {
-        continue
-      }
-      const boost = computeBoost(row.importance, row.created_at, now)
-      const lowIdfLexicalOnly =
-        queryProfile !== null && calibratedVectorScore !== null
-          ? isLowIdfLexicalOnlyMatch(queryProfile, bm25Score, lexicalScore, row.search_tokens, fullText)
-          : false
-      const baseScore = computeHybridScore(bm25Score, lexicalScore, calibratedVectorScore, boost, {
-        rawVectorScore: vectorScore,
-        lowIdfLexicalOnly,
-      })
-      const status = (row.status || 'active') as EpisodeStatus
-      const weightedScore = baseScore * episodeStatusWeight(status)
-      const finalScore = applySameSessionBeforeVisiblePenalty(
-        Math.min(1, weightedScore),
-        req,
-        row.session_id,
-        row.created_at,
-      )
-      const projectName =
-        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
-          ? projectNames?.get(row.project_id)
-          : undefined
 
+      const scored = this.scoreCandidate(ctx, {
+        id: item.id,
+        text: item.text,
+        searchTokens: item.searchTokens,
+        defaultEmptyLex: item.defaultEmptyLex,
+        bm25ById,
+        vectors,
+        importance: item.importance,
+        recencyTs: item.updatedAt,
+        scoreMultiplier: item.scoreMultiplier,
+        sessionId: item.sessionId,
+        createdAt: item.createdAt,
+      })
+      if (!scored) continue
+
+      const projectName = this.resolveProjectName(ctx, item.projectId)
       hits.push({
-        source: 'episode',
-        id: row.id,
-        score: finalScore,
-        bm25Score,
-        lexicalScore,
-        vectorScore,
-        title: row.title,
-        content: row.summary,
-        projectId: row.project_id,
+        source: spec.source,
+        id: item.id,
+        ...scored,
+        title: item.title,
+        content: item.content,
+        projectId: item.projectId,
         ...(projectName ? { projectName } : {}),
-        sessionId: row.session_id,
-        sourceHarness: (row.source_harness || 'dsh') as HarnessId,
-        episodeStatus: status,
-        createdAt: row.created_at,
-        updatedAt: row.created_at,
+        ...(item.sessionId !== undefined ? { sessionId: item.sessionId } : {}),
+        ...(item.sourceHarness ? { sourceHarness: item.sourceHarness } : {}),
+        ...(item.episodeStatus ? { episodeStatus: item.episodeStatus } : {}),
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
       })
     }
     return { hits, suppressed }
-  }
-
-  private searchNotes(
-    req: UnifiedSearchRequest,
-    searchAllProjects: boolean,
-    projectNames: ReadonlyMap<string, string> | null,
-    ftsExpr: string | null,
-    queryTermCount: number,
-    queryProfile: QuerySignalProfile | null,
-    queryVector: Float32Array | null,
-    vecMap: ReadonlyMap<number, Float32Array> | null,
-    calibration: VectorCalibration | null,
-    fromMs: number | null,
-    toMs: number | null,
-    excludeKeySet: ReadonlySet<string>,
-    now: number,
-  ): { hits: UnifiedSearchHit[]; suppressed: number } {
-    const bm25ById = new Map<number, number>()
-    if (ftsExpr !== null) {
-      const ftsRows = (
-        searchAllProjects
-          ? this.storage.db
-              .prepare(
-                `SELECT rowid AS id, bm25(note_fts) AS rank
-                 FROM note_fts
-                 WHERE note_fts MATCH ?
-                 ORDER BY rank ASC
-                 LIMIT 50`,
-              )
-              .all(ftsExpr)
-          : this.storage.db
-              .prepare(
-                `SELECT rowid AS id, bm25(note_fts) AS rank
-                 FROM note_fts
-                 WHERE note_fts MATCH ? AND project_id = ?
-                 ORDER BY rank ASC
-                 LIMIT 40`,
-              )
-              .all(ftsExpr, req.projectId)
-      ) as { id: number; rank: number }[]
-      for (const row of ftsRows) bm25ById.set(row.id, normalizeBm25(row.rank, queryTermCount))
-    }
-
-    const { rawById: rawVecById } = scoreVectorMap(queryVector, vecMap, calibration)
-
-    const rows = (
-      searchAllProjects
-        ? this.storage.db
-            .prepare(
-              `SELECT id, project_id, session_id, title, content, search_tokens, created_at, updated_at
-               FROM notes
-               WHERE status != 'dismissed'
-               ORDER BY updated_at DESC
-               LIMIT 80`,
-            )
-            .all()
-        : this.storage.db
-            .prepare(
-              `SELECT id, project_id, session_id, title, content, search_tokens, created_at, updated_at
-               FROM notes
-               WHERE project_id = ? AND status != 'dismissed'
-               ORDER BY updated_at DESC
-               LIMIT 60`,
-            )
-            .all(req.projectId)
-    ) as unknown as NoteRowRaw[]
-
-    const hits: UnifiedSearchHit[] = []
-    let suppressed = 0
-    for (const row of rows) {
-      if (fromMs !== null && row.updated_at < fromMs) continue
-      if (toMs !== null && row.updated_at > toMs) continue
-      if (req.includeVisible !== true && excludeKeySet.has(`note:${row.id}`)) {
-        suppressed += 1
-        continue
-      }
-      const fullText = `${row.title}\n${row.content}`
-      const bm25Score = bm25ById.get(row.id) ?? 0
-      const lexicalScore = req.query.trim().length > 0 ? queryLexicalOverlap(req.query, fullText) : 0.45
-      const vectorScore = rawVecById.has(row.id) ? rawVecById.get(row.id)! : null
-      const calibratedVectorScore = vectorScore !== null && calibration
-        ? calibrateVectorScore(vectorScore, calibration)
-        : null
-      if (req.query.trim().length > 0 && bm25Score === 0 && lexicalScore < 0.15 && (calibratedVectorScore ?? 0) < 0.15) {
-        continue
-      }
-      const boost = computeBoost(60, row.updated_at, now)
-      const lowIdfLexicalOnly =
-        queryProfile !== null && calibratedVectorScore !== null
-          ? isLowIdfLexicalOnlyMatch(queryProfile, bm25Score, lexicalScore, row.search_tokens, fullText)
-          : false
-      const score = computeHybridScore(bm25Score, lexicalScore, calibratedVectorScore, boost, {
-        rawVectorScore: vectorScore,
-        lowIdfLexicalOnly,
-      })
-      const finalScore = applySameSessionBeforeVisiblePenalty(
-        Math.min(1, score),
-        req,
-        row.session_id,
-        row.created_at,
-      )
-      const projectName =
-        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
-          ? projectNames?.get(row.project_id)
-          : undefined
-
-      hits.push({
-        source: 'note',
-        id: row.id,
-        score: finalScore,
-        bm25Score,
-        lexicalScore,
-        vectorScore,
-        title: row.title,
-        content: row.content,
-        projectId: row.project_id,
-        ...(projectName ? { projectName } : {}),
-        sessionId: row.session_id,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      })
-    }
-    return { hits, suppressed }
-  }
-
-  private searchSessionHighlights(
-    req: UnifiedSearchRequest,
-    searchAllProjects: boolean,
-    projectNames: ReadonlyMap<string, string> | null,
-    ftsExpr: string | null,
-    queryTermCount: number,
-    fromMs: number | null,
-    toMs: number | null,
-    now: number,
-  ): UnifiedSearchHit[] {
-    if (ftsExpr === null) return []
-    const ftsRows = (
-      searchAllProjects
-        ? this.storage.db
-            .prepare(
-              `SELECT rowid AS id, bm25(session_highlights_fts) AS rank
-               FROM session_highlights_fts
-               WHERE session_highlights_fts MATCH ?
-               ORDER BY rank ASC
-               LIMIT 50`,
-            )
-            .all(ftsExpr)
-        : this.storage.db
-            .prepare(
-              `SELECT rowid AS id, bm25(session_highlights_fts) AS rank
-               FROM session_highlights_fts
-               WHERE session_highlights_fts MATCH ? AND project_id = ?
-               ORDER BY rank ASC
-               LIMIT 40`,
-            )
-            .all(ftsExpr, req.projectId)
-    ) as { id: number; rank: number }[]
-    if (ftsRows.length === 0) return []
-
-    const bm25ById = new Map(ftsRows.map(r => [r.id, normalizeBm25(r.rank, queryTermCount)]))
-    const ids = ftsRows.map(r => r.id)
-    const ph = ids.map(() => '?').join(', ')
-    const rows = (
-      searchAllProjects
-        ? this.storage.db
-            .prepare(
-              `SELECT id, session_id, project_id, source_harness, seq, role, content, created_at
-               FROM session_highlights
-               WHERE id IN (${ph})`,
-            )
-            .all(...ids)
-        : this.storage.db
-            .prepare(
-              `SELECT id, session_id, project_id, source_harness, seq, role, content, created_at
-               FROM session_highlights
-               WHERE project_id = ? AND id IN (${ph})`,
-            )
-            .all(req.projectId, ...ids)
-    ) as unknown as HighlightRowRaw[]
-
-    const hits: UnifiedSearchHit[] = []
-    for (const row of rows) {
-      if (req.includeVisible !== true && req.sessionId && row.session_id === req.sessionId) continue
-      if (fromMs !== null && row.created_at < fromMs) continue
-      if (toMs !== null && row.created_at > toMs) continue
-      const bm25Score = bm25ById.get(row.id) ?? 0
-      const lexicalScore = queryLexicalOverlap(req.query, row.content)
-      if (bm25Score < 0.15 && lexicalScore < 0.15) continue
-      const boost = computeBoost(45, row.created_at, now)
-      const score = 0.62 * bm25Score + 0.25 * lexicalScore + 0.13 * boost
-      const finalScore = applySameSessionBeforeVisiblePenalty(
-        Math.min(1, score),
-        req,
-        row.session_id,
-        row.created_at,
-      )
-      const projectName =
-        searchAllProjects && row.project_id !== GLOBAL_PROJECT_ID
-          ? projectNames?.get(row.project_id)
-          : undefined
-
-      hits.push({
-        source: 'session',
-        id: row.id,
-        score: finalScore,
-        bm25Score,
-        lexicalScore,
-        vectorScore: null,
-        title: `Session ${row.session_id.slice(0, 8)} #${row.seq} (${row.role})`,
-        content: row.content,
-        projectId: row.project_id,
-        ...(projectName ? { projectName } : {}),
-        sessionId: row.session_id,
-        sourceHarness: (row.source_harness || 'dsh') as HarnessId,
-        createdAt: row.created_at,
-        updatedAt: row.created_at,
-      })
-    }
-    return hits
   }
 }
 
 interface MemoryRowRaw {
-  id: number
-  project_id: string
-  category: string
-  content: string
-  search_tokens?: string
-  importance: number
-  scope: string
-  source_session_id: string | null
-  source_harness: string
-  verification_state: string
-  shareable: number
-  expires_at: number | null
-  created_at: number
-  updated_at: number
+  id: number; project_id: string; category: string; content: string; search_tokens?: string
+  importance: number; scope: string; source_session_id: string | null; source_harness: string
+  verification_state: string; created_at: number; updated_at: number
 }
-
 interface EpisodeRowRaw {
-  id: number
-  session_id: string
-  project_id: string
-  source_harness: string
-  status: string
-  title: string
-  summary: string
-  search_tokens?: string
-  importance: number
-  created_at: number
+  id: number; session_id: string; project_id: string; source_harness: string; status: string
+  title: string; summary: string; search_tokens?: string; importance: number; created_at: number
 }
-
 interface NoteRowRaw {
-  id: number
-  project_id: string
-  session_id: string | null
-  title: string
-  content: string
-  search_tokens?: string
-  created_at: number
-  updated_at: number
+  id: number; project_id: string; session_id: string | null; title: string; content: string
+  search_tokens?: string; created_at: number; updated_at: number
 }
-
 interface HighlightRowRaw {
-  id: number
-  session_id: string
-  project_id: string
-  source_harness: string
-  seq: number
-  role: string
-  content: string
-  created_at: number
+  id: number; session_id: string; project_id: string; source_harness: string
+  seq: number; role: string; content: string; created_at: number
 }
