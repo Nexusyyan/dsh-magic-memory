@@ -526,13 +526,12 @@ export function registerMemoryMcpTools(
             from: args.from,
             to: args.to,
             limit: args.limit ?? 10,
+            ...(minScore !== undefined ? { minScore } : {}),
             includeVisible: args.include_visible === true,
             recordRetrieval: true,
           },
           extra.signal,
         )
-        const hits =
-          minScore !== undefined ? res.hits.filter(h => h.score >= minScore) : res.hits
         return jsonResult({
           ok: true,
           projectId,
@@ -540,7 +539,7 @@ export function registerMemoryMcpTools(
           suppressedCount: res.suppressedCount,
           usedVectorSearch: res.usedVectorSearch,
           totalCandidates: res.totalCandidates,
-          hits,
+          hits: res.hits,
         })
       } catch (err: unknown) {
         return jsonResult({ ok: false, error: err instanceof Error ? err.message : String(err) }, true)

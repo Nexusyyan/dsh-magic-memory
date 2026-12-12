@@ -1235,12 +1235,12 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       content: 'Deskex pointer tunnel relays hidpi cursor events across macOS and Windows.',
       importance: 92,
     }).memory
-    engine.writeMemory({
+    const weakMem = engine.writeMemory({
       projectId: deskexProj.projectId,
       category: 'CONFIG_VALUES',
       content: 'Background retry queue uses tunnel log marker with low priority.',
       importance: 10,
-    })
+    }).memory
     for (const filler of [
       'Installer builds signed MSIX bundles for Windows release workflows.',
       'Clipboard sync ignores binary images larger than 20 MiB.',
@@ -1331,7 +1331,26 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect((JSON.parse(((byUnknown.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as { ok: boolean }).ok).toBe(true)
     expect(engine.getProject('nonexistent-ghost-proj')).toBeNull()
 
-    // 5. min_score filtering (default 0.34 drops low-confidence tail hits, min_score=0 disables, min_score=0.99 filters all)
+    // 5. min_score filtering runs inside UnifiedSearchEngine BEFORE limit slicing and recordRetrieval:
+    //    default 0.34 drops weakMem (without incrementing retrievalCount), min_score=0 returns it, min_score=0.99 filters all
+    const defaultFloor = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'pointer tunnel hidpi cursor events macOS Windows',
+        include_visible: true,
+      },
+    })
+    const defaultFloorJson = JSON.parse(((defaultFloor.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      totalCandidates: number
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(defaultFloorJson.hits.length).toBeGreaterThanOrEqual(1)
+    expect(defaultFloorJson.hits.every(h => h.score >= 0.34)).toBe(true)
+    expect(defaultFloorJson.hits[0]?.id).toBe(mem.id)
+    expect(defaultFloorJson.hits.some(h => h.id === weakMem.id)).toBe(false)
+    expect(engine.getMemory(weakMem.id)?.retrievalCount).toBe(0)
+
     const noFloor = await client.callTool({
       name: 'ctx_search',
       arguments: {
@@ -1342,26 +1361,13 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       },
     })
     const noFloorJson = JSON.parse(((noFloor.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
+      totalCandidates: number
       hits: Array<{ id: number; score: number }>
     }
-    expect(noFloorJson.hits.length).toBeGreaterThanOrEqual(2)
-    expect(noFloorJson.hits.some(h => h.score < 0.34)).toBe(true)
-
-    const defaultFloor = await client.callTool({
-      name: 'ctx_search',
-      arguments: {
-        project_id: 'deskex',
-        query: 'pointer tunnel hidpi cursor events macOS Windows',
-        include_visible: true,
-      },
-    })
-    const defaultFloorJson = JSON.parse(((defaultFloor.content as Array<{ text?: string }>)[0]?.text) ?? '{}') as {
-      hits: Array<{ id: number; score: number }>
-    }
-    expect(defaultFloorJson.hits.length).toBeGreaterThanOrEqual(1)
-    expect(defaultFloorJson.hits.length).toBeLessThan(noFloorJson.hits.length)
-    expect(defaultFloorJson.hits.every(h => h.score >= 0.34)).toBe(true)
-    expect(defaultFloorJson.hits[0]?.id).toBe(mem.id)
+    expect(noFloorJson.hits.length).toBeGreaterThan(defaultFloorJson.hits.length)
+    expect(noFloorJson.totalCandidates).toBeGreaterThan(defaultFloorJson.totalCandidates)
+    expect(noFloorJson.hits.some(h => h.id === weakMem.id && h.score < 0.34)).toBe(true)
+    expect(engine.getMemory(weakMem.id)?.retrievalCount).toBe(1)
 
     const strictFloor = await client.callTool({
       name: 'ctx_search',

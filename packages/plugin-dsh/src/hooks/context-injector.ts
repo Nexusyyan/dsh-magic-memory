@@ -12,6 +12,7 @@ import { createUserMessage, type ContextSnapshotSection } from '@deepseek-ai/dsh
 import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
 import {
   STATIC_MEMORY_SYSTEM_PROMPT,
+  effectiveAutoSearchPromptLength,
   extractTextContent,
   renderAutoSearchHint,
   renderBaselinePayload,
@@ -279,10 +280,16 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
     // D. Tail-only Auto-Search vague recall hint on genuine human prompts (never touches prefix)
     if (cfg.autoSearch.enabled && !isSubagent) {
       const humanPrompt = sanitizeAutoSearchPrompt(extractHumanUserPrompt(messages))
-      if (humanPrompt.length >= cfg.autoSearch.minPromptChars) {
+      if (effectiveAutoSearchPromptLength(humanPrompt) >= cfg.autoSearch.minPromptChars) {
         try {
           const latestState = service.getSessionState(sessionId)
           const existingHintedKeys = latestState?.hintedKeys ?? []
+          const sessionVisibleSinceMs =
+            latestState
+            && latestState.reanchorCount > 0
+            && latestState.baselineInjectedAt !== null
+              ? latestState.baselineInjectedAt
+              : undefined
           const searchRes = await service.search(
             {
               query: humanPrompt,
@@ -293,6 +300,9 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
               limit: cfg.autoSearch.maxHints,
               includeVisible: false,
               excludeKeys: existingHintedKeys,
+              maxEpisodesPerSession: 1,
+              sameSessionBeforeVisiblePenalty: 0.07,
+              ...(sessionVisibleSinceMs !== undefined ? { sessionVisibleSinceMs } : {}),
               recordRetrieval: false,
             },
             signal,

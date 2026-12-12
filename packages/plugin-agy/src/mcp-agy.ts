@@ -654,18 +654,17 @@ export function createMagicMemoryMcpServer(
           from: args.from,
           to: args.to,
           limit: args.limit ?? 10,
+          ...(minScore !== undefined ? { minScore } : {}),
           includeVisible: args.includeVisible ?? false,
           recordRetrieval: true,
         })
-        const hits =
-          minScore !== undefined ? res.hits.filter(h => h.score >= minScore) : res.hits
 
         const lines =
-          hits.length === 0
+          res.hits.length === 0
             ? [`No hits for "${args.query}" (suppressed visible=${res.suppressedCount}).`]
             : [
-                `Found ${hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${allProjects ? ', scope=all_projects' : ''}):`,
-                ...hits.map(h => {
+                `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${allProjects ? ', scope=all_projects' : ''}):`,
+                ...res.hits.map(h => {
                   const projectTag = h.projectName ? `, project=${h.projectName}` : ''
                   return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`
                 }),
@@ -674,7 +673,6 @@ export function createMagicMemoryMcpServer(
           projectId: allProjects ? ALL_PROJECTS_SCOPE : projectId,
           allProjects,
           ...res,
-          hits,
         })
       } catch (err: unknown) {
         return jsonTextResult(

@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   GLOBAL_PROJECT_ID,
   MemoryEngine,
+  effectiveAutoSearchPromptLength,
   isMultiRepoContainerDir,
   normalizeCanonicalPath,
   renderAutoSearchHint,
@@ -485,7 +486,7 @@ export async function handleHookEvent(
       const autoSearchQuery = sanitizeAutoSearchPrompt(cleanedInput)
       if (
         cfg.autoSearch.enabled
-        && autoSearchQuery.length >= cfg.autoSearch.minPromptChars
+        && effectiveAutoSearchPromptLength(autoSearchQuery) >= cfg.autoSearch.minPromptChars
       ) {
         const HOOK_EMBEDDING_TIMEOUT_MS = 4_000
         const hookSearchConfig: ResolvedConfig = cfg.embedding.provider !== 'off'
@@ -513,6 +514,8 @@ export async function handleHookEvent(
             limit: cfg.autoSearch.maxHints,
             includeVisible: false,
             excludeKeys: activeHintedKeys,
+            maxEpisodesPerSession: 1,
+            sameSessionBeforeVisiblePenalty: 0.07,
             ...(sessionVisibleSinceMs !== undefined ? { sessionVisibleSinceMs } : {}),
             recordRetrieval: false,
           },

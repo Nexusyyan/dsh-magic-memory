@@ -814,12 +814,12 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       importance: 90,
     }).memory
     // Seed background corpus + a weak tangential hit so score gap is well-defined
-    handle.engine.writeMemory({
+    const weakMem = handle.engine.writeMemory({
       projectId: deskexProj.projectId,
       category: 'CONFIG_VALUES',
       content: 'Telemetry heartbeat window uses 30s backoff with jitter and bridge log rotation.',
       importance: 10,
-    })
+    }).memory
     for (const filler of [
       'Installer builds signed MSIX bundles for Windows release workflows.',
       'Clipboard sync ignores binary images larger than 20 MiB.',
@@ -906,7 +906,26 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     })
     expect((exactCaseRes.structuredContent as { projectId: string }).projectId).toBe('dir:dup-beta-upper')
 
-    // 4. min_score filtering: default 0.34 drops low-confidence tail hits, min_score=0 returns them, min_score=0.99 drops all
+    // 4. min_score filtering runs inside UnifiedSearchEngine BEFORE limit slicing and recordRetrieval:
+    //    default 0.34 drops weakMem (without incrementing its retrievalCount), min_score=0 returns it, min_score=0.99 drops all
+    const defaultFiltered = await client.callTool({
+      name: 'ctx_search',
+      arguments: {
+        project_id: 'deskex',
+        query: 'dual-cursor hidpi bridge pointer coordinates',
+        includeVisible: true,
+      },
+    })
+    const defaultData = defaultFiltered.structuredContent as {
+      totalCandidates: number
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(defaultData.hits.length).toBeGreaterThanOrEqual(1)
+    expect(defaultData.hits.every(h => h.score >= 0.34)).toBe(true)
+    expect(defaultData.hits[0]?.id).toBe(strongMem.id)
+    expect(defaultData.hits.some(h => h.id === weakMem.id)).toBe(false)
+    expect(handle.engine.getMemory(weakMem.id)?.retrievalCount).toBe(0)
+
     const allUnfiltered = await client.callTool({
       name: 'ctx_search',
       arguments: {
@@ -916,23 +935,14 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
         includeVisible: true,
       },
     })
-    const unfilteredHits = (allUnfiltered.structuredContent as { hits: Array<{ id: number; score: number }> }).hits
-    expect(unfilteredHits.length).toBeGreaterThanOrEqual(2)
-    expect(unfilteredHits.some(h => h.score < 0.34)).toBe(true)
-
-    const defaultFiltered = await client.callTool({
-      name: 'ctx_search',
-      arguments: {
-        project_id: 'deskex',
-        query: 'dual-cursor hidpi bridge pointer coordinates',
-        includeVisible: true,
-      },
-    })
-    const defaultHits = (defaultFiltered.structuredContent as { hits: Array<{ id: number; score: number }> }).hits
-    expect(defaultHits.length).toBeGreaterThanOrEqual(1)
-    expect(defaultHits.length).toBeLessThan(unfilteredHits.length)
-    expect(defaultHits.every(h => h.score >= 0.34)).toBe(true)
-    expect(defaultHits[0]?.id).toBe(strongMem.id)
+    const unfilteredData = allUnfiltered.structuredContent as {
+      totalCandidates: number
+      hits: Array<{ id: number; score: number }>
+    }
+    expect(unfilteredData.hits.length).toBeGreaterThan(defaultData.hits.length)
+    expect(unfilteredData.totalCandidates).toBeGreaterThan(defaultData.totalCandidates)
+    expect(unfilteredData.hits.some(h => h.id === weakMem.id && h.score < 0.34)).toBe(true)
+    expect(handle.engine.getMemory(weakMem.id)?.retrievalCount).toBe(1)
 
     const strictFiltered = await client.callTool({
       name: 'ctx_search',

@@ -1426,4 +1426,238 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(prePathOnly.status).toBe(0)
     expect(prePathOnly.json['injectSteps']).toBeUndefined()
   })
+
+  it('wires effectiveAutoSearchPromptLength, maxEpisodesPerSession=1, and post-compaction sameSessionBeforeVisiblePenalty=0.07', async () => {
+    const repo = makeTempGitRepo()
+    const dbDir = makeTempDir()
+    const dbPath = join(dbDir, 'memory.db')
+    const seed = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    const proj = await seed.resolveAndRegisterProject(repo)
+
+    await seed.updateSettings({
+      autoSearch: {
+        enabled: true,
+        scoreThreshold: 0.58,
+        maxHints: 4,
+        minPromptChars: 13,
+      },
+    })
+
+    // Baseline-eligible rule so compaction re-anchor renders <magic-memory-baseline>
+    seed.writeMemory({
+      projectId: proj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Always verify compaction re-anchor rules before deploying.',
+      importance: 95,
+      pinned: true,
+    })
+
+    // 1. Memory matching dense 11-char CJK question (raw len 11 < 13, effective len 15 >= 13)
+    const cjkMem = seed.writeMemory({
+      projectId: proj.projectId,
+      category: 'CONFIG_VALUES',
+      content: '\u91cd\u65b0\u6388\u6743\u9700\u8981\u5237\u65b0 OAuth token\uff0c\u4ee5\u540e\u8fd8\u9700\u8981\u91cd\u65b0\u6388\u6743\u5417\u7b54\u6848\u662f\u4e0d\u9700\u8981\u3002',
+      importance: 85,
+      sourceSessionId: 'conv-prior-cjk',
+    }).memory
+
+    // 2. Identical-strength memories for post-compaction same-session penalty (0.62 vs 0.55 around 0.58 threshold)
+    const preCompactSameMem = seed.writeMemory({
+      projectId: proj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Zephyr ledger checkpoint uses crc32c validation with daily rotation.',
+      importance: 75,
+      sourceSessionId: 'conv-phase-b-1',
+    }).memory
+    const preCompactOtherMem = seed.writeMemory({
+      projectId: proj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Zephyr ledger checkpoint uses crc32c validation with weekly rotation.',
+      importance: 75,
+      sourceSessionId: 'conv-other-sess',
+    }).memory
+
+    // Unrelated background memories so SQLite FTS5 BM25 IDF is well-defined
+    for (const content of [
+      'Frontend Vite dev server listens on port 5173 with strictPort enabled.',
+      'Database WAL snapshots use VACUUM INTO followed by integrity_check.',
+      'Release workflow publishes SHA256SUMS.txt alongside macOS DMG artifacts.',
+      'Theme tokens lock dual light and dark contrast ratios inside DESIGN.md.',
+      'Installer packages native binary with hardened runtime entitlements.',
+    ]) {
+      seed.writeMemory({
+        projectId: proj.projectId,
+        category: 'ARCHITECTURE',
+        content,
+        importance: 60,
+        sourceSessionId: 'conv-bg-corpus',
+      })
+    }
+
+    // 3. Multiple episodes from the SAME prior session + one from a different session
+    const epBurst1 = seed.recordEpisode({
+      sessionId: 'prior-burst-sess',
+      projectId: proj.projectId,
+      sourceHarness: 'agy',
+      startSeq: 1,
+      endSeq: 3,
+      title: 'Mercury telemetry pipeline shard bootstrap',
+      summary: 'Configured mercury telemetry pipeline shard routing across primary collector nodes.',
+      importance: 90,
+    })
+    const epBurst2 = seed.recordEpisode({
+      sessionId: 'prior-burst-sess',
+      projectId: proj.projectId,
+      sourceHarness: 'agy',
+      startSeq: 4,
+      endSeq: 6,
+      title: 'Mercury telemetry pipeline failover probes',
+      summary: 'Tuned mercury telemetry pipeline failover probes across backup collector nodes.',
+      importance: 88,
+    })
+    const epBurst3 = seed.recordEpisode({
+      sessionId: 'prior-burst-sess',
+      projectId: proj.projectId,
+      sourceHarness: 'agy',
+      startSeq: 7,
+      endSeq: 9,
+      title: 'Mercury telemetry pipeline batch export',
+      summary: 'Verified mercury telemetry pipeline batch export across regional collector nodes.',
+      importance: 86,
+    })
+    const epOtherSess = seed.recordEpisode({
+      sessionId: 'prior-distinct-sess',
+      projectId: proj.projectId,
+      sourceHarness: 'agy',
+      startSeq: 1,
+      endSeq: 3,
+      title: 'Mercury telemetry pipeline retention audit',
+      summary: 'Documented mercury telemetry pipeline retention limits across collector nodes.',
+      importance: 85,
+    })
+    for (let i = 0; i < 12; i++) {
+      seed.recordEpisode({
+        sessionId: `prior-bg-ep-${i}`,
+        projectId: proj.projectId,
+        sourceHarness: 'agy',
+        startSeq: 1,
+        endSeq: 2,
+        title: `Unrelated UI polish milestone ${i}`,
+        summary: `Adjusted sidebar spacing and icon alignment for release batch ${i}.`,
+        importance: 50,
+      })
+    }
+    seed.dispose()
+
+    const logsDir = makeTempDir('mm-agy-phaseb-logs-')
+    const transcriptPath = join(logsDir, 'transcript.jsonl')
+    const transcriptFullPath = join(logsDir, 'transcript_full.jsonl')
+    const line0 = JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>Start phase B hook verification</USER_REQUEST>',
+    })
+    writeFileSync(transcriptFullPath, `${line0}\n`, 'utf8')
+    writeFileSync(transcriptPath, `${line0}\n`, 'utf8')
+
+    const startRes = runHookSubprocess(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-phase-b-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: 'Start phase B hook verification',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(startRes.status).toBe(0)
+
+    // A. Dense 11-char Chinese question (raw length 11 < 13, effective length 15 >= 13) triggers Auto-Search
+    const denseCjkPrompt = '\u4ee5\u540e\u8fd8\u9700\u8981\u91cd\u65b0\u6388\u6743\u5417\uff1f'
+    expect(denseCjkPrompt.length).toBe(11)
+    const cjkPre = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-phase-b-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: denseCjkPrompt,
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(cjkPre.status).toBe(0)
+    const cjkMsg = ((cjkPre.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(cjkMsg).toContain('<memory-recall-hint>')
+    expect(cjkMsg).toContain(`memory #${cjkMem.id}`)
+
+    // Short 5-char CJK chitchat (effective length 7 < 13) stays suppressed
+    const shortPre = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-phase-b-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: '\u597d\u7684\u8c22\u8c22\u5566',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(shortPre.status).toBe(0)
+    expect(shortPre.json['injectSteps']).toBeUndefined()
+
+    // B. maxEpisodesPerSession=1 keeps at most 1 episode from prior-burst-sess while still allowing prior-distinct-sess
+    const epPre = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-phase-b-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: 'How is the mercury telemetry pipeline configured across collector nodes?',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(epPre.status).toBe(0)
+    const epMsg = ((epPre.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(epMsg).toContain('<memory-recall-hint>')
+    const burstIdsPresent = [epBurst1.id, epBurst2.id, epBurst3.id].filter(id =>
+      epMsg.includes(`episode #${id}`),
+    )
+    expect(burstIdsPresent).toHaveLength(1)
+    expect(epMsg).toContain(`episode #${epOtherSess.id}`)
+
+    // C. Post-compaction sameSessionBeforeVisiblePenalty=0.07 penalizes pre-compaction same-session hit
+    //    (0.62 - 0.07 = 0.55 < 0.58) while peer hit from another session (0.62 >= 0.58) still surfaces!
+    await new Promise(r => setTimeout(r, 20))
+    const compactLine = JSON.stringify({
+      step_index: 1,
+      source: 'SYSTEM',
+      type: 'CHECKPOINT',
+      input_tokens: 4200,
+      content: '# Resuming from a compaction\n\nEarlier steps summarized.',
+    })
+    writeFileSync(transcriptFullPath, `${[line0, compactLine].join('\n')}\n`, 'utf8')
+
+    const postCompactPre = runHookSubprocess(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-phase-b-1',
+        cwd: repo,
+        transcriptPath,
+        lastUserInput: 'Check zephyr ledger checkpoint validation notes',
+      },
+      { MAGIC_MEMORY_DB: dbPath },
+    )
+    expect(postCompactPre.status).toBe(0)
+    const postCompactMsg = ((postCompactPre.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+      .map(s => s.systemMessage.systemMessage)
+      .join('\n')
+    expect(postCompactMsg).toContain('<magic-memory-baseline>')
+    expect(postCompactMsg).toContain('<memory-recall-hint>')
+    expect(postCompactMsg).toContain(`memory #${preCompactOtherMem.id}`)
+    expect(postCompactMsg).not.toContain(`memory #${preCompactSameMem.id}`)
+  })
 })
