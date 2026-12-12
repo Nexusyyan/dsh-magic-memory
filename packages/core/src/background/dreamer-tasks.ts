@@ -1,16 +1,15 @@
 /**
- * Host-agnostic Dreamer maintenance primitives & claim-safety guardrails.
+ * Host-agnostic Route-B Dreamer maintenance primitives & claim-safety guardrails.
  *
- * Route-B Simplification: retires the 5 negative/zero-ROI tasks (`map-memories`,
- * `verify`, `classify-memories`, `retrospective`, `review-user-memories`) and keeps:
- * 1. Pure-SQL `runHousekeep` (0 LLM calls): expires memories, ages episodes (30d/90d),
- *    prunes 30d+ `session_highlights` (+ FTS), cleans 14d+ `turn_queue` rows, sweeps leases.
- * 2. Upgraded `curate` (ONLY LLM task): runs `runHousekeep` as Phase A, checks an
- *    incremental watermark gate (0 LLM calls if unchanged), rotates fairly across all
- *    5 categories, and enforces `evaluateClaimSafety` under `runLeaseGuardedWrite`.
+ * Clean 2-task Route-B design:
+ * 1. `housekeep` (pure SQL, 0 LLM calls): ages episodes (30d/90d), prunes 30d+ `session_highlights` (+ FTS),
+ *    cleans 14d+ processed/failed `turn_queue` rows, and sweeps stale leases.
+ * 2. `curate` (ONLY LLM task): runs `housekeep` as Phase A, checks an incremental memory signature gate
+ *    (0 LLM calls if unchanged), rotates fairly across all 5 project categories, and enforces
+ *    `evaluateClaimSafety` under `runLeaseGuardedWrite`.
  */
 
-import type { ResolvedConfig } from '../config.js'
+import { INTERNAL_CONFIG, type ResolvedConfig } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
 import type { DreamFailureClass, DreamTaskName, MemoryRecord, ProjectMemoryCategory } from '../shared/types.js'
@@ -21,7 +20,11 @@ const HIGHLIGHT_RETENTION_DAYS = 30
 const TURN_QUEUE_RETENTION_DAYS = 14
 const MIN_CATEGORY_CURATE_ITEMS = 4
 const CURATE_CATEGORY_ORDER: readonly ProjectMemoryCategory[] = [
-  'PROJECT_RULES', 'CONSTRAINTS', 'ARCHITECTURE', 'CONFIG_VALUES', 'NAMING',
+  'PROJECT_RULES',
+  'CONSTRAINTS',
+  'ARCHITECTURE',
+  'CONFIG_VALUES',
+  'NAMING',
 ]
 
 export interface DreamTaskOutcome {
@@ -35,7 +38,6 @@ export interface DreamTaskOutcome {
 }
 
 export interface HousekeepStats {
-  readonly expiredArchived: number
   readonly episodesCooled: number
   readonly episodesHistoric: number
   readonly highlightsPruned: number
@@ -88,44 +90,16 @@ export function runHousekeep(
   lease: LeaseHandle,
   now: number = Date.now(),
 ): { readonly ok: true; readonly stats: HousekeepStats } | { readonly ok: false; readonly reason: 'lease_lost' } {
-  const expiredRows = engine
-    .listMemories({ projectId, scope: 'project', status: 'active', limit: 200 })
-    .filter(m => m.expiresAt !== null && m.expiresAt <= now)
-
   const guarded = engine.leases.runLeaseGuardedWrite(lease, () => {
-    let expiredArchived = 0
-    for (const m of expiredRows) {
-      if (!m.pinned && m.category !== 'PROJECT_RULES') {
-        engine.archiveMemory(m.id, projectId, 'expired')
-        expiredArchived += 1
-      }
-    }
-
     const aged = engine.ageEpisodes(projectId, now)
-
-    const highlightCutoff = now - HIGHLIGHT_RETENTION_DAYS * 86_400_000
-    const oldHighlights = engine.storage.db
-      .prepare('SELECT id FROM session_highlights WHERE project_id = ? AND created_at < ?')
-      .all(projectId, highlightCutoff) as { id: number }[]
-    let highlightsPruned = 0
-    if (oldHighlights.length > 0) {
-      const delFts = engine.storage.db.prepare('DELETE FROM session_highlights_fts WHERE rowid = ?')
-      for (const row of oldHighlights) delFts.run(row.id)
-      highlightsPruned = Number(
-        engine.storage.db
-          .prepare('DELETE FROM session_highlights WHERE project_id = ? AND created_at < ?')
-          .run(projectId, highlightCutoff).changes,
-      )
-    }
-
+    const highlightsPruned = engine.pruneOldHighlights(HIGHLIGHT_RETENTION_DAYS, projectId, now)
     const turnCutoff = now - TURN_QUEUE_RETENTION_DAYS * 86_400_000
     const turnsPruned =
       engine.turnQueue.pruneProcessedTurns(TURN_QUEUE_RETENTION_DAYS, now)
       + Number(engine.storage.db.prepare("DELETE FROM turn_queue WHERE status = 'failed' AND created_at < ?").run(turnCutoff).changes)
     const leasesCleaned = engine.leases.cleanupStaleLeases().cleaned
-    const totalMutations = expiredArchived + aged.cooled + aged.archivedToHistoric + highlightsPruned + turnsPruned + leasesCleaned
+    const totalMutations = aged.cooled + aged.archivedToHistoric + highlightsPruned + turnsPruned + leasesCleaned
     return {
-      expiredArchived,
       episodesCooled: aged.cooled,
       episodesHistoric: aged.archivedToHistoric,
       highlightsPruned,
@@ -139,7 +113,45 @@ export function runHousekeep(
 }
 
 export async function executeDreamTask(params: DreamTaskParams): Promise<DreamTaskOutcome> {
-  return params.taskName === 'curate' ? runCurateTask(params) : skipped('Task retired in Route-B simplification')
+  if (params.taskName === 'housekeep') {
+    const hkRes = runHousekeep(params.engine, params.projectId, params.lease)
+    if (!hkRes.ok) {
+      return failed('lease_lost', 'Lease lost before write commit', 'Dreamer task lost conflict-domain lease mid-run', null)
+    }
+    const hk = hkRes.stats
+    return hk.totalMutations > 0
+      ? housekeepOnlySuccess(hk, 'pure-SQL maintenance complete')
+      : skipped('No housekeeping work due')
+  }
+  return runCurateTask(params)
+}
+
+function readActiveMemorySignature(engine: MemoryEngine, projectId: string): string {
+  const row = engine.storage.db
+    .prepare(
+      `SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(MAX(updated_at), 0) AS max_upd
+       FROM memories WHERE project_id = ? AND scope = 'project' AND status = 'active'`,
+    )
+    .get(projectId) as { cnt: number; max_id: number; max_upd: number } | undefined
+  return `${Number(row?.cnt ?? 0)}:${Number(row?.max_id ?? 0)}:${Number(row?.max_upd ?? 0)}`
+}
+
+function hasNewOrUpdatedMemoriesSinceLastCurate(engine: MemoryEngine, projectId: string): boolean {
+  const lastRun = engine.storage.db
+    .prepare(
+      `SELECT summary, finished_at FROM dream_runs
+       WHERE project_id = ? AND task_name = 'curate' AND status = 'success' AND model_used IS NOT NULL
+       ORDER BY finished_at DESC, id DESC LIMIT 1`,
+    )
+    .get(projectId) as { summary: string; finished_at: number } | undefined
+  if (!lastRun) return true
+
+  const sigMatch = /\[sig=(\d+:\d+:\d+)\]/.exec(lastRun.summary)
+  const currentSig = readActiveMemorySignature(engine, projectId)
+  if (sigMatch) return currentSig !== sigMatch[1]
+
+  const maxUpd = Number(currentSig.split(':')[2] ?? 0)
+  return maxUpd > lastRun.finished_at
 }
 
 function selectNextCurateCategory(
@@ -186,32 +198,8 @@ function selectNextCurateCategory(
   return { category: candidates[0]!.category, items: candidates[0]!.items }
 }
 
-function hasNewOrUpdatedMemoriesSinceLastCurate(
-  engine: MemoryEngine,
-  projectId: string,
-  preHousekeepEpoch: number,
-): boolean {
-  const lastRun = engine.storage.db
-    .prepare(
-      `SELECT summary, finished_at FROM dream_runs
-       WHERE project_id = ? AND task_name = 'curate' AND status = 'success' AND model_used IS NOT NULL
-       ORDER BY finished_at DESC, id DESC LIMIT 1`,
-    )
-    .get(projectId) as { summary: string; finished_at: number } | undefined
-  if (!lastRun) return true
-
-  const maxRow = engine.storage.db
-    .prepare("SELECT MAX(updated_at) AS max_updated FROM memories WHERE project_id = ? AND scope = 'project' AND status = 'active'")
-    .get(projectId) as { max_updated: number | null } | undefined
-  if (maxRow?.max_updated !== null && maxRow?.max_updated !== undefined && maxRow.max_updated > lastRun.finished_at) {
-    return true
-  }
-  const epochMatch = /\[epoch=(\d+)\]/.exec(lastRun.summary)
-  return epochMatch ? preHousekeepEpoch > Number(epochMatch[1]) : false
-}
-
 const formatHk = (hk: HousekeepStats): string =>
-  `expired=${hk.expiredArchived}, episodes=${hk.episodesCooled}c/${hk.episodesHistoric}h, highlights=${hk.highlightsPruned}, turns=${hk.turnsPruned}, leases=${hk.leasesCleaned}`
+  `episodes=${hk.episodesCooled}c/${hk.episodesHistoric}h, highlights=${hk.highlightsPruned}, turns=${hk.turnsPruned}, leases=${hk.leasesCleaned}`
 
 const housekeepOnlySuccess = (hk: HousekeepStats, note: string): DreamTaskOutcome => ({
   status: 'success',
@@ -226,7 +214,6 @@ const housekeepOnlySuccess = (hk: HousekeepStats, note: string): DreamTaskOutcom
 async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, projectId, lease, signal } = params
   const now = Date.now()
-  const preHousekeepEpoch = engine.getProject(projectId)?.memoryEpoch ?? 0
 
   // Phase A (pure SQL, 0 LLM calls): housekeep
   const hkRes = runHousekeep(engine, projectId, lease, now)
@@ -234,7 +221,7 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
   const hk = hkRes.stats
 
   // Incremental watermark gate: skip LLM if zero new/updated memories since last curate
-  if (!hasNewOrUpdatedMemoriesSinceLastCurate(engine, projectId, preHousekeepEpoch)) {
+  if (!hasNewOrUpdatedMemoriesSinceLastCurate(engine, projectId)) {
     return hk.totalMutations > 0
       ? housekeepOnlySuccess(hk, 'LLM curation skipped (no new/updated memories)')
       : skipped('No new or updated memories since last curate run')
@@ -264,8 +251,8 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
       '</curate>',
     ].join('\n'),
     userPrompt: targetItems.map(m => `<memory id="${m.id}" imp="${m.importance}">${m.content}</memory>`).join('\n'),
-    maxTokens: config.dreamer.maxOutputTokens,
-    timeoutMs: config.dreamer.timeoutMs,
+    maxTokens: INTERNAL_CONFIG.dreamerMaxOutputTokens,
+    timeoutMs: config.llm.timeoutMs || INTERNAL_CONFIG.dreamerTimeoutMs,
     purpose: 'magic-memory-dream-curate',
     signal,
   })
@@ -318,10 +305,10 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
   })
 
   if (!guarded.ok) return failed('lease_lost', 'Lease lost before write commit', 'Dreamer task lost conflict-domain lease mid-run', null)
-  const postEpoch = engine.getProject(projectId)?.memoryEpoch ?? 0
+  const postSig = readActiveMemorySignature(engine, projectId)
   return {
     status: 'success',
-    summary: `Curated ${targetCategory} (${targetItems.length} scanned, ${guarded.value} mutations; ${formatHk(hk)}) [epoch=${postEpoch}]`,
+    summary: `Curated ${targetCategory} (${targetItems.length} scanned, ${guarded.value} mutations; ${formatHk(hk)}) [sig=${postSig}]`,
     itemsProcessed: targetItems.length + hk.totalMutations,
     mutationsApplied: guarded.value,
     modelUsed,

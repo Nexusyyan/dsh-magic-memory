@@ -1,6 +1,6 @@
 /**
  * Unified hybrid search across project memories, global user profile, session episodes,
- * opt-in notes, and opt-in session highlights.
+ * and opt-in session highlights.
  *
  * Strictly monotonic Noisy-OR fusion + continuous within-project IDF specificity scaling
  * + adaptive p50/IQR anisotropy calibration (offline mode simply sets v = 0).
@@ -296,7 +296,7 @@ export class UnifiedSearchEngine {
       normalizedQueryTerms,
       ftsExpr,
       queryNgrams: hasQuery ? extractCharNgrams(req.query) : new Set(),
-      idfProfile: hasQuery ? this.buildQueryIdfProfile(normalizedQueryTerms, searchAllProjects, req.projectId, now) : null,
+      idfProfile: hasQuery ? this.buildQueryIdfProfile(normalizedQueryTerms, searchAllProjects, req.projectId) : null,
       categoryFilter: req.categories?.length ? new Set<MemoryCategory>(req.categories) : null,
       fromMs: parseDateBound(req.from, false),
       toMs: parseDateBound(req.to, true),
@@ -341,34 +341,6 @@ export class UnifiedSearchEngine {
             episodeStatus: status,
           }
         },
-      })
-      candidates.push(...res.hits)
-      suppressedCount += res.suppressed
-    }
-    if (sources.has('note')) {
-      const res = this.searchTableSource<NoteRowRaw>(ctx, vecBundle?.note ?? null, {
-        source: 'note',
-        ftsTable: 'note_fts',
-        table: 'notes',
-        cols: 'id, project_id, session_id, title, content, search_tokens, created_at, updated_at',
-        orderBy: 'updated_at DESC',
-        ftsLimit: ctx.searchAllProjects ? 50 : 40,
-        fallbackLimit: ctx.searchAllProjects ? 80 : 60,
-        extraWhere: "status != 'dismissed'",
-        adapt: row => ({
-          id: row.id,
-          projectId: row.project_id,
-          sessionId: row.session_id,
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-          text: `${row.title}\n${row.content}`,
-          searchTokens: row.search_tokens,
-          defaultEmptyLex: 0.45,
-          importance: 60,
-          checkSessionVisibility: false,
-          title: row.title,
-          content: row.content,
-        }),
       })
       candidates.push(...res.hits)
       suppressedCount += res.suppressed
@@ -433,9 +405,8 @@ export class UnifiedSearchEngine {
     memVecMap: Map<number, Float32Array> | null
     memory: SourceVectorScores | null
     episode: SourceVectorScores | null
-    note: SourceVectorScores | null
   } {
-    const loadRaw = (kind: 'memory' | 'episode' | 'note') => {
+    const loadRaw = (kind: 'memory' | 'episode') => {
       if (!sources.has(kind)) return { map: null, raw: null }
       const map = this.embeddings.loadEmbeddingsForKind(kind, config.embedding)
       const raw = new Map<number, number>()
@@ -444,10 +415,9 @@ export class UnifiedSearchEngine {
     }
     const mem = loadRaw('memory')
     const ep = loadRaw('episode')
-    const note = loadRaw('note')
 
     const allSims: number[] = []
-    for (const raw of [mem.raw, ep.raw, note.raw]) {
+    for (const raw of [mem.raw, ep.raw]) {
       if (raw) for (const s of raw.values()) allSims.push(s)
     }
     if (allSims.length < MIN_ADAPTIVE_VECTOR_CORPUS && !mem.map) {
@@ -470,26 +440,26 @@ export class UnifiedSearchEngine {
       }
       return { rawById, calById, candidateIds }
     }
-    return { memVecMap: mem.map, memory: finalize(mem.raw), episode: finalize(ep.raw), note: finalize(note.raw) }
+    return { memVecMap: mem.map, memory: finalize(mem.raw), episode: finalize(ep.raw) }
   }
 
-  private buildQueryIdfProfile(terms: readonly string[], searchAll: boolean, projectId: string, now: number): QueryIdfProfile | null {
+  private buildQueryIdfProfile(terms: readonly string[], searchAll: boolean, projectId: string): QueryIdfProfile | null {
     if (searchAll || projectId === GLOBAL_PROJECT_ID || terms.length === 0) return null
     const countRow = this.storage.db
-      .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE project_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)")
-      .get(projectId, now) as { cnt?: number } | undefined
+      .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE project_id = ? AND status = 'active'")
+      .get(projectId) as { cnt?: number } | undefined
     const totalActive = Number(countRow?.cnt ?? 0)
     if (totalActive < MIN_PROJECT_DOCS_FOR_IDF) return null
 
     const dfStmt = this.storage.db.prepare(
       `SELECT COUNT(*) AS cnt FROM memory_fts f JOIN memories m ON m.id = f.rowid
-       WHERE memory_fts MATCH ? AND m.project_id = ? AND m.status = 'active' AND (m.expires_at IS NULL OR m.expires_at > ?)`,
+       WHERE memory_fts MATCH ? AND m.project_id = ? AND m.status = 'active'`,
     )
     const termIdfs = new Map<string, number>()
     let totalIdfSum = 0
     let minTermPower = 1
     for (const term of terms) {
-      const dfRow = dfStmt.get(`"${term.replaceAll('"', '""')}"`, projectId, now) as { cnt?: number } | undefined
+      const dfRow = dfStmt.get(`"${term.replaceAll('"', '""')}"`, projectId) as { cnt?: number } | undefined
       const idf = computeTermIdf(Number(dfRow?.cnt ?? 0), totalActive)
       termIdfs.set(term, idf)
       totalIdfSum += idf
@@ -499,7 +469,7 @@ export class UnifiedSearchEngine {
   }
 
   private runFtsQuery(
-    ftsTable: 'memory_fts' | 'episode_fts' | 'note_fts' | 'session_highlights_fts',
+    ftsTable: 'memory_fts' | 'episode_fts' | 'session_highlights_fts',
     ctx: SearchContext,
     limit: number,
     scopeByProject: boolean,
@@ -603,11 +573,11 @@ export class UnifiedSearchEngine {
     const rows = (
       ctx.hasQuery && candidateIds.size > 0
         ? this.storage.db
-            .prepare(`SELECT ${cols} FROM memories WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND id IN (${Array.from(candidateIds).map(() => '?').join(', ')})`)
-            .all(ctx.now, ...candidateIds)
+            .prepare(`SELECT ${cols} FROM memories WHERE status = 'active' AND id IN (${Array.from(candidateIds).map(() => '?').join(', ')})`)
+            .all(...candidateIds)
         : this.storage.db
-            .prepare(`SELECT ${cols} FROM memories WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?) ORDER BY ${ctx.hasQuery ? 'importance DESC, updated_at DESC LIMIT 150' : 'pinned DESC, importance DESC, updated_at DESC LIMIT 200'}`)
-            .all(ctx.now)
+            .prepare(`SELECT ${cols} FROM memories WHERE status = 'active' ORDER BY ${ctx.hasQuery ? 'importance DESC, updated_at DESC LIMIT 150' : 'pinned DESC, importance DESC, updated_at DESC LIMIT 200'}`)
+            .all()
     ) as unknown as MemoryRowRaw[]
 
     const visibleByBucket =
@@ -686,9 +656,9 @@ export class UnifiedSearchEngine {
     ctx: SearchContext,
     vectors: SourceVectorScores | null,
     spec: {
-      readonly source: 'episode' | 'note' | 'session'
-      readonly ftsTable: 'episode_fts' | 'note_fts' | 'session_highlights_fts'
-      readonly table: 'session_episodes' | 'notes' | 'session_highlights'
+      readonly source: 'episode' | 'session'
+      readonly ftsTable: 'episode_fts' | 'session_highlights_fts'
+      readonly table: 'session_episodes' | 'session_highlights'
       readonly cols: string
       readonly orderBy: string
       readonly ftsLimit: number
@@ -805,10 +775,6 @@ interface MemoryRowRaw {
 interface EpisodeRowRaw {
   id: number; session_id: string; project_id: string; source_harness: string; status: string
   title: string; summary: string; search_tokens?: string; importance: number; created_at: number
-}
-interface NoteRowRaw {
-  id: number; project_id: string; session_id: string | null; title: string; content: string
-  search_tokens?: string; created_at: number; updated_at: number
 }
 interface HighlightRowRaw {
   id: number; session_id: string; project_id: string; source_harness: string

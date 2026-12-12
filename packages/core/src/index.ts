@@ -1,5 +1,5 @@
 /**
- * `@magic-memory/core` — zero-host-dependency shared memory engine barrel export.
+ * `@magic-memory/core` -- zero-host-dependency shared memory engine barrel export.
  */
 
 export * from './shared/types.js'
@@ -20,5 +20,9 @@ export * from './prompt/builder.js'
 export * from './background/extractor.js'
 export * from './background/dreamer-tasks.js'
 export * from './background/dreamer.js'
+export * from './background/queue-worker.js'
+export * from './engine/memory-store.js'
+export * from './engine/settings-service.js'
+export * from './engine/maintenance-service.js'
 export * from './engine/memory-engine.js'
 export * from './engine/rpc-dispatcher.js'

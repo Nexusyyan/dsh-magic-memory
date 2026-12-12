@@ -1,25 +1,16 @@
 /**
- * Calm-Memory asynchronous turn queue (`turn_queue` + `batch_receipts`).
+ * Calm-Memory asynchronous turn queue (`turn_queue`).
  *
- * Key reliability properties:
  * - Head+tail truncation at 20,000 chars preserving final conclusions/verdicts.
- * - `event_id` idempotency with `:revN` continuation suffixes when a turn grows.
  * - `ON CONFLICT(content_hash)` exact deduplication.
- * - Calm-Memory debounce: process after 300s idle since newest turn OR 900s max wait since oldest turn.
- * - Partitioned atomic claiming by `(source_harness, project_id, session_id)`.
- * - Interleaved fresh/retry batch scheduling to prevent starvation.
- * - Poison-pill protection: after `RETRY_SPLIT_AFTER` (3) failed attempts, splits batch to single-item isolation.
- * - Crash-replay idempotency via deterministic `batch_id` + `batch_receipts`.
+ * - Calm-Memory debounce: 300s idle since newest turn OR 900s max wait since oldest turn.
+ * - Partitioned atomic claiming by `(source_harness, project_id, session_id)` ordered by `attempt_count ASC, id ASC`.
+ * - Poison-pill protection: once `attempt_count >= RETRY_SPLIT_AFTER` (3), isolates to `LIMIT 1`.
+ * - Strictly read-only `shouldProcessQueue()` and `getQueueStats()`.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import type {
-  BatchClaim,
-  HarnessId,
-  TurnQueueItem,
-  TurnQueueStats,
-  TurnQueueStatus,
-} from '../shared/types.js'
+import type { BatchClaim, HarnessId, TurnQueueItem, TurnQueueStats, TurnQueueStatus } from '../shared/types.js'
 import type { MemoryDatabase } from './database.js'
 
 export const MAX_TURN_FIELD_CHARS = 20_000
@@ -54,413 +45,153 @@ export interface ShouldProcessDecision {
   readonly newestPendingAt: number | null
 }
 
-export interface BatchReceiptRecord {
-  readonly batchId: string
-  readonly result: unknown
-  readonly committedAt: number
-}
-
-/**
- * Truncate large turn text preserving both the opening context (head) and
- * the final resolution/conclusion (tail) within `maxChars`.
- */
+/** Truncate large turn text preserving opening context (head) and final resolution (tail) within `maxChars`. */
 export function truncateHeadTail(text: string, maxChars: number = MAX_TURN_FIELD_CHARS): string {
   if (text.length <= maxChars) return text
-  const omitted = text.length - maxChars
-  const marker = `\n\n...[truncated ${omitted} chars]...\n\n`
+  const marker = `\n\n...[truncated ${text.length - maxChars} chars]...\n\n`
   const budget = Math.max(0, maxChars - marker.length)
   if (budget <= 0) return text.slice(0, maxChars)
   const headLen = Math.floor(budget * 0.6)
-  const tailLen = budget - headLen
-  return text.slice(0, headLen) + marker + text.slice(text.length - tailLen)
+  return text.slice(0, headLen) + marker + text.slice(text.length - (budget - headLen))
 }
 
-function computeTurnContentHash(
-  sourceHarness: HarnessId,
-  projectId: string,
-  sessionId: string,
-  userPrompt: string,
-  assistantResponse: string,
-  toolSummary: string,
-): string {
-  return createHash('sha256')
-    .update(`${sourceHarness}\0${projectId}\0${sessionId}\0${userPrompt}\0${assistantResponse}\0${toolSummary}`)
-    .digest('hex')
-}
-
-function deriveDeterministicBatchId(
-  sourceHarness: HarnessId,
-  projectId: string,
-  sessionId: string,
-  items: readonly TurnQueueItem[],
-): string {
-  const sig = items.map(item => `${item.id}:${item.contentHash}`).join(',')
-  const digest = createHash('sha256')
-    .update(`${sourceHarness}\0${projectId}\0${sessionId}\0${sig}`)
-    .digest('hex')
-    .slice(0, 24)
-  return `batch_${digest}`
+function computeTurnHash(harness: HarnessId, projectId: string, sessionId: string, prompt: string, reply: string, tools: string): string {
+  return createHash('sha256').update(`${harness}\0${projectId}\0${sessionId}\0${prompt}\0${reply}\0${tools}`).digest('hex')
 }
 
 export class TurnQueueManager {
-  private preferRetryNext = false
-
   constructor(private readonly storage: MemoryDatabase) {}
 
   enqueueTurn(input: EnqueueTurnInput): EnqueueTurnResult {
     const userPrompt = truncateHeadTail(input.userPrompt.trim(), MAX_TURN_FIELD_CHARS)
     const assistantResponse = truncateHeadTail(input.assistantResponse.trim(), MAX_TURN_FIELD_CHARS)
     const toolSummary = truncateHeadTail((input.toolSummary ?? '').trim(), MAX_TURN_FIELD_CHARS)
+    const eventId = input.eventId?.trim() || null
     const now = input.createdAt ?? Date.now()
-    const contentHash = computeTurnContentHash(
-      input.sourceHarness,
-      input.projectId,
-      input.sessionId,
-      userPrompt,
-      assistantResponse,
-      toolSummary,
-    )
+    const contentHash = computeTurnHash(input.sourceHarness, input.projectId, input.sessionId, userPrompt, assistantResponse, toolSummary)
 
     return this.storage.transaction(() => {
-      const existing = this.storage.db
-        .prepare('SELECT * FROM turn_queue WHERE content_hash = ?')
-        .get(contentHash) as TurnQueueRow | undefined
-      if (existing) {
-        return { action: 'deduplicated' as const, item: mapTurnQueueRow(existing) }
-      }
-
-      let resolvedEventId: string | null = null
-      const rawEventId = input.eventId?.trim() ?? ''
-      if (rawEventId.length > 0) {
-        const baseEventId = rawEventId.replace(/:rev\d+$/, '')
-        const related = this.storage.db
-          .prepare(
-            `SELECT event_id FROM turn_queue
-             WHERE source_harness = ? AND project_id = ? AND session_id = ?
-               AND (event_id = ? OR event_id LIKE ?)`,
-          )
-          .all(
-            input.sourceHarness,
-            input.projectId,
-            input.sessionId,
-            baseEventId,
-            `${baseEventId}:rev%`,
-          ) as { event_id: string | null }[]
-
-        if (related.length === 0) {
-          resolvedEventId = baseEventId
-        } else {
-          let maxRev = 1
-          for (const r of related) {
-            if (!r.event_id) continue
-            const m = /:rev(\d+)$/.exec(r.event_id)
-            if (m) {
-              const rev = Number(m[1])
-              if (Number.isFinite(rev) && rev > maxRev) maxRev = rev
-            }
-          }
-          resolvedEventId = `${baseEventId}:rev${maxRev + 1}`
-        }
-      }
-
-      const res = this.storage.db
-        .prepare(
-          `INSERT OR IGNORE INTO turn_queue (
-             content_hash, source_harness, project_id, session_id, event_id,
-             user_prompt, assistant_response, tool_summary, status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-        )
-        .run(
-          contentHash,
-          input.sourceHarness,
-          input.projectId,
-          input.sessionId,
-          resolvedEventId,
-          userPrompt,
-          assistantResponse,
-          toolSummary,
-          now,
-        )
+      const res = this.storage.db.prepare(
+        `INSERT OR IGNORE INTO turn_queue (
+           content_hash, source_harness, project_id, session_id, event_id,
+           user_prompt, assistant_response, tool_summary, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      ).run(contentHash, input.sourceHarness, input.projectId, input.sessionId, eventId, userPrompt, assistantResponse, toolSummary, now)
 
       if (Number(res.changes) === 0) {
-        const dedup = this.storage.db
-          .prepare('SELECT * FROM turn_queue WHERE content_hash = ?')
-          .get(contentHash) as unknown as TurnQueueRow
-        return { action: 'deduplicated' as const, item: mapTurnQueueRow(dedup) }
+        const existing = this.storage.db.prepare('SELECT * FROM turn_queue WHERE content_hash = ?').get(contentHash) as Record<string, unknown>
+        return { action: 'deduplicated' as const, item: mapTurnQueueRow(existing) }
       }
-
-      const inserted = this.storage.db
-        .prepare('SELECT * FROM turn_queue WHERE id = ?')
-        .get(Number(res.lastInsertRowid)) as unknown as TurnQueueRow
+      const inserted = this.storage.db.prepare('SELECT * FROM turn_queue WHERE id = ?').get(Number(res.lastInsertRowid)) as Record<string, unknown>
       return { action: 'enqueued' as const, item: mapTurnQueueRow(inserted) }
     })
   }
 
-  /** Reclaim expired `claimed` turns back to `pending` so crashed workers never stall the queue. */
   reclaimExpiredLeases(now: number = Date.now()): number {
-    return this.storage.transaction(() => {
-      const res = this.storage.db
-        .prepare(
-          `UPDATE turn_queue
-           SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL
-           WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
-        )
-        .run(now)
-      return Number(res.changes)
-    })
+    return this.storage.transaction(() => this.reclaimExpiredLeasesInTx(now))
   }
 
-  /**
-   * Calm-Memory debounce gate:
-   * - Processes once the newest pending turn has been idle for `idleSeconds` (default 300s), OR
-   * - Once the oldest pending turn has waited at least `maxWaitSeconds` (default 900s), OR
-   * - Immediately when `force: true`.
-   */
-  shouldProcessQueue(options: {
-    readonly now?: number
-    readonly idleSeconds?: number
-    readonly maxWaitSeconds?: number
-    readonly force?: boolean
-  } = {}): ShouldProcessDecision {
+  private reclaimExpiredLeasesInTx(now: number): number {
+    const res = this.storage.db.prepare(
+      `UPDATE turn_queue
+       SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL
+       WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+    ).run(now)
+    return Number(res.changes)
+  }
+
+  /** Strictly read-only Calm-Memory debounce gate counting expired claimed leases as pending. */
+  shouldProcessQueue(options: { readonly now?: number; readonly idleSeconds?: number; readonly maxWaitSeconds?: number; readonly force?: boolean } = {}): ShouldProcessDecision {
     const now = options.now ?? Date.now()
     const idleMs = Math.max(0, (options.idleSeconds ?? DEFAULT_IDLE_DEBOUNCE_SECONDS) * 1000)
     const maxWaitMs = Math.max(0, (options.maxWaitSeconds ?? DEFAULT_MAX_WAIT_SECONDS) * 1000)
 
-    if (!this.storage.readOnly) {
-      this.reclaimExpiredLeases(now)
-    }
-
-    const agg = this.storage.db
-      .prepare(
-        `SELECT COUNT(*) AS cnt, MIN(created_at) AS oldest, MAX(created_at) AS newest
-         FROM turn_queue
-         WHERE status = 'pending'`,
-      )
-      .get() as { cnt: number; oldest: number | null; newest: number | null }
+    const agg = this.storage.db.prepare(
+      `SELECT COUNT(*) AS cnt, MIN(created_at) AS oldest, MAX(created_at) AS newest
+       FROM turn_queue
+       WHERE status = 'pending' OR (status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)`,
+    ).get(now) as { cnt: number; oldest: number | null; newest: number | null }
 
     const pendingCount = Number(agg?.cnt ?? 0)
     const oldestPendingAt = agg?.oldest ?? null
     const newestPendingAt = agg?.newest ?? null
-
     if (pendingCount === 0 || oldestPendingAt === null || newestPendingAt === null) {
-      return {
-        shouldProcess: false,
-        reason: 'queue_empty',
-        pendingCount: 0,
-        oldestPendingAt: null,
-        newestPendingAt: null,
-      }
+      return { shouldProcess: false, reason: 'queue_empty', pendingCount: 0, oldestPendingAt: null, newestPendingAt: null }
     }
-
-    if (options.force) {
-      return {
-        shouldProcess: true,
-        reason: 'forced',
-        pendingCount,
-        oldestPendingAt,
-        newestPendingAt,
-      }
-    }
-
-    if (now - newestPendingAt >= idleMs) {
-      return {
-        shouldProcess: true,
-        reason: 'idle_debounce_reached',
-        pendingCount,
-        oldestPendingAt,
-        newestPendingAt,
-      }
-    }
-
-    if (now - oldestPendingAt >= maxWaitMs) {
-      return {
-        shouldProcess: true,
-        reason: 'max_wait_reached',
-        pendingCount,
-        oldestPendingAt,
-        newestPendingAt,
-      }
-    }
-
-    return {
-      shouldProcess: false,
-      reason: 'debouncing',
-      pendingCount,
-      oldestPendingAt,
-      newestPendingAt,
-    }
+    if (options.force) return { shouldProcess: true, reason: 'forced', pendingCount, oldestPendingAt, newestPendingAt }
+    if (now - newestPendingAt >= idleMs) return { shouldProcess: true, reason: 'idle_debounce_reached', pendingCount, oldestPendingAt, newestPendingAt }
+    if (now - oldestPendingAt >= maxWaitMs) return { shouldProcess: true, reason: 'max_wait_reached', pendingCount, oldestPendingAt, newestPendingAt }
+    return { shouldProcess: false, reason: 'debouncing', pendingCount, oldestPendingAt, newestPendingAt }
   }
 
-  /**
-   * Atomically claim one partition-scoped `(source_harness, project_id, session_id)` batch.
-   * Interleaves fresh (`attempt_count = 0`) and retry (`attempt_count > 0`) turns so neither
-   * starves the other, and splits poison-pill retries (`attempt_count >= RETRY_SPLIT_AFTER`)
-   * down to single-turn batches.
-   */
-  claimBatch(options: {
-    readonly batchSize?: number
-    readonly leaseMs?: number
-    readonly now?: number
-    readonly preferRetry?: boolean
-  } = {}): BatchClaim | null {
+  /** Atomically claim one partition-scoped batch ordered by `attempt_count ASC, id ASC`, isolating poison pills (`attempt_count >= 3`) to `LIMIT 1`. */
+  claimBatch(options: { readonly batchSize?: number; readonly leaseMs?: number; readonly now?: number } = {}): BatchClaim | null {
     const now = options.now ?? Date.now()
     const batchSize = Math.max(1, Math.min(100, options.batchSize ?? DEFAULT_BATCH_SIZE))
     const leaseMs = Math.max(10_000, options.leaseMs ?? DEFAULT_CLAIM_LEASE_MS)
-    const preferRetry = options.preferRetry ?? this.preferRetryNext
 
     return this.storage.transaction(() => {
-      this.storage.db
-        .prepare(
-          `UPDATE turn_queue
-           SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL
-           WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
-        )
-        .run(now)
-
-      const findFirst = (retryPool: boolean): TurnQueueRow | undefined => {
-        const cmp = retryPool ? 'attempt_count > 0' : 'attempt_count = 0'
-        return this.storage.db
-          .prepare(`SELECT * FROM turn_queue WHERE status = 'pending' AND ${cmp} ORDER BY id ASC LIMIT 1`)
-          .get() as TurnQueueRow | undefined
-      }
-
-      let seed = findFirst(preferRetry)
-      let isRetryBatch = preferRetry
-      if (!seed) {
-        seed = findFirst(!preferRetry)
-        isRetryBatch = !preferRetry
-      }
+      this.reclaimExpiredLeasesInTx(now)
+      const seed = this.storage.db
+        .prepare("SELECT * FROM turn_queue WHERE status = 'pending' ORDER BY attempt_count ASC, id ASC LIMIT 1")
+        .get() as Record<string, unknown> | undefined
       if (!seed) return null
 
-      // Alternate next claim preference to prevent fresh vs retry starvation
-      this.preferRetryNext = !isRetryBatch
-
-      const singleItemSplit = isRetryBatch && seed.attempt_count >= RETRY_SPLIT_AFTER
-      const effectiveLimit = singleItemSplit ? 1 : batchSize
-      const poolClause = isRetryBatch ? 'attempt_count > 0' : 'attempt_count = 0'
-
-      const rows = this.storage.db
-        .prepare(
-          `SELECT * FROM turn_queue
-           WHERE status = 'pending'
-             AND ${poolClause}
-             AND source_harness = ?
-             AND project_id = ?
-             AND session_id = ?
-           ORDER BY id ASC
-           LIMIT ?`,
-        )
-        .all(seed.source_harness, seed.project_id, seed.session_id, effectiveLimit) as unknown as TurnQueueRow[]
-
+      const isolateSingle = Number(seed['attempt_count'] ?? 0) >= RETRY_SPLIT_AFTER
+      const rows = (isolateSingle
+        ? [seed]
+        : this.storage.db.prepare(
+            `SELECT * FROM turn_queue
+             WHERE status = 'pending' AND attempt_count < ? AND source_harness = ? AND project_id = ? AND session_id = ?
+             ORDER BY attempt_count ASC, id ASC LIMIT ?`,
+          ).all(RETRY_SPLIT_AFTER, String(seed['source_harness']), String(seed['project_id']), String(seed['session_id']), batchSize)) as Record<string, unknown>[]
       if (rows.length === 0) return null
 
-      // If any item in a retry batch has reached RETRY_SPLIT_AFTER, isolate just the seed turn
-      const selectedRows =
-        isRetryBatch && rows.some(r => r.attempt_count >= RETRY_SPLIT_AFTER)
-          ? [rows[0]!]
-          : rows
-      const actualSingleSplit = isRetryBatch && selectedRows.length === 1 && selectedRows[0]!.attempt_count >= RETRY_SPLIT_AFTER
-
-      const itemsPreClaim = selectedRows.map(mapTurnQueueRow)
-      const batchId = deriveDeterministicBatchId(
-        seed.source_harness as HarnessId,
-        seed.project_id,
-        seed.session_id,
-        itemsPreClaim,
-      )
+      const batchId = `batch_${randomUUID()}`
       const leaseToken = randomUUID()
       const leaseExpiresAt = now + leaseMs
+      const ids = rows.map(r => Number(r['id']))
+      const ph = ids.map(() => '?').join(', ')
 
-      const ids = selectedRows.map(r => r.id)
-      const placeholders = ids.map(() => '?').join(', ')
       this.storage.db
-        .prepare(
-          `UPDATE turn_queue
-           SET status = 'claimed',
-               batch_id = ?,
-               lease_token = ?,
-               lease_expires_at = ?,
-               attempt_count = attempt_count + 1
-           WHERE id IN (${placeholders})`,
-        )
+        .prepare(`UPDATE turn_queue SET status = 'claimed', batch_id = ?, lease_token = ?, lease_expires_at = ?, attempt_count = attempt_count + 1 WHERE id IN (${ph})`)
         .run(batchId, leaseToken, leaseExpiresAt, ...ids)
 
-      const claimedRows = this.storage.db
-        .prepare(`SELECT * FROM turn_queue WHERE id IN (${placeholders}) ORDER BY id ASC`)
-        .all(...ids) as unknown as TurnQueueRow[]
-
+      const claimed = this.storage.db.prepare(`SELECT * FROM turn_queue WHERE id IN (${ph}) ORDER BY id ASC`).all(...ids) as Record<string, unknown>[]
       return {
         batchId,
         leaseToken,
         leaseExpiresAt,
-        sourceHarness: seed.source_harness as HarnessId,
-        projectId: seed.project_id,
-        sessionId: seed.session_id,
-        items: claimedRows.map(mapTurnQueueRow),
-        isRetryBatch,
-        singleItemSplit: actualSingleSplit,
+        sourceHarness: String(seed['source_harness']) as HarnessId,
+        projectId: String(seed['project_id']),
+        sessionId: String(seed['session_id']),
+        items: claimed.map(mapTurnQueueRow),
       }
     })
   }
 
-  acknowledgeBatch(
-    batchId: string,
-    leaseToken: string,
-    extractedSummary?: string,
-    now: number = Date.now(),
-  ): number {
-    return this.storage.transaction(() => {
-      const res = this.storage.db
-        .prepare(
-          `UPDATE turn_queue
-           SET status = 'processed',
-               lease_token = NULL,
-               lease_expires_at = NULL,
-               error = NULL,
-               extracted_summary = ?,
-               processed_at = ?
-           WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
-        )
-        .run(extractedSummary ?? null, now, batchId, leaseToken)
-      return Number(res.changes)
-    })
+  acknowledgeBatch(batchId: string, leaseToken: string, extractedSummary?: string, now: number = Date.now()): number {
+    return this.storage.transaction(() => Number(
+      this.storage.db.prepare(
+        `UPDATE turn_queue
+         SET status = 'processed', lease_token = NULL, lease_expires_at = NULL, error = NULL, extracted_summary = ?, processed_at = ?
+         WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
+      ).run(extractedSummary ?? null, now, batchId, leaseToken).changes,
+    ))
   }
 
-  releaseBatch(
-    batchId: string,
-    leaseToken: string,
-    errorMessage: string,
-    maxAttempts: number = MAX_TURN_ATTEMPTS,
-  ): { releasedToPending: number; markedFailed: number } {
+  releaseBatch(batchId: string, leaseToken: string, errorMessage: string, maxAttempts: number = MAX_TURN_ATTEMPTS): { releasedToPending: number; markedFailed: number } {
     return this.storage.transaction(() => {
       const rows = this.storage.db
-        .prepare(
-          `SELECT id, attempt_count FROM turn_queue
-           WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
-        )
+        .prepare("SELECT id, attempt_count FROM turn_queue WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'")
         .all(batchId, leaseToken) as { id: number; attempt_count: number }[]
-
+      const failStmt = this.storage.db.prepare("UPDATE turn_queue SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, error = ? WHERE id = ?")
+      const pendingStmt = this.storage.db.prepare("UPDATE turn_queue SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL, error = ? WHERE id = ?")
       let releasedToPending = 0
       let markedFailed = 0
-      const failStmt = this.storage.db.prepare(
-        `UPDATE turn_queue
-         SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, error = ?
-         WHERE id = ?`,
-      )
-      const pendingStmt = this.storage.db.prepare(
-        `UPDATE turn_queue
-         SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL, error = ?
-         WHERE id = ?`,
-      )
-
       for (const row of rows) {
-        if (row.attempt_count >= maxAttempts) {
-          failStmt.run(errorMessage, row.id)
-          markedFailed += 1
-        } else {
-          pendingStmt.run(errorMessage, row.id)
-          releasedToPending += 1
-        }
+        if (row.attempt_count >= maxAttempts) { failStmt.run(errorMessage, row.id); markedFailed += 1 }
+        else { pendingStmt.run(errorMessage, row.id); releasedToPending += 1 }
       }
       return { releasedToPending, markedFailed }
     })
@@ -468,66 +199,38 @@ export class TurnQueueManager {
 
   requeueFailedTurns(projectId?: string): number {
     return this.storage.transaction(() => {
-      if (projectId) {
-        const res = this.storage.db
-          .prepare(
-            `UPDATE turn_queue
-             SET status = 'pending', attempt_count = 0, batch_id = NULL,
-                 lease_token = NULL, lease_expires_at = NULL, error = NULL
-             WHERE status = 'failed' AND project_id = ?`,
-          )
-          .run(projectId)
-        return Number(res.changes)
-      }
-      const res = this.storage.db
-        .prepare(
-          `UPDATE turn_queue
-           SET status = 'pending', attempt_count = 0, batch_id = NULL,
-               lease_token = NULL, lease_expires_at = NULL, error = NULL
-           WHERE status = 'failed'`,
-        )
-        .run()
-      return Number(res.changes)
+      const where = projectId ? "WHERE status = 'failed' AND project_id = ?" : "WHERE status = 'failed'"
+      const params = projectId ? [projectId] : []
+      return Number(
+        this.storage.db.prepare(
+          `UPDATE turn_queue SET status = 'pending', attempt_count = 0, batch_id = NULL, lease_token = NULL, lease_expires_at = NULL, error = NULL ${where}`,
+        ).run(...params).changes,
+      )
     })
   }
 
   pruneProcessedTurns(olderThanDays = 14, now: number = Date.now()): number {
     const cutoff = now - Math.max(0, olderThanDays) * 86_400_000
-    return this.storage.transaction(() => {
-      const turnsRes = this.storage.db
-        .prepare("DELETE FROM turn_queue WHERE status = 'processed' AND processed_at IS NOT NULL AND processed_at < ?")
-        .run(cutoff)
-      this.storage.db
-        .prepare('DELETE FROM batch_receipts WHERE committed_at < ?')
-        .run(cutoff)
-      return Number(turnsRes.changes)
-    })
+    return this.storage.transaction(() =>
+      Number(this.storage.db.prepare("DELETE FROM turn_queue WHERE status = 'processed' AND processed_at IS NOT NULL AND processed_at < ?").run(cutoff).changes),
+    )
   }
 
+  /** Strictly read-only queue summary counting expired claimed leases as pending without writing. */
   getQueueStats(now: number = Date.now()): TurnQueueStats {
     const gate = this.shouldProcessQueue({ now })
-    const rows = this.storage.db
-      .prepare('SELECT status, COUNT(*) AS cnt FROM turn_queue GROUP BY status')
-      .all() as { status: string; cnt: number }[]
-
-    let pending = 0
-    let claimed = 0
-    let processed = 0
-    let failed = 0
+    const rows = this.storage.db.prepare(
+      `SELECT CASE WHEN status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? THEN 'pending' ELSE status END AS effective_status,
+              COUNT(*) AS cnt
+       FROM turn_queue GROUP BY effective_status`,
+    ).all(now) as { effective_status: string; cnt: number }[]
+    const counts: Record<TurnQueueStatus, number> = { pending: 0, claimed: 0, processed: 0, failed: 0 }
     for (const r of rows) {
-      const cnt = Number(r.cnt)
-      if (r.status === 'pending') pending = cnt
-      else if (r.status === 'claimed') claimed = cnt
-      else if (r.status === 'processed') processed = cnt
-      else if (r.status === 'failed') failed = cnt
+      if (r.effective_status in counts) counts[r.effective_status as TurnQueueStatus] = Number(r.cnt)
     }
-
     return {
-      pending,
-      claimed,
-      processed,
-      failed,
-      total: pending + claimed + processed + failed,
+      ...counts,
+      total: counts.pending + counts.claimed + counts.processed + counts.failed,
       oldestPendingAt: gate.oldestPendingAt,
       newestPendingAt: gate.newestPendingAt,
       shouldProcess: gate.shouldProcess,
@@ -537,89 +240,32 @@ export class TurnQueueManager {
 
   getRecentTurns(limit = 30, projectId?: string): TurnQueueItem[] {
     const capped = Math.max(1, Math.min(200, limit))
-    const rows = projectId
-      ? (this.storage.db
-          .prepare('SELECT * FROM turn_queue WHERE project_id = ? ORDER BY id DESC LIMIT ?')
-          .all(projectId, capped) as unknown as TurnQueueRow[])
-      : (this.storage.db
-          .prepare('SELECT * FROM turn_queue ORDER BY id DESC LIMIT ?')
-          .all(capped) as unknown as TurnQueueRow[])
+    const rows = (projectId
+      ? this.storage.db.prepare('SELECT * FROM turn_queue WHERE project_id = ? ORDER BY id DESC LIMIT ?').all(projectId, capped)
+      : this.storage.db.prepare('SELECT * FROM turn_queue ORDER BY id DESC LIMIT ?').all(capped)) as Record<string, unknown>[]
     return rows.map(mapTurnQueueRow)
   }
-
-  checkBatchReceipt(batchId: string): BatchReceiptRecord | null {
-    const row = this.storage.db
-      .prepare('SELECT batch_id, result_json, committed_at FROM batch_receipts WHERE batch_id = ?')
-      .get(batchId) as { batch_id: string; result_json: string; committed_at: number } | undefined
-    if (!row) return null
-    let result: unknown = null
-    try {
-      result = JSON.parse(row.result_json)
-    } catch {
-      result = null
-    }
-    return {
-      batchId: row.batch_id,
-      result,
-      committedAt: row.committed_at,
-    }
-  }
-
-  recordBatchReceipt(batchId: string, result: unknown, now: number = Date.now()): void {
-    this.storage.transaction(() => {
-      this.storage.db
-        .prepare(
-          `INSERT INTO batch_receipts (batch_id, result_json, committed_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(batch_id) DO UPDATE SET
-             result_json = excluded.result_json,
-             committed_at = excluded.committed_at`,
-        )
-        .run(batchId, JSON.stringify(result), now)
-    })
-  }
 }
 
-interface TurnQueueRow {
-  id: number
-  content_hash: string
-  source_harness: string
-  project_id: string
-  session_id: string
-  event_id: string | null
-  user_prompt: string
-  assistant_response: string
-  tool_summary: string
-  status: string
-  batch_id: string | null
-  lease_token: string | null
-  lease_expires_at: number | null
-  attempt_count: number
-  error: string | null
-  extracted_summary: string | null
-  created_at: number
-  processed_at: number | null
-}
-
-function mapTurnQueueRow(row: TurnQueueRow): TurnQueueItem {
+function mapTurnQueueRow(r: Record<string, unknown>): TurnQueueItem {
   return {
-    id: row.id,
-    contentHash: row.content_hash,
-    sourceHarness: (row.source_harness || 'unknown') as HarnessId,
-    projectId: row.project_id,
-    sessionId: row.session_id,
-    eventId: row.event_id,
-    userPrompt: row.user_prompt,
-    assistantResponse: row.assistant_response,
-    toolSummary: row.tool_summary,
-    status: row.status as TurnQueueStatus,
-    batchId: row.batch_id,
-    leaseToken: row.lease_token,
-    leaseExpiresAt: row.lease_expires_at,
-    attemptCount: row.attempt_count,
-    error: row.error,
-    extractedSummary: row.extracted_summary,
-    createdAt: row.created_at,
-    processedAt: row.processed_at,
+    id: Number(r['id']),
+    contentHash: String(r['content_hash']),
+    sourceHarness: String(r['source_harness'] || 'unknown') as HarnessId,
+    projectId: String(r['project_id']),
+    sessionId: String(r['session_id']),
+    eventId: (r['event_id'] as string | null) ?? null,
+    userPrompt: String(r['user_prompt']),
+    assistantResponse: String(r['assistant_response']),
+    toolSummary: String(r['tool_summary'] ?? ''),
+    status: r['status'] as TurnQueueStatus,
+    batchId: (r['batch_id'] as string | null) ?? null,
+    leaseToken: (r['lease_token'] as string | null) ?? null,
+    leaseExpiresAt: r['lease_expires_at'] === null || r['lease_expires_at'] === undefined ? null : Number(r['lease_expires_at']),
+    attemptCount: Number(r['attempt_count'] ?? 0),
+    error: (r['error'] as string | null) ?? null,
+    extractedSummary: (r['extracted_summary'] as string | null) ?? null,
+    createdAt: Number(r['created_at']),
+    processedAt: r['processed_at'] === null || r['processed_at'] === undefined ? null : Number(r['processed_at']),
   }
 }

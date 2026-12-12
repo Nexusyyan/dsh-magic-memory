@@ -34,18 +34,17 @@ afterEach(() => {
   }
 })
 
-describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly, schema fence)', () => {
-  it('opens file-backed SQLite in WAL mode with v3 schema & all core tables', () => {
+describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readOnly, schema fence)', () => {
+  it('opens file-backed SQLite in WAL mode with canonical v4 schema and ONLY live tables', () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'nested', 'memory.db')
     const storage = new MemoryDatabase(dbPath)
     try {
-      expect(LATEST_SUPPORTED_VERSION).toBe(3)
-      expect(storage.schemaVersion).toBe(3)
-      expect(storage.getCurrentSchemaVersion()).toBe(3)
+      expect(LATEST_SUPPORTED_VERSION).toBe(4)
+      expect(storage.schemaVersion).toBe(4)
+      expect(storage.getCurrentSchemaVersion()).toBe(4)
       expect(storage.getJournalMode().toLowerCase()).toBe('wal')
       expect(storage.getFileSizeBytes()).toBeGreaterThan(0)
-      expect(storage.getGeneration()).toBe(1)
 
       const tables = storage.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -55,42 +54,45 @@ describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly
         expect.arrayContaining([
           'schema_meta',
           'projects',
-          'workspaces',
-          'workspace_members',
           'memories',
           'memory_fts',
           'memory_embeddings',
-          'memory_mutation_log',
           'session_episodes',
           'episode_fts',
-          'notes',
-          'note_fts',
           'session_highlights',
           'session_highlights_fts',
-          'user_observations',
           'session_memory_state',
           'dream_runs',
           'dream_task_schedule',
           'leases',
           'plugin_settings',
-          'meta_generation',
           'turn_queue',
-          'batch_receipts',
           'vector_index_jobs',
         ]),
       )
+      for (const retired of [
+        'workspaces',
+        'workspace_members',
+        'notes',
+        'note_fts',
+        'user_observations',
+        'batch_receipts',
+        'meta_generation',
+        'memory_mutation_log',
+      ]) {
+        expect(tables).not.toContain(retired)
+      }
     } finally {
       storage.close()
       expect(storage.isClosed()).toBe(true)
     }
   })
 
-  it('migrates an existing v2 database losslessly to v3 preserving all data and adding v3 columns/tables', () => {
+  it('migrates an existing v2 database losslessly to v4 preserving all live data and dropping dead tables', () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'legacy-v2.db')
     const now = Date.now()
 
-    // Seed an authentic v2 database (without v3 columns or tables)
     const raw = new DatabaseSync(dbPath)
     raw.exec(`
       CREATE TABLE schema_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -156,12 +158,10 @@ describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly
     raw.prepare('INSERT INTO plugin_settings VALUES (?, ?, ?)').run('runtime_override', '{"enabled":true}', now)
     raw.close()
 
-    // Open with MemoryEngine -> triggers lossless v2 -> v3 upgrade
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(3)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(3)
-      expect(engine.storage.getGeneration()).toBe(1)
+      expect(engine.storage.schemaVersion).toBe(4)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(4)
 
       const mems = engine.listMemories({ projectId: 'git:legacy1234567890' })
       expect(mems).toHaveLength(1)
@@ -178,8 +178,8 @@ describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly
       expect(sess?.totalSteps).toBe(7)
       expect(sess?.lastUserInputHash).toBeNull()
       expect(sess?.lastTranscriptLine).toBe(0)
+      expect(sess?.hintedKeys).toEqual([])
 
-      // New v3 tables are ready for immediate use
       const qRes = engine.turnQueue.enqueueTurn({
         sourceHarness: 'agy',
         projectId: 'git:legacy1234567890',
@@ -188,6 +188,225 @@ describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly
         assistantResponse: 'world',
       })
       expect(qRes.action).toBe('enqueued')
+      expect(engine.runDoctor().ok).toBe(true)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('migrates a populated production v3 database losslessly to v4, drops all 8 dead tables, and ignores legacy settings keys', async () => {
+    const dir = makeTempDir()
+    const dbPath = join(dir, 'prod-v3.db')
+    const now = Date.now()
+
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`
+      CREATE TABLE schema_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE projects (project_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, canonical_root TEXT NOT NULL, memory_epoch INTEGER NOT NULL DEFAULT 1, last_active_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, share_categories_json TEXT NOT NULL DEFAULT '["CONSTRAINTS"]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE workspace_members (workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE, added_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, project_id));
+      CREATE TABLE memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL,
+        content_hash TEXT NOT NULL, search_tokens TEXT NOT NULL, importance INTEGER NOT NULL DEFAULT 50,
+        scope TEXT NOT NULL DEFAULT 'project', status TEXT NOT NULL DEFAULT 'active', source_kind TEXT NOT NULL DEFAULT 'agent',
+        source_session_id TEXT, source_harness TEXT NOT NULL DEFAULT 'dsh', backing_files_json TEXT NOT NULL DEFAULT '[]',
+        mapping_origin TEXT NOT NULL DEFAULT 'unmapped', verification_state TEXT NOT NULL DEFAULT 'unverified',
+        last_verified_at INTEGER, retrieval_count INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        shareable INTEGER NOT NULL DEFAULT 1, expires_at INTEGER, superseded_by_id INTEGER,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE VIRTUAL TABLE memory_fts USING fts5(search_tokens, category UNINDEXED, project_id UNINDEXED, tokenize = 'unicode61');
+      CREATE TABLE memory_embeddings (target_kind TEXT NOT NULL, target_id INTEGER NOT NULL, provider_model TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector_blob BLOB NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (target_kind, target_id));
+      CREATE TABLE memory_mutation_log (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, memory_id INTEGER NOT NULL, op TEXT NOT NULL, summary TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE session_episodes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, project_id TEXT NOT NULL, source_harness TEXT NOT NULL DEFAULT 'dsh',
+        status TEXT NOT NULL DEFAULT 'active', start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL,
+        episode_type TEXT NOT NULL DEFAULT 'work', importance INTEGER NOT NULL DEFAULT 50,
+        title TEXT NOT NULL, summary TEXT NOT NULL, key_decisions_json TEXT NOT NULL DEFAULT '[]', search_tokens TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE VIRTUAL TABLE episode_fts USING fts5(search_tokens, project_id UNINDEXED, tokenize = 'unicode61');
+      CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, session_id TEXT, title TEXT NOT NULL, content TEXT NOT NULL, condition_expr TEXT, status TEXT NOT NULL DEFAULT 'active', search_tokens TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE VIRTUAL TABLE note_fts USING fts5(search_tokens, project_id UNINDEXED, tokenize = 'unicode61');
+      CREATE TABLE session_highlights (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, project_id TEXT NOT NULL, source_harness TEXT NOT NULL DEFAULT 'dsh', seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, search_tokens TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(session_id, seq));
+      CREATE VIRTUAL TABLE session_highlights_fts USING fts5(search_tokens, project_id UNINDEXED, tokenize = 'unicode61');
+      CREATE TABLE user_observations (id INTEGER PRIMARY KEY AUTOINCREMENT, normalized_key TEXT NOT NULL UNIQUE, observation TEXT NOT NULL, evidence_sessions_json TEXT NOT NULL DEFAULT '[]', seen_count INTEGER NOT NULL DEFAULT 1, promoted_memory_id INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE session_memory_state (
+        session_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_harness TEXT NOT NULL DEFAULT 'dsh',
+        is_subagent INTEGER NOT NULL DEFAULT 0, baseline_injected_at INTEGER,
+        baseline_max_memory_id INTEGER NOT NULL DEFAULT 0, baseline_max_mutation_id INTEGER NOT NULL DEFAULT 0,
+        baseline_profile_version INTEGER NOT NULL DEFAULT 0, injected_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+        last_compaction_seq INTEGER NOT NULL DEFAULT -1, last_extracted_seq INTEGER NOT NULL DEFAULT -1,
+        last_user_input_hash TEXT, last_transcript_line INTEGER NOT NULL DEFAULT 0,
+        pending_sync_requested INTEGER NOT NULL DEFAULT 0, total_steps INTEGER NOT NULL DEFAULT 0,
+        defer_steps INTEGER NOT NULL DEFAULT 0, reanchor_count INTEGER NOT NULL DEFAULT 0, auto_search_hits INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE dream_task_schedule (project_id TEXT NOT NULL, task_name TEXT NOT NULL, last_run_at INTEGER, next_due_at INTEGER, consecutive_failures INTEGER NOT NULL DEFAULT 0, last_status TEXT NOT NULL DEFAULT 'never', last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (project_id, task_name));
+      CREATE TABLE dream_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, task_name TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, summary TEXT NOT NULL, items_processed INTEGER NOT NULL DEFAULT 0, mutations_applied INTEGER NOT NULL DEFAULT 0, model_used TEXT, failure_class TEXT, error_message TEXT, duration_ms INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL);
+      CREATE TABLE leases (lease_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, expires_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL);
+      CREATE TABLE plugin_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE meta_generation (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE turn_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, content_hash TEXT NOT NULL UNIQUE, source_harness TEXT NOT NULL,
+        project_id TEXT NOT NULL, session_id TEXT NOT NULL, event_id TEXT, user_prompt TEXT NOT NULL,
+        assistant_response TEXT NOT NULL, tool_summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+        batch_id TEXT, lease_token TEXT, lease_expires_at INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0,
+        error TEXT, extracted_summary TEXT, created_at INTEGER NOT NULL, processed_at INTEGER
+      );
+      CREATE INDEX idx_turn_queue_event ON turn_queue(source_harness, project_id, session_id, event_id);
+      CREATE TABLE batch_receipts (batch_id TEXT PRIMARY KEY, result_json TEXT NOT NULL, committed_at INTEGER NOT NULL);
+      CREATE TABLE vector_index_jobs (
+        target_kind TEXT NOT NULL, target_id INTEGER NOT NULL, op TEXT NOT NULL DEFAULT 'upsert',
+        content_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL, last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (target_kind, target_id)
+      );
+    `)
+    raw.prepare('INSERT INTO schema_meta VALUES (1, 3, ?)').run(now)
+    raw.prepare('INSERT INTO projects VALUES (?, ?, ?, 9, ?, ?)').run('__global__', 'Global User Profile', '', now, now)
+    raw.prepare('INSERT INTO projects VALUES (?, ?, ?, 4, ?, ?)').run('git:prodrepo12345678', 'ProdApp', '/work/prod', now, now)
+    raw.prepare('INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)').run('ws-1', 'Suite', '["CONSTRAINTS"]', now, now)
+    raw.prepare('INSERT INTO workspace_members VALUES (?, ?, ?)').run('ws-1', 'git:prodrepo12345678', now)
+    raw.prepare(
+      `INSERT INTO memories (project_id, category, content, content_hash, search_tokens, importance, scope, status, source_kind, source_harness, pinned, shareable, created_at, updated_at)
+       VALUES ('git:prodrepo12345678', 'PROJECT_RULES', 'Production rule survives v3 to v4 migration cleanly.', 'prod-hash-1', 'production rule survives migration cleanly', 90, 'project', 'active', 'agent', 'agy', 1, 1, ?, ?)`,
+    ).run(now, now)
+    raw.prepare('INSERT INTO memory_fts (rowid, search_tokens, category, project_id) VALUES (1, ?, ?, ?)').run(
+      'production rule survives migration cleanly',
+      'PROJECT_RULES',
+      'git:prodrepo12345678',
+    )
+    raw.prepare('INSERT INTO memory_mutation_log (project_id, memory_id, op, summary, created_at) VALUES (?, 1, ?, ?, ?)').run(
+      'git:prodrepo12345678',
+      'update',
+      'legacy mutation',
+      now,
+    )
+    raw.prepare(
+      `INSERT INTO session_episodes (session_id, project_id, source_harness, status, start_seq, end_seq, title, summary, search_tokens, created_at)
+       VALUES ('s-prod-1', 'git:prodrepo12345678', 'agy', 'active', 1, 5, 'Shipped v3 daemon', 'Daemon shipped on macOS and Windows.', 'shipped daemon macos windows', ?)`,
+    ).run(now)
+    raw.prepare('INSERT INTO episode_fts (rowid, search_tokens, project_id) VALUES (1, ?, ?)').run(
+      'shipped daemon macos windows',
+      'git:prodrepo12345678',
+    )
+    raw.prepare(
+      `INSERT INTO session_highlights (session_id, project_id, source_harness, seq, role, content, search_tokens, created_at)
+       VALUES ('s-prod-1', 'git:prodrepo12345678', 'agy', 1, 'user', 'Verify zero data loss on v4 upgrade.', 'verify zero data loss upgrade', ?)`,
+    ).run(now)
+    raw.prepare('INSERT INTO session_highlights_fts (rowid, search_tokens, project_id) VALUES (1, ?, ?)').run(
+      'verify zero data loss upgrade',
+      'git:prodrepo12345678',
+    )
+    const vecBytes = new Uint8Array(new Float32Array([1, 0, 0]).buffer)
+    raw.prepare('INSERT INTO memory_embeddings VALUES (?, ?, ?, ?, ?, ?, ?)').run('memory', 1, 'gemini:embed', 'prod-hash-1', 3, vecBytes, now)
+    raw.prepare('INSERT INTO memory_embeddings VALUES (?, ?, ?, ?, ?, ?, ?)').run('note', 1, 'gemini:embed', 'note-hash', 3, vecBytes, now)
+    raw.prepare('INSERT INTO vector_index_jobs VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?)').run('memory', 1, 'upsert', 'prod-hash-1', 'pending', now, now)
+    raw.prepare('INSERT INTO vector_index_jobs VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?)').run('note', 1, 'upsert', 'note-hash', 'pending', now, now)
+    raw.prepare(
+      `INSERT INTO session_memory_state (session_id, project_id, source_harness, is_subagent, total_steps, baseline_max_mutation_id, baseline_profile_version, pending_sync_requested, updated_at)
+       VALUES ('s-prod-1', 'git:prodrepo12345678', 'agy', 0, 12, 5, 3, 1, ?)`,
+    ).run(now)
+    raw.prepare(
+      `INSERT INTO turn_queue (content_hash, source_harness, project_id, session_id, user_prompt, assistant_response, status, created_at)
+       VALUES ('q-hash-1', 'agy', 'git:prodrepo12345678', 's-prod-1', 'pending prompt', 'pending reply', 'pending', ?)`,
+    ).run(now)
+    raw.prepare('INSERT INTO notes (project_id, title, content, status, search_tokens, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'git:prodrepo12345678', 'Old Note', 'Dead note', 'active', 'old dead note', now, now,
+    )
+    raw.prepare('INSERT INTO note_fts (rowid, search_tokens, project_id) VALUES (1, ?, ?)').run('old dead note', 'git:prodrepo12345678')
+    raw.prepare('INSERT INTO user_observations (normalized_key, observation, created_at, updated_at) VALUES (?, ?, ?, ?)').run('k1', 'obs', now, now)
+    raw.prepare('INSERT INTO batch_receipts VALUES (?, ?, ?)').run('b1', '{"ok":true}', now)
+    raw.prepare('INSERT INTO meta_generation VALUES (?, ?)').run('db_generation', '7')
+    raw.prepare('INSERT INTO dream_task_schedule VALUES (?, ?, ?, ?, 0, ?, NULL, ?)').run('git:prodrepo12345678', 'curate', now, now + 60_000, 'success', now)
+    raw.prepare('INSERT INTO dream_task_schedule VALUES (?, ?, ?, ?, 0, ?, NULL, ?)').run('git:prodrepo12345678', 'map-memories', now, now + 60_000, 'success', now)
+    raw.prepare('INSERT INTO dream_task_schedule VALUES (?, ?, ?, ?, 0, ?, NULL, ?)').run('__global__', 'review-user-memories', now, now + 60_000, 'success', now)
+    raw.prepare('INSERT INTO plugin_settings VALUES (?, ?, ?)').run(
+      'runtime_override',
+      JSON.stringify({
+        enabled: true,
+        includeSubagents: 'full',
+        deltaBudgetTokens: 800,
+        maxMemoryChars: 1500,
+        extractor: { enabled: true, autoPromote: true, triggerTokens: 9000, provider: 'http', model: 'legacy-ext' },
+        dreamer: {
+          enabled: true,
+          separateModel: true,
+          taskIntervalsMinutes: { curate: 999, 'map-memories': 720 },
+          provider: 'http',
+          model: 'legacy-dream',
+        },
+      }),
+      now,
+    )
+    raw.close()
+
+    const engine = new MemoryEngine({ dbPath })
+    try {
+      expect(engine.storage.schemaVersion).toBe(4)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(4)
+
+      // All 8 retired tables + idx_turn_queue_event are dropped
+      const tables = engine.storage.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map(r => String(r['name']))
+      for (const dead of [
+        'workspaces',
+        'workspace_members',
+        'notes',
+        'note_fts',
+        'user_observations',
+        'batch_receipts',
+        'meta_generation',
+        'memory_mutation_log',
+      ]) {
+        expect(tables).not.toContain(dead)
+      }
+      const indexes = engine.storage.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map(r => String(r['name']))
+      expect(indexes).not.toContain('idx_turn_queue_event')
+
+      // 100% of live data preserved
+      expect(engine.getProject('git:prodrepo12345678')?.displayName).toBe('ProdApp')
+      const mems = engine.listMemories({ projectId: 'git:prodrepo12345678' })
+      expect(mems).toHaveLength(1)
+      expect(mems[0]!.content).toBe('Production rule survives v3 to v4 migration cleanly.')
+      expect(engine.listEpisodes('git:prodrepo12345678')).toHaveLength(1)
+      expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM session_highlights').get()).toEqual({ cnt: 1 })
+      expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM session_highlights_fts').get()).toEqual({ cnt: 1 })
+      expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM memory_embeddings').get()).toEqual({ cnt: 1 })
+      expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM vector_index_jobs').get()).toEqual({ cnt: 1 })
+      expect(engine.turnQueue.getRecentTurns(10)).toHaveLength(1)
+
+      const sess = engine.getSessionState('s-prod-1')
+      expect(sess?.totalSteps).toBe(12)
+      expect(sess?.hintedKeys).toEqual([])
+
+      // Retired dream_task_schedule rows cleaned while preserving 'curate'
+      const schedTasks = engine.storage.db
+        .prepare('SELECT task_name FROM dream_task_schedule')
+        .all()
+        .map(r => String(r['task_name']))
+      expect(schedTasks).toEqual(['curate'])
+
+      // Doctor passes cleanly and FTS search works immediately
+      const doctor = engine.runDoctor()
+      expect(doctor.ok).toBe(true)
+      expect(doctor.ftsConsistent).toBe(true)
+      const searchRes = await engine.search({
+        query: 'Production rule survives migration',
+        projectId: 'git:prodrepo12345678',
+      })
+      expect(searchRes.hits).toHaveLength(1)
+
+      // Legacy keys in plugin_settings.runtime_override are gracefully ignored; legacy includeSubagents migrates to subagentPolicy
+      const cfg = engine.getConfig()
+      expect(cfg.subagentPolicy).toBe('full')
+      expect(cfg.extractor).toEqual({ enabled: true, provider: 'http', model: 'legacy-ext' })
+      expect(cfg.dreamer).toEqual({ enabled: true, provider: 'http', model: 'legacy-dream' })
+      expect('deltaBudgetTokens' in cfg).toBe(false)
+      expect('separateModel' in cfg.dreamer).toBe(false)
     } finally {
       engine.dispose()
     }
@@ -234,7 +453,7 @@ describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly
       storage.transaction(() => {
         storage.db
           .prepare(
-            'INSERT INTO projects (project_id, display_name, canonical_root, memory_epoch, last_active_at, created_at) VALUES (?, ?, ?, 1, ?, ?)',
+            'INSERT INTO projects (project_id, display_name, canonical_root, last_active_at, created_at) VALUES (?, ?, ?, ?, ?)',
           )
           .run('proj-outer', 'Outer', '/outer', now, now)
 
@@ -242,7 +461,7 @@ describe('MemoryDatabase (node:sqlite WAL, v2 -> v3 lossless migration, readOnly
           storage.transaction(() => {
             storage.db
               .prepare(
-                'INSERT INTO projects (project_id, display_name, canonical_root, memory_epoch, last_active_at, created_at) VALUES (?, ?, ?, 1, ?, ?)',
+                'INSERT INTO projects (project_id, display_name, canonical_root, last_active_at, created_at) VALUES (?, ?, ?, ?, ?)',
               )
               .run('proj-inner', 'Inner', '/inner', now, now)
             throw new Error('inner rollback')
@@ -557,7 +776,7 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
     }
   })
 
-  it('deduplicates Dreamer writes by lexical Jaccard (>= 0.58) and embedding cosine (>= 0.85)', async () => {
+  it('detects near-duplicates via unified findNearDuplicate() (exact, lexical >= 0.58, semantic >= 0.85) and enforces fail-closed secret & consolidation guards', async () => {
     const mockFetch: FetchLike = async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
       const data = body.input.map((text, index) => {
@@ -607,22 +826,18 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
       }).memory
       await engine.flushPendingEmbeddings()
 
-      // 1. Synchronous lexical near-duplicate guard on sourceKind='dreamer'
-      const lexDup = engine.writeMemory({
+      // 1. Unified findNearDuplicate detects lexical near-duplicate (>= 0.58)
+      const lexHit = await engine.findNearDuplicate({
         projectId: pid,
         category: 'PROJECT_RULES',
         content: 'Before tagging a Bypax release, always bump Cargo.toml, tauri.conf.json, and package.json together.',
-        importance: 86,
-        sourceKind: 'dreamer',
       })
-      expect(lexDup.action).toBe('deduplicated')
-      expect(lexDup.memory.id).toBe(canonical.id)
-      expect(lexDup.memory.importance).toBe(86)
-      expect(lexDup.nearDuplicates[0]?.id).toBe(canonical.id)
-      expect(engine.listMemories({ projectId: pid, category: 'PROJECT_RULES' })).toHaveLength(1)
+      expect(lexHit).not.toBeNull()
+      expect(lexHit!.matchKind).toBe('lexical')
+      expect(lexHit!.memory.id).toBe(canonical.id)
 
       // 2. Semantic cosine (>= 0.85) near-duplicate check catches lexically disjoint paraphrase
-      const semanticHit = await engine.findDreamerNearDuplicate({
+      const semanticHit = await engine.findNearDuplicate({
         projectId: pid,
         category: 'PROJECT_RULES',
         content: 'Synchronize every version manifest prior to publishing a new build.',
@@ -632,8 +847,8 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
       expect(semanticHit!.memory.id).toBe(canonical.id)
       expect(semanticHit!.similarity).toBeGreaterThanOrEqual(0.85)
 
-      // 3. Unrelated rule passes both lexical and semantic checks cleanly
-      const unrelatedHit = await engine.findDreamerNearDuplicate({
+      // 3. Unrelated rule passes cleanly
+      const unrelatedHit = await engine.findNearDuplicate({
         projectId: pid,
         category: 'PROJECT_RULES',
         content: 'Enable SQLite WAL journal mode with 5000ms busy timeout.',
@@ -650,15 +865,49 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
       expect(created.action).toBe('created')
       expect(engine.listMemories({ projectId: pid, category: 'PROJECT_RULES' })).toHaveLength(2)
 
-      // 4. Same wording in a DIFFERENT category is not falsely suppressed by same-category guard
-      const crossCategory = engine.writeMemory({
+      // 4. Fail-closed containsSecretPattern guard rejects credentials on write, update, and merge
+      const fakeOpenAiKey = ['sk', '-prodsecret1234567890abcdef'].join('')
+      const fakeGithubToken = ['ghp', '_1234567890abcdefghij1234567890'].join('')
+      const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('')
+      expect(() =>
+        engine.writeMemory({
+          projectId: pid,
+          category: 'CONFIG_VALUES',
+          content: `Staging secret token is ${fakeOpenAiKey} for smoke tests.`,
+        }),
+      ).toThrow(/secret|credential/i)
+      expect(() =>
+        engine.updateMemory({
+          id: created.memory.id,
+          projectId: pid,
+          content: `Bearer key: ${fakeGithubToken}`,
+        }),
+      ).toThrow(/secret|credential/i)
+      expect(() =>
+        engine.mergeMemories({
+          projectId: pid,
+          targetId: canonical.id,
+          sourceIds: [created.memory.id],
+          mergedContent: `Merged rule containing ${fakeAwsKey} secret.`,
+        }),
+      ).toThrow(/secret|credential/i)
+
+      // 5. UpdateMemory consolidation=false guard blocks >50% shrink while consolidation=true allows it
+      expect(() =>
+        engine.updateMemory({
+          id: canonical.id,
+          projectId: pid,
+          content: 'Bump versions.',
+          consolidation: false,
+        }),
+      ).toThrow(/50% shrink/i)
+      const consolidated = engine.updateMemory({
+        id: canonical.id,
         projectId: pid,
-        category: 'CONSTRAINTS',
-        content: 'Always bump package.json, tauri.conf.json, and Cargo.toml together before tagging a Bypax release.',
-        importance: 78,
-        sourceKind: 'dreamer',
+        content: 'Bump all 3 Bypax manifests together.',
+        consolidation: true,
       })
-      expect(crossCategory.action).toBe('created')
+      expect(consolidated.content).toBe('Bump all 3 Bypax manifests together.')
     } finally {
       engine.dispose()
     }

@@ -37,7 +37,7 @@ afterEach(() => {
   while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true })
 })
 
-describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill split, receipts)', () => {
+describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill isolation, read-only stats)', () => {
   it('truncates oversized fields preserving both head context and conclusion tail within 20k chars', () => {
     const head = 'HEAD_CONTEXT_START '.repeat(1000)
     const middle = 'MIDDLE_NOISE '.repeat(3000)
@@ -51,7 +51,7 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
     expect(truncated).toContain('[truncated')
   })
 
-  it('deduplicates identical turns and creates :revN continuations for growing same-event turns', () => {
+  it('deduplicates identical turns via content_hash while allowing evolved turns with the same eventId', () => {
     const engine = makeEngine()
 
     const r1 = engine.turnQueue.enqueueTurn({
@@ -65,7 +65,7 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
     expect(r1.action).toBe('enqueued')
     expect(r1.item.eventId).toBe('turn-42')
 
-    // Exact duplicate -> deduplicated
+    // Exact duplicate -> deduplicated by content_hash
     const rDup = engine.turnQueue.enqueueTurn({
       sourceHarness: 'agy',
       projectId: 'p1',
@@ -77,8 +77,8 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
     expect(rDup.action).toBe('deduplicated')
     expect(rDup.item.id).toBe(r1.item.id)
 
-    // Same eventId with updated assistant response -> :rev2 continuation
-    const rRev2 = engine.turnQueue.enqueueTurn({
+    // Updated assistant response with same eventId -> stored cleanly with different content_hash
+    const r2 = engine.turnQueue.enqueueTurn({
       sourceHarness: 'agy',
       projectId: 'p1',
       sessionId: 's1',
@@ -86,19 +86,9 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
       userPrompt: 'Fix the flaky test',
       assistantResponse: 'Investigating... Found root cause and patched retry timer.',
     })
-    expect(rRev2.action).toBe('enqueued')
-    expect(rRev2.item.eventId).toBe('turn-42:rev2')
-
-    const rRev3 = engine.turnQueue.enqueueTurn({
-      sourceHarness: 'agy',
-      projectId: 'p1',
-      sessionId: 's1',
-      eventId: 'turn-42',
-      userPrompt: 'Fix the flaky test',
-      assistantResponse: 'Investigating... Verified green across 5 runs.',
-    })
-    expect(rRev3.action).toBe('enqueued')
-    expect(rRev3.item.eventId).toBe('turn-42:rev3')
+    expect(r2.action).toBe('enqueued')
+    expect(r2.item.id).not.toBe(r1.item.id)
+    expect(r2.item.eventId).toBe('turn-42')
   })
 
   it('enforces Calm-Memory 300s idle debounce and 900s max-wait gate', () => {
@@ -150,11 +140,10 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
     })
   })
 
-  it('partitions claims by (harness, project, session), interleaves fresh/retry, splits poison pills after 3 retries, and supports receipts', () => {
+  it('partitions claims by (harness, project, session), orders attempt_count ASC, isolates poison pills at >= 3 attempts, and supports requeue/prune', () => {
     const engine = makeEngine()
     const t0 = 1_700_000_000_000
 
-    // Two turns in session A, one turn in session B
     engine.turnQueue.enqueueTurn({
       sourceHarness: 'agy',
       projectId: 'p1',
@@ -186,49 +175,41 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
     expect(claim1!.sessionId).toBe('sess-A')
     expect(claim1!.sourceHarness).toBe('agy')
     expect(claim1!.items).toHaveLength(2)
-    expect(claim1!.isRetryBatch).toBe(false)
-    expect(claim1!.singleItemSplit).toBe(false)
 
-    // Release with failure (attempt 1 -> pending retry pool)
+    // Release with failure (attempt_count becomes 1 -> pending)
     const rel1 = engine.turnQueue.releaseBatch(claim1!.batchId, claim1!.leaseToken, 'transient timeout', 5)
     expect(rel1).toEqual({ releasedToPending: 2, markedFailed: 0 })
 
-    // Next claim should interleave retry (since last claim was fresh)
-    const claim2 = engine.turnQueue.claimBatch({ now: t0 + 6000 })
-    expect(claim2!.sessionId).toBe('sess-A')
-    expect(claim2!.isRetryBatch).toBe(true)
-    expect(claim2!.items).toHaveLength(2)
-    expect(claim2!.singleItemSplit).toBe(false)
+    // 2. Next claim orders attempt_count ASC -> fresh sess-B (attempt_count=0) runs before retried sess-A!
+    const claimFreshB = engine.turnQueue.claimBatch({ now: t0 + 6000 })
+    expect(claimFreshB!.sessionId).toBe('sess-B')
+    expect(claimFreshB!.items).toHaveLength(1)
+    expect(engine.turnQueue.acknowledgeBatch(claimFreshB!.batchId, claimFreshB!.leaseToken, 'Extracted 1 fact', t0 + 6500)).toBe(1)
 
-    // Fail attempt 2 -> back to pending
+    // 3. Fail sess-A attempt 2 and attempt 3 (attempt_count reaches RETRY_SPLIT_AFTER=3)
+    const claim2 = engine.turnQueue.claimBatch({ now: t0 + 7000 })
+    expect(claim2!.sessionId).toBe('sess-A')
+    expect(claim2!.items).toHaveLength(2)
     engine.turnQueue.releaseBatch(claim2!.batchId, claim2!.leaseToken, 'transient timeout 2', 5)
 
-    // Next claim interleaves back to FRESH pool -> gets sess-B!
-    const claimFreshB = engine.turnQueue.claimBatch({ now: t0 + 7000 })
-    expect(claimFreshB!.sessionId).toBe('sess-B')
-    expect(claimFreshB!.isRetryBatch).toBe(false)
-    expect(claimFreshB!.items).toHaveLength(1)
-
-    // Record receipt for crash-replay idempotency & acknowledge
-    engine.turnQueue.recordBatchReceipt(claimFreshB!.batchId, { factsPromoted: 1 }, t0 + 7500)
-    expect(engine.turnQueue.checkBatchReceipt(claimFreshB!.batchId)?.result).toEqual({ factsPromoted: 1 })
-    expect(engine.turnQueue.acknowledgeBatch(claimFreshB!.batchId, claimFreshB!.leaseToken, 'Extracted 1 fact', t0 + 7600)).toBe(1)
-
-    // Fail sess-A attempt 3 (so attempt_count becomes 3 === RETRY_SPLIT_AFTER)
     const claim3 = engine.turnQueue.claimBatch({ now: t0 + 8000 })
     expect(claim3!.items).toHaveLength(2)
     expect(claim3!.items[0]!.attemptCount).toBe(RETRY_SPLIT_AFTER)
     engine.turnQueue.releaseBatch(claim3!.batchId, claim3!.leaseToken, 'poison pill error', 5)
 
-    // Attempt 4 MUST split poison pill down to a single item!
+    // 4. Attempt 4 MUST isolate poison pill down to a single item (LIMIT 1)!
     const splitClaim = engine.turnQueue.claimBatch({ now: t0 + 9000 })
     expect(splitClaim).not.toBeNull()
-    expect(splitClaim!.singleItemSplit).toBe(true)
     expect(splitClaim!.items).toHaveLength(1)
     expect(splitClaim!.items[0]!.userPrompt).toBe('A1')
 
     // Fail until maxAttempts=5 -> marked failed, then requeueFailedTurns restores it
     engine.turnQueue.releaseBatch(splitClaim!.batchId, splitClaim!.leaseToken, 'still failing', 5)
+    const claimA2 = engine.turnQueue.claimBatch({ now: t0 + 9500 })
+    expect(claimA2!.items).toHaveLength(1)
+    expect(claimA2!.items[0]!.userPrompt).toBe('A2')
+    engine.turnQueue.releaseBatch(claimA2!.batchId, claimA2!.leaseToken, 'still failing A2', 5)
+
     const claim5 = engine.turnQueue.claimBatch({ now: t0 + 10_000 })
     expect(claim5!.items).toHaveLength(1)
     const relFinal = engine.turnQueue.releaseBatch(claim5!.batchId, claim5!.leaseToken, 'fatal', 5)
@@ -242,14 +223,59 @@ describe('TurnQueueManager (Calm-Memory debounce, partitioning, poison-pill spli
     expect(requeued).toBe(1)
     expect(engine.turnQueue.getQueueStats(t0 + 11_000).failed).toBe(0)
 
-    // Prune old processed turns
     const pruned = engine.turnQueue.pruneProcessedTurns(7, t0 + 10 * 86_400_000)
     expect(pruned).toBe(1)
   })
+
+  it('evaluates getQueueStats() strictly read-only while counting expired claimed leases as pending', () => {
+    const dir = makeTempDir('dmm-qstats-ro-')
+    const dbPath = join(dir, 'queue-ro.db')
+    const t0 = 1_700_000_000_000
+
+    const rw = makeEngine(dbPath)
+    rw.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: 'p-ro',
+      sessionId: 's1',
+      userPrompt: 'Turn 1',
+      assistantResponse: 'Reply 1',
+      createdAt: t0,
+    })
+    rw.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: 'p-ro',
+      sessionId: 's2',
+      userPrompt: 'Turn 2',
+      assistantResponse: 'Reply 2',
+      createdAt: t0 + 5_000,
+    })
+    const claim = rw.turnQueue.claimBatch({ now: t0 + 10_000, leaseMs: 30_000 })
+    expect(claim).not.toBeNull()
+
+    // Open a strictly read-only MemoryEngine handle (any write transaction would throw!)
+    const ro = new MemoryEngine({ dbPath }, { readOnly: true })
+    engines.push(ro)
+
+    // Before lease expires: 1 claimed, 1 pending
+    const beforeExpiry = ro.turnQueue.getQueueStats(t0 + 20_000)
+    expect(beforeExpiry.claimed).toBe(1)
+    expect(beforeExpiry.pending).toBe(1)
+    expect(beforeExpiry.total).toBe(2)
+
+    // After lease expires: expired claimed row counts as pending WITHOUT writing to SQLite!
+    const afterExpiry = ro.turnQueue.getQueueStats(t0 + 400_000)
+    expect(afterExpiry.claimed).toBe(0)
+    expect(afterExpiry.pending).toBe(2)
+    expect(afterExpiry.shouldProcess).toBe(true)
+    expect(afterExpiry.oldestPendingAt).toBe(t0)
+    // Underlying row in DB is still physically 'claimed' (proving zero writes happened)
+    const rawStatuses = ro.storage.db.prepare('SELECT status FROM turn_queue ORDER BY id ASC').all() as { status: string }[]
+    expect(rawStatuses.map(r => r.status)).toEqual(['claimed', 'pending'])
+  })
 })
 
-describe('SnapshotManager (online WAL VACUUM INTO, integrity_check, safe restore & meta_generation bump)', () => {
-  it('creates verified WAL snapshots, lists them, and restores safely with pre_restore backup + generation bump', async () => {
+describe('SnapshotManager (online WAL VACUUM INTO, metadata-only listSnapshots, integrity_check, safe restore)', () => {
+  it('creates verified WAL snapshots, lists metadata without opening DBs, and restores safely with pre_restore backup', async () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'memory.db')
     const engine = makeEngine(dbPath)
@@ -267,7 +293,7 @@ describe('SnapshotManager (online WAL VACUUM INTO, integrity_check, safe restore
     const snap1 = engine.snapshots.createSnapshot('before-migration')
     expect(snap1.tag).toBe('before-migration')
     expect(snap1.sizeBytes).toBeGreaterThan(0)
-    expect(snap1.schemaVersion).toBe(3)
+    expect(snap1.schemaVersion).toBe(4)
 
     // Mutate DB after snapshot
     const m2 = engine.writeMemory({
@@ -278,25 +304,29 @@ describe('SnapshotManager (online WAL VACUUM INTO, integrity_check, safe restore
     }).memory
     expect(engine.listMemories({ projectId: 'p-snap' })).toHaveLength(2)
 
-    const genBefore = engine.storage.getGeneration()
-    expect(genBefore).toBe(1)
-
     // Restore snap1
     const restored = engine.snapshots.restoreSnapshot(snap1.filename)
     expect(restored.restoredFrom).toBe(snap1.filename)
     expect(restored.safetyBackup.tag).toBe('pre_restore')
-    expect(restored.generation).toBeGreaterThan(genBefore)
-    expect(engine.storage.getGeneration()).toBe(restored.generation)
 
     // Live MemoryEngine handle immediately reflects the restored snapshot!
     const afterMems = engine.listMemories({ projectId: 'p-snap' })
     expect(afterMems.map(m => m.id)).toEqual([m1.id])
     expect(engine.getMemory(m2.id)).toBeNull()
 
-    // Reject path traversal & corrupted snapshot file
+    // listSnapshots() is fast & metadata-only (parses filename + statSync without opening SQLite DBs)
+    const dummyName = 'memory-20260101-000000-000-dummy.db'
+    writeFileSync(join(engine.snapshots.snapshotsDir!, dummyName), 'not a sqlite file')
+    const listed = engine.snapshots.listSnapshots()
+    const dummyEntry = listed.find(s => s.filename === dummyName)
+    expect(dummyEntry).toBeDefined()
+    expect(dummyEntry?.tag).toBe('dummy')
+    expect(dummyEntry?.schemaVersion).toBeNull()
+    expect(dummyEntry?.sizeBytes).toBe('not a sqlite file'.length)
+
+    // Reject path traversal & corrupted snapshot file on restore (PRAGMA integrity_check still enforced!)
     expect(() => engine.snapshots.restoreSnapshot('../escape.db')).toThrow(/Invalid snapshot filename/i)
-    writeFileSync(join(engine.snapshots.snapshotsDir!, 'corrupt.db'), 'not a sqlite file')
-    expect(() => engine.snapshots.restoreSnapshot('corrupt.db')).toThrow(/corrupted snapshot/i)
+    expect(() => engine.snapshots.restoreSnapshot(dummyName)).toThrow(/corrupted snapshot/i)
 
     // Verify RPC dispatcher exposes snapshots.*, queue.*, and llm settings cleanly
     const ac = new AbortController()

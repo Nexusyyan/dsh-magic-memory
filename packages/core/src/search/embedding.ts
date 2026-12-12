@@ -16,7 +16,7 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
   text(): Promise<string>
 }>
 
-export type EmbeddingTargetKind = 'memory' | 'episode' | 'note'
+export type EmbeddingTargetKind = 'memory' | 'episode'
 export type VectorJobOp = 'upsert' | 'delete'
 export type EmbedPurpose = 'query' | 'document'
 
@@ -326,16 +326,10 @@ export class EmbeddingService {
         .get(id) as { category: string; content: string; content_hash: string } | undefined
       return row ? { text: row.content, title: row.category, contentHash: row.content_hash } : null
     }
-    if (kind === 'episode') {
-      const row = this.storage.db
-        .prepare('SELECT title, summary FROM session_episodes WHERE id = ?')
-        .get(id) as { title: string; summary: string } | undefined
-      return row ? { text: `${row.title}\n${row.summary}`, title: row.title, contentHash: computeContentHash(row.summary) } : null
-    }
     const row = this.storage.db
-      .prepare("SELECT title, content FROM notes WHERE id = ? AND status != 'dismissed'")
-      .get(id) as { title: string; content: string } | undefined
-    return row ? { text: `${row.title}\n${row.content}`, title: row.title, contentHash: computeContentHash(row.content) } : null
+      .prepare('SELECT title, summary FROM session_episodes WHERE id = ?')
+      .get(id) as { title: string; summary: string } | undefined
+    return row ? { text: `${row.title}\n${row.summary}`, title: row.title, contentHash: computeContentHash(row.summary) } : null
   }
 
   async testConnectivity(

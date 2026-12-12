@@ -3,17 +3,18 @@
  * Uses Node.js built-in `node:sqlite` with FTS5 (`unicode61`) and zero native addons.
  *
  * Schema history:
- * - v1: Core memories, FTS5, embeddings, episodes, notes, highlights, observations, session state, Dreamer, leases.
+ * - v1: Core memories, FTS5, embeddings, episodes, highlights, session state, Dreamer, leases.
  * - v2: `plugin_settings` runtime override store.
- * - v3: Multi-harness provenance (`source_harness`), episode aging (`status`), AGY hook watermarks
- *       (`last_user_input_hash`, `last_transcript_line`), `meta_generation`, Calm-Memory `turn_queue`,
- *       `batch_receipts`, and `vector_index_jobs` outbox.
+ * - v3: Multi-harness provenance (`source_harness`), episode aging (`status`), AGY hook watermarks,
+ *       Calm-Memory `turn_queue`, and `vector_index_jobs` outbox.
+ * - v4: Route-B canonical schema. Fresh DBs execute one clean DDL directly; upgrades from v1-v3
+ *       losslessly preserve all live tables/rows while dropping 8 retired tables and dead columns.
  */
 
 import type { DatabaseSync } from 'node:sqlite'
 import { GLOBAL_PROJECT_ID } from '../shared/types.js'
 
-export const LATEST_SUPPORTED_VERSION = 3
+export const LATEST_SUPPORTED_VERSION = 4
 
 export class SchemaFenceError extends Error {
   readonly code = 'SCHEMA_FENCE_UNSUPPORTED'
@@ -31,7 +32,7 @@ export class SchemaFenceError extends Error {
   }
 }
 
-const V1_SCHEMA_SQL = `
+const V4_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   version INTEGER NOT NULL,
@@ -42,24 +43,8 @@ CREATE TABLE IF NOT EXISTS projects (
   project_id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
   canonical_root TEXT NOT NULL,
-  memory_epoch INTEGER NOT NULL DEFAULT 1,
   last_active_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS workspaces (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  share_categories_json TEXT NOT NULL DEFAULT '["CONSTRAINTS"]',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS workspace_members (
-  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
-  added_at INTEGER NOT NULL,
-  PRIMARY KEY (workspace_id, project_id)
 );
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -74,14 +59,13 @@ CREATE TABLE IF NOT EXISTS memories (
   status TEXT NOT NULL DEFAULT 'active',
   source_kind TEXT NOT NULL DEFAULT 'agent',
   source_session_id TEXT,
+  source_harness TEXT NOT NULL DEFAULT 'dsh',
   backing_files_json TEXT NOT NULL DEFAULT '[]',
   mapping_origin TEXT NOT NULL DEFAULT 'unmapped',
   verification_state TEXT NOT NULL DEFAULT 'unverified',
   last_verified_at INTEGER,
   retrieval_count INTEGER NOT NULL DEFAULT 0,
   pinned INTEGER NOT NULL DEFAULT 0,
-  shareable INTEGER NOT NULL DEFAULT 1,
-  expires_at INTEGER,
   superseded_by_id INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -94,6 +78,54 @@ CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, status);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
   search_tokens,
   category UNINDEXED,
+  project_id UNINDEXED,
+  tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS session_episodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  source_harness TEXT NOT NULL DEFAULT 'dsh',
+  status TEXT NOT NULL DEFAULT 'active',
+  start_seq INTEGER NOT NULL,
+  end_seq INTEGER NOT NULL,
+  episode_type TEXT NOT NULL DEFAULT 'work',
+  importance INTEGER NOT NULL DEFAULT 50,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  key_decisions_json TEXT NOT NULL DEFAULT '[]',
+  search_tokens TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_project ON session_episodes(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_session ON session_episodes(session_id, end_seq DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_project_status ON session_episodes(project_id, status, created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
+  search_tokens,
+  project_id UNINDEXED,
+  tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS session_highlights (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  source_harness TEXT NOT NULL DEFAULT 'dsh',
+  seq INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  search_tokens TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(session_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_highlights_project_time ON session_highlights(project_id, created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_highlights_fts USING fts5(
+  search_tokens,
   project_id UNINDEXED,
   tokenize = 'unicode61'
 );
@@ -111,169 +143,40 @@ CREATE TABLE IF NOT EXISTS memory_embeddings (
 
 CREATE INDEX IF NOT EXISTS idx_embeddings_model ON memory_embeddings(provider_model);
 
-CREATE TABLE IF NOT EXISTS memory_mutation_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_id TEXT NOT NULL,
-  memory_id INTEGER NOT NULL,
-  op TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS vector_index_jobs (
+  target_kind TEXT NOT NULL,
+  target_id INTEGER NOT NULL,
+  op TEXT NOT NULL DEFAULT 'upsert',
+  content_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  last_error TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (target_kind, target_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_mutation_project_id ON memory_mutation_log(project_id, id);
-
-CREATE TABLE IF NOT EXISTS session_episodes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id TEXT NOT NULL,
-  project_id TEXT NOT NULL,
-  start_seq INTEGER NOT NULL,
-  end_seq INTEGER NOT NULL,
-  episode_type TEXT NOT NULL DEFAULT 'work',
-  importance INTEGER NOT NULL DEFAULT 50,
-  title TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  key_decisions_json TEXT NOT NULL DEFAULT '[]',
-  search_tokens TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_episodes_project ON session_episodes(project_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_episodes_session ON session_episodes(session_id, end_seq DESC);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
-  search_tokens,
-  project_id UNINDEXED,
-  tokenize = 'unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS notes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_id TEXT NOT NULL,
-  session_id TEXT,
-  title TEXT NOT NULL,
-  content TEXT NOT NULL,
-  condition_expr TEXT,
-  status TEXT NOT NULL DEFAULT 'active',
-  search_tokens TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_notes_project_status ON notes(project_id, status);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS note_fts USING fts5(
-  search_tokens,
-  project_id UNINDEXED,
-  tokenize = 'unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS session_highlights (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id TEXT NOT NULL,
-  project_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  role TEXT NOT NULL,
-  content TEXT NOT NULL,
-  search_tokens TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  UNIQUE(session_id, seq)
-);
-
-CREATE INDEX IF NOT EXISTS idx_highlights_project_time ON session_highlights(project_id, created_at DESC);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS session_highlights_fts USING fts5(
-  search_tokens,
-  project_id UNINDEXED,
-  tokenize = 'unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS user_observations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  normalized_key TEXT NOT NULL UNIQUE,
-  observation TEXT NOT NULL,
-  evidence_sessions_json TEXT NOT NULL DEFAULT '[]',
-  seen_count INTEGER NOT NULL DEFAULT 1,
-  promoted_memory_id INTEGER,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
+CREATE INDEX IF NOT EXISTS idx_vec_jobs_claim ON vector_index_jobs(status, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS session_memory_state (
   session_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
+  source_harness TEXT NOT NULL DEFAULT 'dsh',
   is_subagent INTEGER NOT NULL DEFAULT 0,
   baseline_injected_at INTEGER,
   baseline_max_memory_id INTEGER NOT NULL DEFAULT 0,
-  baseline_max_mutation_id INTEGER NOT NULL DEFAULT 0,
-  baseline_profile_version INTEGER NOT NULL DEFAULT 0,
   injected_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+  hinted_keys_json TEXT NOT NULL DEFAULT '[]',
   last_compaction_seq INTEGER NOT NULL DEFAULT -1,
   last_extracted_seq INTEGER NOT NULL DEFAULT -1,
-  pending_sync_requested INTEGER NOT NULL DEFAULT 0,
+  last_user_input_hash TEXT,
+  last_transcript_line INTEGER NOT NULL DEFAULT 0,
   total_steps INTEGER NOT NULL DEFAULT 0,
   defer_steps INTEGER NOT NULL DEFAULT 0,
   reanchor_count INTEGER NOT NULL DEFAULT 0,
   auto_search_hits INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS dream_task_schedule (
-  project_id TEXT NOT NULL,
-  task_name TEXT NOT NULL,
-  last_run_at INTEGER,
-  next_due_at INTEGER,
-  consecutive_failures INTEGER NOT NULL DEFAULT 0,
-  last_status TEXT NOT NULL DEFAULT 'never',
-  last_error TEXT,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (project_id, task_name)
-);
-
-CREATE TABLE IF NOT EXISTS dream_runs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_id TEXT NOT NULL,
-  task_name TEXT NOT NULL,
-  status TEXT NOT NULL,
-  trigger TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  items_processed INTEGER NOT NULL DEFAULT 0,
-  mutations_applied INTEGER NOT NULL DEFAULT 0,
-  model_used TEXT,
-  failure_class TEXT,
-  error_message TEXT,
-  duration_ms INTEGER NOT NULL DEFAULT 0,
-  started_at INTEGER NOT NULL,
-  finished_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_dream_runs_project_time ON dream_runs(project_id, started_at DESC);
-
-CREATE TABLE IF NOT EXISTS leases (
-  lease_key TEXT PRIMARY KEY,
-  owner_id TEXT NOT NULL,
-  owner_pid INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  heartbeat_at INTEGER NOT NULL
-);
-`
-
-const V2_MIGRATION_SQL = `
-CREATE TABLE IF NOT EXISTS plugin_settings (
-  key TEXT PRIMARY KEY,
-  value_json TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-`
-
-const V3_NEW_TABLES_SQL = `
-CREATE INDEX IF NOT EXISTS idx_episodes_project_status ON session_episodes(project_id, status, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS meta_generation (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
-INSERT OR IGNORE INTO meta_generation (key, value) VALUES ('db_generation', '1');
 
 CREATE TABLE IF NOT EXISTS turn_queue (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -299,13 +202,88 @@ CREATE TABLE IF NOT EXISTS turn_queue (
 CREATE INDEX IF NOT EXISTS idx_turn_queue_status ON turn_queue(status, id);
 CREATE INDEX IF NOT EXISTS idx_turn_queue_batch ON turn_queue(batch_id);
 CREATE INDEX IF NOT EXISTS idx_turn_queue_lease ON turn_queue(status, lease_expires_at);
-CREATE INDEX IF NOT EXISTS idx_turn_queue_event ON turn_queue(source_harness, project_id, session_id, event_id);
 
-CREATE TABLE IF NOT EXISTS batch_receipts (
-  batch_id TEXT PRIMARY KEY,
-  result_json TEXT NOT NULL,
-  committed_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS leases (
+  lease_key TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  owner_pid INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  heartbeat_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dream_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  task_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  items_processed INTEGER NOT NULL DEFAULT 0,
+  mutations_applied INTEGER NOT NULL DEFAULT 0,
+  model_used TEXT,
+  failure_class TEXT,
+  error_message TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dream_runs_project_time ON dream_runs(project_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS dream_task_schedule (
+  project_id TEXT NOT NULL,
+  task_name TEXT NOT NULL,
+  last_run_at INTEGER,
+  next_due_at INTEGER,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT NOT NULL DEFAULT 'never',
+  last_error TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, task_name)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`
+
+const V2_UPGRADE_SQL = `
+CREATE TABLE IF NOT EXISTS plugin_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`
+
+const V3_UPGRADE_TABLES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_episodes_project_status ON session_episodes(project_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS turn_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content_hash TEXT NOT NULL UNIQUE,
+  source_harness TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  event_id TEXT,
+  user_prompt TEXT NOT NULL,
+  assistant_response TEXT NOT NULL,
+  tool_summary TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  batch_id TEXT,
+  lease_token TEXT,
+  lease_expires_at INTEGER,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  extracted_summary TEXT,
+  created_at INTEGER NOT NULL,
+  processed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_queue_status ON turn_queue(status, id);
+CREATE INDEX IF NOT EXISTS idx_turn_queue_batch ON turn_queue(batch_id);
+CREATE INDEX IF NOT EXISTS idx_turn_queue_lease ON turn_queue(status, lease_expires_at);
 
 CREATE TABLE IF NOT EXISTS vector_index_jobs (
   target_kind TEXT NOT NULL,
@@ -323,6 +301,21 @@ CREATE TABLE IF NOT EXISTS vector_index_jobs (
 CREATE INDEX IF NOT EXISTS idx_vec_jobs_claim ON vector_index_jobs(status, next_attempt_at);
 `
 
+const V4_DROP_RETIRED_SQL = `
+DROP INDEX IF EXISTS idx_turn_queue_event;
+DROP TABLE IF EXISTS workspace_members;
+DROP TABLE IF EXISTS workspaces;
+DROP TABLE IF EXISTS note_fts;
+DROP TABLE IF EXISTS notes;
+DROP TABLE IF EXISTS user_observations;
+DROP TABLE IF EXISTS batch_receipts;
+DROP TABLE IF EXISTS meta_generation;
+DROP TABLE IF EXISTS memory_mutation_log;
+DELETE FROM dream_task_schedule WHERE task_name NOT IN ('housekeep', 'curate');
+DELETE FROM memory_embeddings WHERE target_kind = 'note';
+DELETE FROM vector_index_jobs WHERE target_kind = 'note';
+`
+
 function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name?: string }[]
   return rows.some(r => r.name === column)
@@ -334,7 +327,13 @@ function addColumnIfMissing(db: DatabaseSync, table: string, column: string, def
   }
 }
 
-function applyV3Migration(db: DatabaseSync): void {
+function dropColumnIfPresent(db: DatabaseSync, table: string, column: string): void {
+  if (hasColumn(db, table, column)) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
+  }
+}
+
+function applyV3ColumnsAndTables(db: DatabaseSync): void {
   addColumnIfMissing(db, 'memories', 'source_harness', "TEXT NOT NULL DEFAULT 'dsh'")
   addColumnIfMissing(db, 'session_episodes', 'source_harness', "TEXT NOT NULL DEFAULT 'dsh'")
   addColumnIfMissing(db, 'session_episodes', 'status', "TEXT NOT NULL DEFAULT 'active'")
@@ -343,7 +342,19 @@ function applyV3Migration(db: DatabaseSync): void {
   addColumnIfMissing(db, 'session_memory_state', 'last_user_input_hash', 'TEXT')
   addColumnIfMissing(db, 'session_memory_state', 'last_transcript_line', 'INTEGER NOT NULL DEFAULT 0')
   addColumnIfMissing(db, 'session_memory_state', 'hinted_keys_json', "TEXT NOT NULL DEFAULT '[]'")
-  db.exec(V3_NEW_TABLES_SQL)
+  db.exec(V3_UPGRADE_TABLES_SQL)
+}
+
+function applyV4Migration(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'session_memory_state', 'hinted_keys_json', "TEXT NOT NULL DEFAULT '[]'")
+  db.exec(V3_UPGRADE_TABLES_SQL)
+  db.exec(V4_DROP_RETIRED_SQL)
+  dropColumnIfPresent(db, 'projects', 'memory_epoch')
+  dropColumnIfPresent(db, 'memories', 'shareable')
+  dropColumnIfPresent(db, 'memories', 'expires_at')
+  dropColumnIfPresent(db, 'session_memory_state', 'baseline_profile_version')
+  dropColumnIfPresent(db, 'session_memory_state', 'baseline_max_mutation_id')
+  dropColumnIfPresent(db, 'session_memory_state', 'pending_sync_requested')
 }
 
 export function readSchemaVersion(db: DatabaseSync): number {
@@ -359,7 +370,7 @@ export function readSchemaVersion(db: DatabaseSync): number {
 
 /**
  * Validate schema fence and apply pending migrations atomically.
- * Opening an already-current database takes no write lock.
+ * Opening an already-current v4 database takes zero write locks.
  */
 export function ensureSchema(db: DatabaseSync): number {
   const current = readSchemaVersion(db)
@@ -367,21 +378,6 @@ export function ensureSchema(db: DatabaseSync): number {
     throw new SchemaFenceError(current, LATEST_SUPPORTED_VERSION)
   }
   if (current === LATEST_SUPPORTED_VERSION) {
-    if (hasColumn(db, 'session_memory_state', 'hinted_keys_json')) {
-      return current
-    }
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      addColumnIfMissing(db, 'session_memory_state', 'hinted_keys_json', "TEXT NOT NULL DEFAULT '[]'")
-      db.exec('COMMIT')
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK')
-      } catch {
-        // Ignore rollback errors if connection already rolled back
-      }
-      throw err
-    }
     return current
   }
 
@@ -391,27 +387,26 @@ export function ensureSchema(db: DatabaseSync): number {
     if (rechecked > LATEST_SUPPORTED_VERSION) {
       throw new SchemaFenceError(rechecked, LATEST_SUPPORTED_VERSION)
     }
-    const now = Date.now()
+    if (rechecked === LATEST_SUPPORTED_VERSION) {
+      db.exec('COMMIT')
+      return rechecked
+    }
 
+    const now = Date.now()
     if (rechecked === 0) {
-      db.exec(V1_SCHEMA_SQL)
-      db.exec(V2_MIGRATION_SQL)
-      applyV3Migration(db)
+      db.exec(V4_SCHEMA_SQL)
       db.prepare('INSERT INTO schema_meta (singleton, version, updated_at) VALUES (1, ?, ?)').run(
         LATEST_SUPPORTED_VERSION,
         now,
       )
       db.prepare(
-        `INSERT OR IGNORE INTO projects (project_id, display_name, canonical_root, memory_epoch, last_active_at, created_at)
-         VALUES (?, ?, ?, 1, ?, ?)`,
+        `INSERT OR IGNORE INTO projects (project_id, display_name, canonical_root, last_active_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
       ).run(GLOBAL_PROJECT_ID, 'Global User Profile', '', now, now)
     } else {
-      if (rechecked < 2) {
-        db.exec(V2_MIGRATION_SQL)
-      }
-      if (rechecked < 3) {
-        applyV3Migration(db)
-      }
+      if (rechecked < 2) db.exec(V2_UPGRADE_SQL)
+      if (rechecked < 3) applyV3ColumnsAndTables(db)
+      if (rechecked < 4) applyV4Migration(db)
       db.prepare('UPDATE schema_meta SET version = ?, updated_at = ? WHERE singleton = 1').run(
         LATEST_SUPPORTED_VERSION,
         now,

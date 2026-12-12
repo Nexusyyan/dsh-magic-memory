@@ -87,7 +87,6 @@ export function normalizeCanonicalPath(inputPath: string): string {
   let target = inputPath.trim()
   if (target.length === 0) return ''
 
-  // Handle Windows-style paths even when tested on POSIX
   const isWindowsStyle = /^[A-Za-z]:[\\/]/.test(target)
   if (!isWindowsStyle) {
     target = resolve(target)
@@ -118,6 +117,17 @@ export function deriveGitProjectId(rootCommitSha: string): string {
   return `git:${hash}`
 }
 
+function buildDirectoryFallback(canonical: string): ResolvedProjectIdentity {
+  const dirName = basename(canonical.replace(/^[a-z]:\//, '/')) || 'workspace'
+  return {
+    projectId: deriveDirectoryProjectId(canonical),
+    displayName: dirName,
+    canonicalRoot: canonical,
+    isGitRepo: false,
+    isContainerDir: isMultiRepoContainerDir(canonical),
+  }
+}
+
 export class ProjectIdentityResolver {
   private readonly cache = new Map<string, IdentityCacheEntry>()
   private readonly gitCooldownUntil = new Map<string, number>()
@@ -144,18 +154,10 @@ export class ProjectIdentityResolver {
         this.cache.set(canonical, { identity, expiresAt: now + GIT_SUCCESS_TTL_MS })
         return identity
       }
-      // Transient error or non-git repo: park on cooldown so we don't spawn git on every step
       this.gitCooldownUntil.set(canonical, now + GIT_ERROR_COOLDOWN_MS)
     }
 
-    const dirName = basename(canonical.replace(/^[a-z]:\//, '/')) || 'workspace'
-    const fallback: ResolvedProjectIdentity = {
-      projectId: deriveDirectoryProjectId(canonical),
-      displayName: dirName,
-      canonicalRoot: canonical,
-      isGitRepo: false,
-      isContainerDir: isMultiRepoContainerDir(canonical),
-    }
+    const fallback = buildDirectoryFallback(canonical)
     this.cache.set(canonical, { identity: fallback, expiresAt: now + GIT_ERROR_COOLDOWN_MS })
     return fallback
   }
@@ -163,16 +165,7 @@ export class ProjectIdentityResolver {
   /** Synchronous deterministic fallback (uses cached identity if present, else `dir:<hash>`). */
   resolveSync(cwd: string): ResolvedProjectIdentity {
     const canonical = normalizeCanonicalPath(cwd || process.cwd())
-    const cached = this.cache.get(canonical)
-    if (cached) return cached.identity
-    const dirName = basename(canonical.replace(/^[a-z]:\//, '/')) || 'workspace'
-    return {
-      projectId: deriveDirectoryProjectId(canonical),
-      displayName: dirName,
-      canonicalRoot: canonical,
-      isGitRepo: false,
-      isContainerDir: isMultiRepoContainerDir(canonical),
-    }
+    return this.cache.get(canonical)?.identity ?? buildDirectoryFallback(canonical)
   }
 
   clearCache(): void {
@@ -187,7 +180,6 @@ export class ProjectIdentityResolver {
         execFileAsync('git', ['rev-list', '--max-parents=0', 'HEAD'], opts),
         execFileAsync('git', ['rev-parse', '--show-toplevel'], opts),
       ])
-      // Take the lexicographically smallest root commit for deterministic multi-root repos
       const roots = rootRes.stdout
         .split(/\r?\n/)
         .map(line => line.trim())

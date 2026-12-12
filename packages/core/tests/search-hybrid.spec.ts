@@ -353,11 +353,10 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     expect(engine.embeddings.countEmbeddedMemories(pid)).toBe(1)
   })
 
-  it('isolates single-project search from sibling projects and marks secret-containing memories non-shareable', async () => {
+  it('isolates single-project search from sibling projects and rejects secret-containing memories fail-closed', async () => {
     const engine = createTestEngine()
     engine.upsertProject('repo-api', 'API Service', '/repo-api')
     engine.upsertProject('repo-web', 'Web App', '/repo-web')
-    engine.upsertWorkspace('ws-prod', 'Monorepo Suite', ['repo-api', 'repo-web'], ['CONSTRAINTS'])
 
     const sharedConstraint = engine.writeMemory({
       projectId: 'repo-api',
@@ -373,15 +372,16 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       importance: 80,
     })
 
-    const secretMem = engine.writeMemory({
-      projectId: 'repo-api',
-      category: 'CONSTRAINTS',
-      content: 'Staging token header uses sk-prodsecret1234567890abcdef for smoke tests.',
-      importance: 95,
-    }).memory
-    expect(secretMem.shareable).toBe(false)
+    expect(() =>
+      engine.writeMemory({
+        projectId: 'repo-api',
+        category: 'CONSTRAINTS',
+        content: 'Staging token header uses sk-prodsecret1234567890abcdef for smoke tests.',
+        importance: 95,
+      }),
+    ).toThrow(/secret|credential/i)
 
-    // Scoped search on repo-web stays strictly isolated (no dead 5-table workspace JOIN)
+    // Scoped search on repo-web stays strictly isolated
     const scopedSearch = await engine.search({
       query: 'Tenant-Id header',
       projectId: 'repo-web',
@@ -616,10 +616,9 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       ((recordedCalls[0]?.body['content'] as { parts: Array<{ text: string }> }).parts[0]!.text),
     ).toContain('task: search result | query:')
 
-    // 2. Reindex covers memory + episode + note in a single :batchEmbedContents call with title/text prefixes
+    // 2. Reindex covers memory + episode in a single :batchEmbedContents call with title/text prefixes
     const pid = 'proj-gem'
     engine.upsertProject(pid, 'Gem', '/gem')
-    // Seed records while provider is temporarily off so reindexProjectEmbeddings has stale work to do
     await engine.updateSettings({ embedding: { provider: 'off' } })
     engine.writeMemory({
       projectId: pid,
@@ -637,11 +636,6 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       summary: 'Deployed self-hosted secrets manager on vault-host.',
       importance: 85,
     })
-    engine.addNote({
-      projectId: pid,
-      title: 'Backup checklist',
-      content: 'Verify nightly pg_dump output.',
-    })
     await engine.updateSettings({
       embedding: {
         provider: 'gemini',
@@ -653,8 +647,8 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
 
     recordedCalls.length = 0
     const reindex = await engine.reindexProjectEmbeddings(pid)
-    expect(reindex.total).toBe(3)
-    expect(reindex.embedded).toBe(3)
+    expect(reindex.total).toBe(2)
+    expect(reindex.embedded).toBe(2)
     expect(reindex.failed).toBe(0)
     expect(recordedCalls).toHaveLength(1)
     expect(recordedCalls[0]?.url).toBe(
@@ -665,18 +659,17 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       title?: string
       content: { parts: Array<{ text: string }> }
     }>
-    expect(batchReqs).toHaveLength(3)
+    expect(batchReqs).toHaveLength(2)
     expect(batchReqs.every(r => r.taskType === 'RETRIEVAL_DOCUMENT')).toBe(true)
     expect(batchReqs[0]?.content.parts[0]!.text).toMatch(/^title: CONFIG_VALUES \| text: /)
     expect(batchReqs[1]?.content.parts[0]!.text).toMatch(/^title: Vault Service deployment \| text: /)
-    expect(batchReqs[2]?.content.parts[0]!.text).toMatch(/^title: Backup checklist \| text: /)
 
     // 3. Asymmetric search uses :embedContent + task: search result | query: and recalls Vault Service episode!
     recordedCalls.length = 0
     const search = await engine.search({
       query: 'secrets vault setup',
       projectId: pid,
-      sources: ['memory', 'episode', 'note'],
+      sources: ['memory', 'episode'],
     })
     expect(search.usedVectorSearch).toBe(true)
     expect(search.hits[0]?.source).toBe('episode')
@@ -709,7 +702,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     ).toBe('Legacy doc body')
   })
 
-  it('defaults to memory + episode sources and only searches note or session_highlights when explicitly requested', async () => {
+  it('defaults to memory + episode sources and only searches session_highlights when explicitly requested', async () => {
     expect(DEFAULT_SEARCH_SOURCES).toEqual(['memory', 'episode'])
     const engine = createTestEngine()
     const pid = 'proj-default-sources'
@@ -731,11 +724,6 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       summary: 'Configured relay gateway port 8080 for embedding calls.',
       importance: 80,
     })
-    const note = engine.addNote({
-      projectId: pid,
-      title: 'Relay gateway 8080 note',
-      content: 'Double-check relay gateway port 8080 latency after restart.',
-    })
     engine.recordSessionHighlight(
       'sess-prev',
       pid,
@@ -745,7 +733,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       'agy',
     )
 
-    // 1. Default search (sources omitted) queries memory + episode, excluding note and session_highlights
+    // 1. Default search (sources omitted) queries memory + episode, excluding session_highlights
     const defaultRes = await engine.search({
       query: 'relay gateway port 8080',
       projectId: pid,
@@ -754,18 +742,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     })
     expect(defaultRes.hits.some(h => h.source === 'memory' && h.id === mem.id)).toBe(true)
     expect(defaultRes.hits.some(h => h.source === 'episode' && h.id === ep.id)).toBe(true)
-    expect(defaultRes.hits.some(h => h.source === 'note')).toBe(false)
     expect(defaultRes.hits.some(h => h.source === 'session')).toBe(false)
-
-    // 1b. Explicit sources: ['note'] recalls matching note cleanly
-    const noteOnlyRes = await engine.search({
-      query: 'relay gateway port 8080',
-      projectId: pid,
-      sessionId: 'sess-current',
-      sources: ['note'],
-      limit: 10,
-    })
-    expect(noteOnlyRes.hits.some(h => h.source === 'note' && h.id === note.id)).toBe(true)
 
     // 2. Explicit sources: ['session'] recalls verbatim session_highlights
     const sessionOnlyRes = await engine.search({
@@ -819,11 +796,6 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       summary: 'Benchmarked remote GPU runner allocation latency across compute tiers.',
       importance: 80,
     })
-    const alphaNote = engine.addNote({
-      projectId: 'proj-alpha',
-      title: 'Remote GPU runner reminder',
-      content: 'Check remote GPU runner compute unit balance before running long jobs.',
-    })
     engine.recordSessionHighlight(
       'sess-beta',
       'proj-beta',
@@ -837,25 +809,23 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     const scopedGlobal = await engine.search({
       query: 'Remote GPU runner',
       projectId: GLOBAL_PROJECT_ID,
-      sources: ['memory', 'episode', 'note'],
+      sources: ['memory', 'episode'],
     })
     expect(scopedGlobal.hits.some(h => h.source === 'memory' && h.id === alphaMem.id)).toBe(false)
     expect(scopedGlobal.hits.some(h => h.source === 'episode' && h.id === betaEp.id)).toBe(false)
 
-    // Cross-project search via allProjects: true finds memories, episodes, notes across projects
+    // Cross-project search via allProjects: true finds memories & episodes across projects
     const crossRes = await engine.search({
       query: 'Remote GPU runner',
       projectId: GLOBAL_PROJECT_ID,
       allProjects: true,
-      sources: ['memory', 'episode', 'note'],
+      sources: ['memory', 'episode'],
       limit: 10,
     })
     const memHit = crossRes.hits.find(h => h.source === 'memory' && h.id === alphaMem.id)
     const epHit = crossRes.hits.find(h => h.source === 'episode' && h.id === betaEp.id)
-    const noteHit = crossRes.hits.find(h => h.source === 'note' && h.id === alphaNote.id)
     expect(memHit?.projectName).toBe('AlphaLab')
     expect(epHit?.projectName).toBe('BetaTools')
-    expect(noteHit?.projectName).toBe('AlphaLab')
 
     // Wildcard projectId: "*" also activates cross-project search (including session highlights when requested)
     const wildcardRes = await engine.search({
@@ -1935,8 +1905,6 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       displayName: 'TightBudget',
       userProfile: [],
       projectMemories: engine.getBaselineMemories(pid).projectMemories,
-      workspaceMemories: [],
-      activeNotes: [],
       userProfileBudgetTokens: 200,
       baselineBudgetTokens: 220,
     })

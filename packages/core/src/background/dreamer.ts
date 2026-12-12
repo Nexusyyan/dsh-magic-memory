@@ -2,15 +2,16 @@
  * Host-agnostic process-wide Dreamer scheduler with conflict-domain leases,
  * cheap backlog gates, hot retries (up to 3x on failure), and heartbeat renewal.
  *
- * Route-B simplification: schedules ONLY `curate` (which bundles pure-SQL `housekeep`
- * as Phase A and incremental category-rotating curation as Phase B). Legacy task names
- * passed manually return a graceful `skipped` run until Wave 2 narrows `DreamTaskName`.
+ * Route-B 2-task Dreamer:
+ * - `housekeep`: pure-SQL maintenance (0 LLM calls, every 6h).
+ * - `curate`: Phase A SQL housekeep + incremental watermark gate + category-rotating LLM curation (every 12h).
  */
 
-import { getDreamTaskIntervalMinutes } from '../config.js'
+import { getDreamTaskIntervalMinutes, INTERNAL_CONFIG } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
 import {
+  DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   type DreamRunRecord,
   type DreamTaskName,
@@ -19,14 +20,12 @@ import { DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS } from '../storage/lea
 import { executeDreamTask } from './dreamer-tasks.js'
 
 const MAX_TASK_RETRIES = 3
-const ACTIVE_SCHEDULED_TASKS: readonly DreamTaskName[] = ['curate']
 
 export interface DreamerLogger {
   warn?(message: string, ...args: unknown[]): void
 }
 
-export function leaseKeyForDreamTask(projectId: string, taskName: DreamTaskName): string {
-  if (taskName === 'review-user-memories') return 'dream:user-memories'
+export function leaseKeyForDreamTask(projectId: string, _taskName: DreamTaskName): string {
   return `dream:memory:${projectId}`
 }
 
@@ -44,34 +43,19 @@ export class DreamerScheduler {
     return this.explicitLlmAdapter ?? this.engine.getLlmAdapter()
   }
 
-  /** Start the periodic Dreamer timer (reschedules automatically on config changes). */
+  /** Start the periodic Dreamer timer (15-minute internal tick cadence). */
   start(): () => void {
     this.stop()
-    let timer: ReturnType<typeof setInterval> | null = null
-    let activeIntervalMs = -1
+    const intervalMs = Math.max(60_000, INTERNAL_CONFIG.dreamerTickIntervalMinutes * 60_000)
+    const timer = setInterval(() => {
+      void this.tick().catch(err => {
+        this.logger?.warn?.('[magic-memory] dreamer tick failed:', err)
+      })
+    }, intervalMs)
+    timer.unref?.()
 
-    const arm = () => {
-      const cfg = this.engine.getConfig()
-      const intervalMs = Math.max(60_000, cfg.dreamer.tickIntervalMinutes * 60_000)
-      if (timer && intervalMs === activeIntervalMs) return
-      if (timer) clearInterval(timer)
-      activeIntervalMs = intervalMs
-      timer = setInterval(() => {
-        void this.tick().catch(err => {
-          this.logger?.warn?.('[magic-memory] dreamer tick failed:', err)
-        })
-      }, intervalMs)
-      timer.unref?.()
-    }
-
-    arm()
-    const unsub = this.engine.onConfigChange(arm)
     const cleanup = () => {
-      unsub()
-      if (timer) {
-        clearInterval(timer)
-        timer = null
-      }
+      clearInterval(timer)
       if (this.stopTimer === cleanup) this.stopTimer = null
     }
     this.stopTimer = cleanup
@@ -82,7 +66,7 @@ export class DreamerScheduler {
     this.stopTimer?.()
   }
 
-  /** Run due `curate` (+ built-in SQL `housekeep`) across recently active projects. */
+  /** Run due `housekeep` and `curate` tasks across recently active projects. */
   async tick(signal?: AbortSignal): Promise<DreamRunRecord[]> {
     const cfg = this.engine.getConfig()
     if (!cfg.enabled || !cfg.dreamer.enabled || this.ticking || this.engine.storage.isClosed()) {
@@ -93,7 +77,7 @@ export class DreamerScheduler {
     try {
       for (const proj of this.engine.listProjects().slice(0, 10)) {
         if (signal?.aborted || this.engine.getLifecycleSignal().aborted) break
-        for (const taskName of ACTIVE_SCHEDULED_TASKS) {
+        for (const taskName of DREAM_TASK_NAMES) {
           if (signal?.aborted || this.engine.getLifecycleSignal().aborted) break
           if (!this.isTaskDue(proj.projectId, taskName)) continue
           const rec = await this.runSingleTask(proj.projectId, taskName, 'scheduled', signal)
@@ -114,23 +98,21 @@ export class DreamerScheduler {
   ): Promise<DreamRunRecord[]> {
     const isGlobalOnly = projectId === GLOBAL_PROJECT_ID
     const tasks: readonly DreamTaskName[] = isGlobalOnly
-      ? (!taskName || taskName === 'review-user-memories' ? ['review-user-memories'] : [])
-      : (taskName ? [taskName] : ACTIVE_SCHEDULED_TASKS)
+      ? (!taskName || taskName === 'housekeep' ? ['housekeep'] : [])
+      : (taskName ? [taskName] : ['curate'])
     const results: DreamRunRecord[] = []
     for (const t of tasks) {
       if (signal?.aborted) break
-      const targetProject = t === 'review-user-memories' ? GLOBAL_PROJECT_ID : projectId
-      const rec = await this.runSingleTask(targetProject, t, 'manual', signal)
+      const rec = await this.runSingleTask(projectId, t, 'manual', signal)
       if (rec) results.push(rec)
     }
     return results
   }
 
   private isTaskDue(projectId: string, taskName: DreamTaskName): boolean {
-    const cfg = this.engine.getConfig()
-    const intervalMinutes = getDreamTaskIntervalMinutes(cfg, taskName)
+    const intervalMinutes = getDreamTaskIntervalMinutes(taskName)
     if (intervalMinutes <= 0) return false
-    if (this.engine.computeTaskBacklog(projectId, taskName, cfg) <= 0) return false
+    if (this.engine.computeTaskBacklog(projectId, taskName) <= 0) return false
 
     const row = this.engine.storage.db
       .prepare('SELECT next_due_at, consecutive_failures FROM dream_task_schedule WHERE project_id = ? AND task_name = ?')
@@ -178,7 +160,7 @@ export class DreamerScheduler {
       })
 
       const finishedAt = Date.now()
-      const intervalMs = Math.max(60_000, getDreamTaskIntervalMinutes(cfg, taskName) * 60_000)
+      const intervalMs = Math.max(60_000, getDreamTaskIntervalMinutes(taskName) * 60_000)
       return this.recordRunAndSchedule({
         projectId,
         taskName,

@@ -19,10 +19,6 @@ export interface MemoryDatabaseOptions {
   readonly readOnly?: boolean
 }
 
-export function resolveDefaultDbPath(): string {
-  return resolveSharedDbPath()
-}
-
 export class MemoryDatabase {
   readonly path: string
   readonly readOnly: boolean
@@ -32,9 +28,10 @@ export class MemoryDatabase {
   private closed = false
 
   constructor(dbPath?: string, options: MemoryDatabaseOptions = {}) {
-    const resolvedPath = dbPath && dbPath.trim().length > 0
-      ? (dbPath.trim() === ':memory:' ? ':memory:' : resolve(dbPath.trim()))
-      : resolveDefaultDbPath()
+    const trimmed = dbPath?.trim() ?? ''
+    const resolvedPath = trimmed.length > 0
+      ? (trimmed === ':memory:' ? ':memory:' : resolve(trimmed))
+      : resolveSharedDbPath()
     this.path = resolvedPath
     this.readOnly = options.readOnly === true && resolvedPath !== ':memory:'
 
@@ -57,11 +54,7 @@ export class MemoryDatabase {
       const parentDir = dirname(this.path)
       mkdirSync(parentDir, { recursive: true })
       if (process.platform !== 'win32') {
-        try {
-          chmodSync(parentDir, 0o700)
-        } catch {
-          // Non-fatal on restricted filesystems
-        }
+        try { chmodSync(parentDir, 0o700) } catch { /* non-fatal on restricted filesystems */ }
       }
     }
 
@@ -70,7 +63,7 @@ export class MemoryDatabase {
       : new DatabaseSync(this.path)
 
     try {
-      // busy_timeout must precede any schema read so concurrent hosts don't fail immediately
+      // busy_timeout must precede any schema read so concurrent hosts do not fail immediately
       db.exec('PRAGMA busy_timeout = 5000')
       db.exec('PRAGMA foreign_keys = ON')
       if (this.readOnly) {
@@ -87,11 +80,7 @@ export class MemoryDatabase {
       const schemaVersion = ensureSchema(db)
       return { db, schemaVersion }
     } catch (err) {
-      try {
-        db.close()
-      } catch {
-        // Ignore close error on failed init
-      }
+      try { db.close() } catch { /* ignore close error on failed init */ }
       throw err
     }
   }
@@ -105,11 +94,7 @@ export class MemoryDatabase {
       throw new Error('Cannot reopen an in-memory SQLite database')
     }
     if (!this.closed) {
-      try {
-        this._db.close()
-      } catch {
-        // Best-effort close before reopen
-      }
+      try { this._db.close() } catch { /* best-effort close before reopen */ }
     }
     this.txDepth = 0
     this.closed = false
@@ -155,11 +140,7 @@ export class MemoryDatabase {
       this._db.exec('COMMIT')
       return result
     } catch (err) {
-      try {
-        this._db.exec('ROLLBACK')
-      } catch {
-        // Ignore rollback failure
-      }
+      try { this._db.exec('ROLLBACK') } catch { /* ignore rollback failure */ }
       throw err
     } finally {
       this.txDepth = 0
@@ -175,32 +156,6 @@ export class MemoryDatabase {
   getCurrentSchemaVersion(): number {
     this.assertOpen()
     return readSchemaVersion(this._db)
-  }
-
-  getGeneration(): number {
-    this.assertOpen()
-    try {
-      const row = this._db
-        .prepare("SELECT value FROM meta_generation WHERE key = 'db_generation'")
-        .get() as { value?: string } | undefined
-      const parsed = Number(row?.value ?? 1)
-      return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1
-    } catch {
-      return 1
-    }
-  }
-
-  bumpGeneration(): number {
-    return this.transaction(() => {
-      const next = this.getGeneration() + 1
-      this._db
-        .prepare(
-          `INSERT INTO meta_generation (key, value) VALUES ('db_generation', ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        )
-        .run(String(next))
-      return next
-    })
   }
 
   getFileSizeBytes(): number {
@@ -220,11 +175,7 @@ export class MemoryDatabase {
     if (this.closed) return
     this.closed = true
     this.txDepth = 0
-    try {
-      this._db.close()
-    } catch {
-      // Idempotent close
-    }
+    try { this._db.close() } catch { /* idempotent close */ }
   }
 
   private assertOpen(): void {

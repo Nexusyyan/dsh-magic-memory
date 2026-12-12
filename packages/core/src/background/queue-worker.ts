@@ -2,8 +2,7 @@
  * Canonical Calm-Memory turn queue consumer, vector outbox drainer, and Dreamer coordinator.
  *
  * - Consumes `engine.turnQueue` respecting Calm-Memory debounce (300s idle / 900s max wait / `force`).
- * - Claims partition-scoped batches (<= 25 turns, automatic poison-pill split at >= 3 retries).
- * - Guarantees crash-replay idempotency via `batch_receipts` before calling `SessionExtractor`.
+ * - Claims partition-scoped batches (<= 25 turns, automatic poison-pill isolation at >= 3 retries).
  * - Coordinates queue draining across Daemon, MCP server, and host runtimes via one canonical
  *   SQLite lease key (`worker:turn_queue`) with periodic heartbeat renewal.
  */
@@ -142,7 +141,7 @@ export class QueueWorker {
    * 1. Drain `turn_queue` if Calm-Memory debounce thresholds are satisfied.
    * 2. Drain pending `vector_index_jobs` outbox entries.
    * 3. Tick `DreamerScheduler` under SQLite conflict-domain leases.
-   * 4. Periodically prune old processed turns & batch receipts (> 14 days).
+   * 4. Periodically prune old processed turns (> 14 days).
    */
   async tick(signal?: AbortSignal): Promise<WorkerTickResult> {
     if (this.ticking || this.engine.storage.isClosed()) {
@@ -153,7 +152,6 @@ export class QueueWorker {
           turnsFailed: 0,
           factsPromoted: 0,
           factsDeduplicated: 0,
-          observationsRecorded: 0,
           skippedReason: this.ticking ? 'tick_in_progress' : 'database_closed',
           errors: [],
         },
@@ -196,8 +194,8 @@ export class QueueWorker {
   }
 
   /**
-   * Drain `engine.turnQueue` honoring Calm-Memory debounce, `batch_receipts` idempotency,
-   * poison-pill isolation, and the single canonical SQLite lease (`worker:turn_queue`).
+   * Drain `engine.turnQueue` honoring Calm-Memory debounce, poison-pill isolation,
+   * and the single canonical SQLite lease (`worker:turn_queue`).
    */
   async drain(options: DrainOptions = {}, signal?: AbortSignal): Promise<QueueProcessResult> {
     const empty = (skippedReason?: string): QueueProcessResult => ({
@@ -206,7 +204,6 @@ export class QueueWorker {
       turnsFailed: 0,
       factsPromoted: 0,
       factsDeduplicated: 0,
-      observationsRecorded: 0,
       ...(skippedReason ? { skippedReason } : {}),
       errors: [],
     })
@@ -241,7 +238,6 @@ export class QueueWorker {
     let turnsFailed = 0
     let factsPromoted = 0
     let factsDeduplicated = 0
-    let observationsRecorded = 0
     const errors: string[] = []
 
     try {
@@ -251,28 +247,9 @@ export class QueueWorker {
         const claim = this.engine.turnQueue.claimBatch({ batchSize, now: options.now })
         if (!claim) break
 
-        // Crash-replay idempotency: acknowledge immediately when deterministic batchId already committed
-        const existingReceipt = this.engine.turnQueue.checkBatchReceipt(claim.batchId)
-        if (existingReceipt) {
-          this.engine.turnQueue.acknowledgeBatch(
-            claim.batchId,
-            claim.leaseToken,
-            extractReceiptSummary(existingReceipt.result),
-            options.now,
-          )
-          batchesProcessed += 1
-          turnsProcessed += claim.items.length
-          continue
-        }
-
         const entries = turnsToTranscriptEntries(claim.items)
         if (entries.length < 2) {
           const summary = 'Skipped trivial turn batch (< 2 transcript entries)'
-          this.engine.turnQueue.recordBatchReceipt(
-            claim.batchId,
-            { status: 'skipped', summary, reason: 'insufficient_entries' },
-            options.now,
-          )
           this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
           batchesProcessed += 1
           turnsProcessed += claim.items.length
@@ -296,30 +273,16 @@ export class QueueWorker {
             reason: err instanceof Error ? err.message : String(err),
             factsPromoted: 0,
             factsDeduplicated: 0,
-            observationsRecorded: 0,
           }
         }
 
         if (outcome.status === 'extracted') {
           const summary = outcome.episode?.title ?? `Extracted ${outcome.factsPromoted} facts`
-          this.engine.turnQueue.recordBatchReceipt(
-            claim.batchId,
-            {
-              status: 'extracted',
-              summary,
-              episodeId: outcome.episode?.id ?? null,
-              factsPromoted: outcome.factsPromoted,
-              factsDeduplicated: outcome.factsDeduplicated,
-              observationsRecorded: outcome.observationsRecorded,
-            },
-            options.now,
-          )
           this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
           batchesProcessed += 1
           turnsProcessed += claim.items.length
           factsPromoted += outcome.factsPromoted
           factsDeduplicated += outcome.factsDeduplicated
-          observationsRecorded += outcome.observationsRecorded
           continue
         }
 
@@ -330,11 +293,6 @@ export class QueueWorker {
             break
           }
           const summary = `Skipped batch: ${reason}`
-          this.engine.turnQueue.recordBatchReceipt(
-            claim.batchId,
-            { status: 'skipped', summary, reason },
-            options.now,
-          )
           this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
           batchesProcessed += 1
           turnsProcessed += claim.items.length
@@ -371,7 +329,6 @@ export class QueueWorker {
         turnsFailed,
         factsPromoted,
         factsDeduplicated,
-        observationsRecorded,
         errors,
       }
     } finally {
@@ -409,7 +366,6 @@ export class QueueWorker {
         reason: 'not enough recorded session highlights for extraction',
         factsPromoted: 0,
         factsDeduplicated: 0,
-        observationsRecorded: 0,
       }
     }
 
@@ -436,12 +392,4 @@ export class QueueWorker {
       .get() as { cnt?: number } | undefined
     return Number(row?.cnt ?? 0) > 0
   }
-}
-
-function extractReceiptSummary(result: unknown): string {
-  if (typeof result === 'object' && result !== null) {
-    const summary = (result as { summary?: unknown }).summary
-    if (typeof summary === 'string' && summary.trim().length > 0) return summary.trim()
-  }
-  return 'Replayed from committed batch receipt'
 }

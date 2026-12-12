@@ -1,5 +1,5 @@
 /**
- * Shared domain, search, Dreamer, turn queue, snapshot, telemetry, and RPC types
+ * Shared domain, search, Dreamer, turn queue, snapshot, telemetry, settings, and RPC types
  * for Magic Memory (`@magic-memory/core/types`).
  * Strictly browser-safe (zero `node:` imports) so Host, Daemon, MCP App, and Client
  * bundles all share one contract.
@@ -39,12 +39,8 @@ export const CATEGORY_PRIORITY: Readonly<Record<MemoryCategory, number>> = {
 export const GLOBAL_PROJECT_ID = '__global__'
 export const ALL_PROJECTS_SCOPE = '*'
 
-export const HARNESS_IDS = ['dsh', 'agy', 'pi', 'mcp', 'cli', 'unknown'] as const
-export type HarnessId = (typeof HARNESS_IDS)[number]
-
-export const EPISODE_STATUSES = ['active', 'cooling', 'historic', 'resolved'] as const
-export type EpisodeStatus = (typeof EPISODE_STATUSES)[number]
-
+export type HarnessId = 'dsh' | 'agy' | 'pi' | 'mcp' | 'cli' | 'unknown'
+export type EpisodeStatus = 'active' | 'cooling' | 'historic' | 'resolved'
 export type MemoryScope = 'project' | 'global'
 export type MemoryStatus = 'active' | 'archived' | 'superseded'
 export type MemorySourceKind = 'agent' | 'extractor' | 'dreamer' | 'user'
@@ -69,24 +65,9 @@ export interface MemoryRecord {
   readonly lastVerifiedAt: number | null
   readonly retrievalCount: number
   readonly pinned: boolean
-  readonly shareable: boolean
-  readonly expiresAt: number | null
   readonly supersededById: number | null
   readonly createdAt: number
   readonly updatedAt: number
-  /** Populated when surfaced read-only from a sibling workspace repository. */
-  readonly workspaceLabel?: string
-}
-
-export type MemoryMutationOp = 'update' | 'archive' | 'merge' | 'restore'
-
-export interface MemoryMutationRecord {
-  readonly id: number
-  readonly projectId: string
-  readonly memoryId: number
-  readonly op: MemoryMutationOp
-  readonly summary: string
-  readonly createdAt: number
 }
 
 export interface SessionEpisodeRecord {
@@ -105,58 +86,15 @@ export interface SessionEpisodeRecord {
   readonly createdAt: number
 }
 
-export type NoteStatus = 'active' | 'triggered' | 'dismissed'
-
-export interface NoteRecord {
-  readonly id: number
-  readonly projectId: string
-  readonly sessionId: string | null
-  readonly title: string
-  readonly content: string
-  readonly conditionExpr: string | null
-  readonly status: NoteStatus
-  readonly createdAt: number
-  readonly updatedAt: number
-}
-
-export interface UserObservationRecord {
-  readonly id: number
-  readonly normalizedKey: string
-  readonly observation: string
-  readonly evidenceSessions: readonly string[]
-  readonly seenCount: number
-  readonly promotedMemoryId: number | null
-  readonly createdAt: number
-  readonly updatedAt: number
-}
-
 export interface ProjectRecord {
   readonly projectId: string
   readonly displayName: string
   readonly canonicalRoot: string
-  readonly memoryEpoch: number
   readonly lastActiveAt: number
   readonly createdAt: number
 }
 
-export interface WorkspaceRecord {
-  readonly id: string
-  readonly name: string
-  readonly shareCategories: readonly ProjectMemoryCategory[]
-  readonly memberProjectIds: readonly string[]
-  readonly createdAt: number
-  readonly updatedAt: number
-}
-
-export const DREAM_TASK_NAMES = [
-  'map-memories',
-  'verify',
-  'curate',
-  'classify-memories',
-  'retrospective',
-  'review-user-memories',
-] as const
-
+export const DREAM_TASK_NAMES = ['housekeep', 'curate'] as const
 export type DreamTaskName = (typeof DREAM_TASK_NAMES)[number]
 
 export type DreamFailureClass =
@@ -204,7 +142,7 @@ export interface DreamTaskScheduleState {
   readonly lastError: string | null
 }
 
-export type SearchSource = 'memory' | 'episode' | 'note' | 'session'
+export type SearchSource = 'memory' | 'episode' | 'session'
 
 export interface UnifiedSearchRequest {
   readonly query: string
@@ -238,7 +176,6 @@ export interface UnifiedSearchHit {
   readonly scope?: MemoryScope
   readonly projectId: string
   readonly projectName?: string
-  readonly workspaceLabel?: string
   readonly sessionId?: string | null
   readonly sourceHarness?: HarnessId
   readonly episodeStatus?: EpisodeStatus
@@ -261,15 +198,12 @@ export interface SessionTelemetryState {
   readonly isSubagent: boolean
   readonly baselineInjectedAt: number | null
   readonly baselineMaxMemoryId: number
-  readonly baselineMaxMutationId: number
-  readonly baselineProfileVersion: number
   readonly injectedMemoryIds: readonly number[]
   readonly hintedKeys: readonly string[]
   readonly lastCompactionSeq: number
   readonly lastExtractedSeq: number
   readonly lastUserInputHash: string | null
   readonly lastTranscriptLine: number
-  readonly pendingSyncRequested: boolean
   readonly totalSteps: number
   readonly deferSteps: number
   readonly reanchorCount: number
@@ -284,7 +218,6 @@ export interface MergeProjectResult {
   readonly memoriesMoved: number
   readonly memoriesDeduplicated: number
   readonly episodesMoved: number
-  readonly notesMoved: number
   readonly highlightsMoved: number
   readonly sessionsMoved: number
   readonly turnsMoved: number
@@ -335,8 +268,6 @@ export interface BatchClaim {
   readonly projectId: string
   readonly sessionId: string
   readonly items: readonly TurnQueueItem[]
-  readonly isRetryBatch: boolean
-  readonly singleItemSplit: boolean
 }
 
 export interface QueueProcessResult {
@@ -345,7 +276,6 @@ export interface QueueProcessResult {
   readonly turnsFailed: number
   readonly factsPromoted: number
   readonly factsDeduplicated: number
-  readonly observationsRecorded: number
   readonly skippedReason?: string
   readonly errors: readonly string[]
 }
@@ -362,10 +292,9 @@ export interface SnapshotInfo {
 export interface SnapshotRestoreResult {
   readonly restoredFrom: string
   readonly safetyBackup: SnapshotInfo
-  readonly generation: number
 }
 
-// -- Transcript & Overview ----------------------------------------------------
+// -- Transcript, CRUD Inputs, Overview & Diagnostics --------------------------
 
 export interface TranscriptEntry {
   readonly seq: number
@@ -381,9 +310,7 @@ export interface MagicMemoryOverview {
   readonly archivedMemoryCount: number
   readonly globalProfileCount: number
   readonly episodeCount: number
-  readonly activeNoteCount: number
-  readonly pendingObservationCount: number
-  readonly embeddingProvider: 'off' | 'openai-compatible' | 'gemini'
+  readonly embeddingProvider: EmbeddingProviderMode
   readonly embeddedMemoryCount: number
   readonly dbPath: string
   readonly dbSizeBytes: number
@@ -406,7 +333,6 @@ export interface WriteMemoryInput {
   readonly sourceHarness?: HarnessId
   readonly backingFiles?: readonly string[]
   readonly pinned?: boolean
-  readonly expiresAt?: number | null
 }
 
 export interface WriteMemoryResult {
@@ -422,7 +348,6 @@ export interface UpdateMemoryInput {
   readonly category?: MemoryCategory
   readonly importance?: number
   readonly pinned?: boolean
-  readonly expiresAt?: number | null
   readonly allowGlobalMutation?: boolean
   readonly consolidation?: boolean
 }
@@ -442,7 +367,6 @@ export interface ExtractRunResult {
   readonly episode?: SessionEpisodeRecord
   readonly factsPromoted: number
   readonly factsDeduplicated: number
-  readonly observationsRecorded: number
   readonly range?: { startSeq: number; endSeq: number }
 }
 
@@ -466,17 +390,27 @@ export interface AvailableModelInfo {
   readonly description?: string
 }
 
-export interface PublicEmbeddingSettings {
-  readonly provider: 'off' | 'openai-compatible' | 'gemini'
-  readonly endpoint: string
-  readonly model: string
-  readonly hasApiKey: boolean
-  readonly apiKeyPreview: string
-  readonly apiKeyEnv: string
-  readonly timeoutMs: number
+// -- Declarative Configuration & Settings Contracts ---------------------------
+
+export type SubagentMemoryMode = 'search-only' | 'full' | 'off'
+export type EmbeddingProviderMode = 'off' | 'openai-compatible' | 'gemini'
+export type SharedLlmMode = 'host-or-http' | 'http-only' | 'agy-acp'
+
+export interface AutoSearchConfig {
+  enabled: boolean
+  scoreThreshold: number
+  maxHints: number
+  minPromptChars: number
 }
 
-export type SharedLlmMode = 'host-or-http' | 'http-only' | 'agy-acp'
+export interface EmbeddingConfig {
+  provider: EmbeddingProviderMode
+  endpoint: string
+  model: string
+  apiKey?: string
+  apiKeyEnv: string
+  timeoutMs: number
+}
 
 export interface SharedLlmConfig {
   mode: SharedLlmMode
@@ -489,114 +423,66 @@ export interface SharedLlmConfig {
   acpModel?: string
 }
 
-export interface PublicLlmSettings {
-  readonly mode: SharedLlmMode
-  readonly endpoint: string
-  readonly model: string
-  readonly hasApiKey: boolean
-  readonly apiKeyPreview: string
-  readonly apiKeyEnv: string
-  readonly timeoutMs: number
-  readonly acpBinaryPath?: string
-  readonly acpModel?: string
+export interface ExtractorConfig {
+  enabled: boolean
+  provider: string
+  model: string
+}
+
+export interface DreamerConfig {
+  enabled: boolean
+  provider: string
+  model: string
 }
 
 export interface SharedRuntimeConfig {
   readonly dbPath?: string
   readonly llm?: Partial<SharedLlmConfig>
-  readonly embedding?: Partial<{
-    provider: 'off' | 'openai-compatible' | 'gemini'
-    endpoint: string
-    model: string
-    apiKey?: string
-    apiKeyEnv: string
-    timeoutMs: number
-  }>
+  readonly embedding?: Partial<EmbeddingConfig>
 }
 
-export interface MagicMemorySettingsPayload {
+type MaskedSecretConfig<T extends { apiKey?: string }> = Readonly<Omit<T, 'apiKey'>> & {
+  readonly hasApiKey: boolean
+  readonly apiKeyPreview: string
+}
+
+export type PublicEmbeddingSettings = MaskedSecretConfig<EmbeddingConfig>
+export type PublicLlmSettings = MaskedSecretConfig<SharedLlmConfig>
+
+export interface CoreRuntimeSettings {
   readonly enabled: boolean
   readonly injectOnStart: boolean
   readonly reanchorAfterCompaction: boolean
-  readonly includeSubagents: 'search-only' | 'full' | 'off'
+  readonly subagentPolicy: SubagentMemoryMode
   readonly baselineBudgetTokens: number
   readonly userProfileBudgetTokens: number
-  readonly deltaBudgetTokens: number
-  readonly maxMemoryChars: number
-  readonly autoSearch: {
-    readonly enabled: boolean
-    readonly scoreThreshold: number
-    readonly maxHints: number
-    readonly minPromptChars: number
-  }
-  readonly extractor: {
-    readonly enabled: boolean
-    readonly triggerTokens: number
-    readonly onCompaction: boolean
-    readonly cooldownSeconds: number
-    readonly provider: string
-    readonly model: string
-    readonly maxOutputTokens: number
-    readonly autoPromote: boolean
-  }
-  readonly dreamer: {
-    readonly enabled: boolean
-    readonly tickIntervalMinutes: number
-    readonly separateModel: boolean
-    readonly provider: string
-    readonly model: string
-    readonly maxOutputTokens: number
-    readonly timeoutMs: number
-    readonly recencyDays: number
-    readonly userMemoriesEnabled: boolean
-    readonly userPromoteThreshold: number
-    readonly taskIntervalsMinutes: Readonly<Record<DreamTaskName, number>>
-  }
+  readonly autoSearch: Readonly<AutoSearchConfig>
+  readonly extractor: Readonly<ExtractorConfig>
+  readonly dreamer: Readonly<DreamerConfig>
+}
+
+export type PublicSettings = CoreRuntimeSettings & {
   readonly embedding: PublicEmbeddingSettings
   readonly llm?: PublicLlmSettings
 }
 
-export interface MagicMemorySettingsPatch {
-  readonly enabled?: boolean
-  readonly injectOnStart?: boolean
-  readonly reanchorAfterCompaction?: boolean
-  readonly includeSubagents?: 'search-only' | 'full' | 'off'
-  readonly baselineBudgetTokens?: number
-  readonly userProfileBudgetTokens?: number
-  readonly deltaBudgetTokens?: number
-  readonly maxMemoryChars?: number
-  readonly autoSearch?: Partial<MagicMemorySettingsPayload['autoSearch']>
-  readonly extractor?: Partial<MagicMemorySettingsPayload['extractor']>
-  readonly dreamer?: Partial<Omit<MagicMemorySettingsPayload['dreamer'], 'taskIntervalsMinutes'>> & {
-    readonly taskIntervalsMinutes?: Partial<Record<DreamTaskName, number>>
-  }
-  readonly embedding?: {
-    readonly provider?: 'off' | 'openai-compatible' | 'gemini'
-    readonly endpoint?: string
-    readonly model?: string
-    readonly apiKey?: string
-    readonly clearApiKey?: boolean
-    readonly apiKeyEnv?: string
-    readonly timeoutMs?: number
-  }
-  readonly llm?: {
-    readonly mode?: SharedLlmMode
-    readonly endpoint?: string
-    readonly model?: string
-    readonly apiKey?: string
-    readonly clearApiKey?: boolean
-    readonly apiKeyEnv?: string
-    readonly timeoutMs?: number
-    readonly acpBinaryPath?: string
-    readonly acpModel?: string
-  }
+export type MagicMemorySettingsPayload = PublicSettings
+
+export type MagicMemorySettingsPatch = Partial<
+  Omit<CoreRuntimeSettings, 'autoSearch' | 'extractor' | 'dreamer'>
+> & {
+  readonly autoSearch?: Partial<AutoSearchConfig>
+  readonly extractor?: Partial<ExtractorConfig>
+  readonly dreamer?: Partial<DreamerConfig>
+  readonly embedding?: Partial<EmbeddingConfig> & { readonly clearApiKey?: boolean }
+  readonly llm?: Partial<SharedLlmConfig> & { readonly clearApiKey?: boolean }
 }
 
 export interface SettingsGetResponse {
   readonly settings: MagicMemorySettingsPayload
   readonly availableModels: readonly AvailableModelInfo[]
-  readonly resolvedExtractorRoute: { readonly provider: string; readonly model: string } | null
-  readonly resolvedDreamerRoute: { readonly provider: string; readonly model: string } | null
+  readonly resolvedExtractorRoute: AuxiliaryRoute | null
+  readonly resolvedDreamerRoute: AuxiliaryRoute | null
   readonly hasEnvEmbeddingKey: boolean
   readonly hasEnvLlmKey?: boolean
   readonly dbPath: string
@@ -613,7 +499,7 @@ export interface SettingsListHttpModelsResponse {
 export interface SettingsTestLlmResponse {
   readonly ok: boolean
   readonly latencyMs: number
-  readonly route: { readonly provider: string; readonly model: string } | null
+  readonly route: AuxiliaryRoute | null
   readonly message: string
 }
 

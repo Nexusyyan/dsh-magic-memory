@@ -52,9 +52,7 @@ export class LeaseManager {
         .get(leaseKey) as { owner_id: string; owner_pid: number; expires_at: number } | undefined
 
       if (existing) {
-        const expired = existing.expires_at <= now
-        const dead = isPidDefinitelyDead(existing.owner_pid)
-        if (!expired && !dead) {
+        if (existing.expires_at > now && !isPidDefinitelyDead(existing.owner_pid)) {
           return false
         }
         this.storage.db.prepare('DELETE FROM leases WHERE lease_key = ?').run(leaseKey)
@@ -122,26 +120,25 @@ export class LeaseManager {
       if (!this.isHeld(lease.leaseKey, lease.ownerId)) {
         return { ok: false as const, reason: 'lease_lost' as const }
       }
-      const value = writeFn()
-      return { ok: true as const, value }
+      return { ok: true as const, value: writeFn() }
     })
   }
 
-  /** Clean expired or dead-PID leases (used by doctor). */
+  /** Batch-clean expired or dead-PID leases (used by housekeep & doctor). */
   cleanupStaleLeases(): { active: number; cleaned: number } {
     const now = Date.now()
     return this.storage.transaction(() => {
       const rows = this.storage.db
         .prepare('SELECT lease_key, owner_pid, expires_at FROM leases')
         .all() as { lease_key: string; owner_pid: number; expires_at: number }[]
-      let cleaned = 0
-      for (const row of rows) {
-        if (row.expires_at <= now || isPidDefinitelyDead(row.owner_pid)) {
-          this.storage.db.prepare('DELETE FROM leases WHERE lease_key = ?').run(row.lease_key)
-          cleaned += 1
-        }
+      const staleKeys = rows
+        .filter(row => row.expires_at <= now || isPidDefinitelyDead(row.owner_pid))
+        .map(row => row.lease_key)
+      if (staleKeys.length > 0) {
+        const placeholders = staleKeys.map(() => '?').join(', ')
+        this.storage.db.prepare(`DELETE FROM leases WHERE lease_key IN (${placeholders})`).run(...staleKeys)
       }
-      return { active: rows.length - cleaned, cleaned }
+      return { active: rows.length - staleKeys.length, cleaned: staleKeys.length }
     })
   }
 }

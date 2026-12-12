@@ -1,19 +1,15 @@
 /**
  * Host-agnostic, deterministic KV-cache-stable prompt rendering helpers.
- * Shared across DSH, AGY, and MCP Daemon for baseline snapshots, deltas, and Auto-Search hints.
+ * Shared across DSH, AGY, and MCP Daemon for baseline snapshots and Auto-Search hints.
  */
 
 import { CJK_CHAR_RE, computeNearDuplicateSimilarity, estimateTokens } from '../search/tokenizer.js'
 import {
   CATEGORY_PRIORITY,
-  type MemoryMutationRecord,
   type MemoryRecord,
-  type NoteRecord,
   type ProjectMemoryCategory,
   type UnifiedSearchHit,
 } from '../shared/types.js'
-
-export { computeNearDuplicateSimilarity } from '../search/tokenizer.js'
 
 export interface PromptSection {
   readonly name: string
@@ -161,12 +157,11 @@ export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
 
 export const STATIC_MEMORY_SYSTEM_PROMPT = [
   '## Cross-Session Magic Memory',
-  'You have durable cross-session memory backed by `ctx_memory`, `ctx_search`, and `ctx_note`:',
+  'You have durable cross-session memory backed by `ctx_memory` and `ctx_search`:',
   '- High-priority project rules/constraints and user preferences are preloaded at session start (and re-anchored after compaction). Detailed architecture, config values, and naming conventions live in the index and are retrieved on demand.',
   '- Before modifying unfamiliar modules or relying on prior decisions/configs, call `ctx_search` (especially when a `<memory-recall-hint>` appears). By default `ctx_search` queries `memory` and `episode`; explicitly pass `sources: ["session"]` when you need verbatim prior conversation logs.',
   '- Actively keep memory clean: when you fix a bug, refactor, rename, or spot an injected/recalled `[#id]` memory that is outdated, wrong, duplicated, or ephemeral, immediately call `ctx_memory` with `action: "update"`, `"archive"` (supports single `id` or batch `ids`), or `"merge"` rather than leaving stale records behind.',
   '- When you discover a durable project rule, architectural decision, hard constraint, exact config value, or naming convention -- or when the user asks you to remember something -- call `ctx_memory` (`action: "write"`, concise <= 260 chars).',
-  '- Use `ctx_note` for temporary working notes or reminders that should stay separate from permanent project rules.',
   '- Never store secrets, API keys, passwords, global AGENTS.md boilerplate, or transient run metrics (test counts, CI run IDs, PIDs, temporary paths) in `ctx_memory`.',
 ].join('\n')
 
@@ -289,8 +284,7 @@ function renderCategorizedProjectMemories(
 
   for (const m of ordered) {
     const cat = m.category as ProjectMemoryCategory
-    const prefix = m.workspaceLabel ? `[${m.workspaceLabel} #${m.id}]` : `[#${m.id}]`
-    const line = `- ${prefix} ${formatBudgetedContent(m, maxItemChars)}`
+    const line = `- [#${m.id}] ${formatBudgetedContent(m, maxItemChars)}`
     const bucket = byCat.get(cat)
     const cost = (bucket ? 0 : estimateTokens(`### ${cat}`)) + estimateTokens(line)
     if (used + cost > budgetTokens && total > 0) continue
@@ -321,8 +315,6 @@ export function renderBaselinePayload(params: {
   readonly displayName: string
   readonly userProfile: readonly MemoryRecord[]
   readonly projectMemories: readonly MemoryRecord[]
-  readonly workspaceMemories: readonly MemoryRecord[]
-  readonly activeNotes: readonly NoteRecord[]
   readonly userProfileBudgetTokens: number
   readonly baselineBudgetTokens: number
   readonly globalOnly?: boolean
@@ -340,41 +332,18 @@ export function renderBaselinePayload(params: {
   }
 
   if (!globalOnly && !containerDir) {
-    const selected = selectBaselineProjectMemories([...params.projectMemories, ...params.workspaceMemories])
+    const selected = selectBaselineProjectMemories(params.projectMemories)
     const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, MAX_ITEM_CHARS)
     if (proj.text) {
       sections.push({ name: 'project-memory', text: `<project-memory project="${params.displayName}">\n${proj.text}\n</project-memory>` })
       includedIds.push(...proj.includedIds)
     }
-    const notes = renderBudgetedLines(params.activeNotes.slice(0, 10), 400, n => `- [Note #${n.id}] ${n.title}: ${n.content.slice(0, 240)}`)
-    if (notes.text) sections.push({ name: 'active-notes', text: `<active-notes>\n${notes.text}\n</active-notes>` })
   }
 
   if (sections.length === 0) return null
   const footer = globalOnly ? GLOBAL_ONLY_BASELINE_FOOTER : containerDir ? CONTAINER_DIR_BASELINE_FOOTER : BASELINE_FOOTER
   const text = ['<magic-memory-baseline>', ...sections.map(s => s.text), footer, '</magic-memory-baseline>'].join('\n\n')
   return { text, sections, includedIds }
-}
-
-export interface RenderedDeltaPayload {
-  readonly text: string
-  readonly sections: readonly PromptSection[]
-  readonly includedIds: readonly number[]
-}
-
-export function renderDeltaPayload(params: {
-  readonly newMemories: readonly MemoryRecord[]
-  readonly mutations: readonly MemoryMutationRecord[]
-  readonly budgetTokens: number
-}): RenderedDeltaPayload | null {
-  const entries = [
-    ...params.newMemories.map(m => ({ id: m.id as number | null, line: `- [NEW ${m.category} #${m.id}] ${m.content}` })),
-    ...params.mutations.map(mut => ({ id: null as number | null, line: `- [${mut.op.toUpperCase()} #${mut.memoryId}] ${mut.summary}` })),
-  ]
-  const rendered = renderBudgetedLines(entries, params.budgetTokens, e => e.line)
-  if (!rendered.text) return null
-  const text = `<memory-updates>\n${rendered.text}\n</memory-updates>`
-  return { text, sections: [{ name: 'memory-updates', text }], includedIds: rendered.included.map(e => e.id).filter((id): id is number => id !== null) }
 }
 
 export interface RenderedAutoSearchHint {

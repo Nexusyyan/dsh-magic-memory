@@ -35,7 +35,6 @@ import {
   effectiveAutoSearchPromptLength,
   renderAutoSearchHint,
   renderBaselinePayload,
-  renderDeltaPayload,
   sanitizeAutoSearchPrompt,
   selectBaselineProjectMemories,
 } from '../src/prompt/builder.js'
@@ -210,7 +209,6 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
     expect(parsed).not.toBeNull()
     expect(parsed!.episode?.title).toBe('Migrated auth to JWT & Redis')
     expect(parsed!.facts).toHaveLength(1)
-    expect(parsed!.userObservations).toEqual([])
 
     expect(parseExtractionManifest('<extract><episode><title>Truncated')).toBeNull()
     expect(parseExtractionManifest('No XML envelope here')).toBeNull()
@@ -248,7 +246,7 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
       {
         dbPath: ':memory:',
         llm: { timeoutMs: 42_000 },
-        extractor: { enabled: true, triggerTokens: 10, cooldownSeconds: 0 },
+        extractor: { enabled: true },
       },
       { llmAdapter: llm, defaultHarness: 'agy' },
     )
@@ -279,8 +277,6 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
     expect(res.episode?.sourceHarness).toBe('agy')
     expect(res.episode?.status).toBe('active')
     expect(res.factsPromoted).toBe(2)
-    expect(res.observationsRecorded).toBe(0)
-    expect(engine.listPendingUserObservations()).toHaveLength(0)
 
     const mems = engine.listMemories({ projectId: proj.projectId })
     expect(mems).toHaveLength(2)
@@ -301,7 +297,7 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
   })
 })
 
-describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d)', () => {
+describe('Dreamer Route-B 2-Task Self-Maintenance (housekeep + curate), Claim-Safety & Episode Aging (30d/90d)', () => {
   it('enforces claim-safety guards directly', () => {
     const baseMem = (overrides: Partial<MemoryRecord>): MemoryRecord => ({
       id: 1,
@@ -321,8 +317,6 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
       lastVerifiedAt: null,
       retrievalCount: 0,
       pinned: false,
-      shareable: true,
-      expiresAt: null,
       supersededById: null,
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -340,7 +334,7 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     ).toBe(true)
   })
 
-  it('executes Route-B Dreamer curate + pure-SQL housekeep, category rotation, incremental skip gate, and retired-task skip', async () => {
+  it('executes Route-B Dreamer housekeep (30d highlights TTL, episode aging, 0 LLM calls) and curate (category rotation + incremental skip gate)', async () => {
     const repoDir = makeTempDir('dmm-dream-repo-')
     let llmCalls = 0
     const curatedCategories: string[] = []
@@ -359,7 +353,7 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     const engine = new MemoryEngine(
       {
         dbPath: ':memory:',
-        dreamer: { enabled: true, tickIntervalMinutes: 60 },
+        dreamer: { enabled: true },
       },
       { llmAdapter: llm, defaultHarness: 'dsh' },
     )
@@ -368,7 +362,6 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     const dreamer = new DreamerScheduler(engine)
     const proj = engine.upsertProject('proj-dream', 'DreamRepo', repoDir)
 
-    // Seed 5 CONFIG_VALUES (largest), 4 PROJECT_RULES, and 4 CONSTRAINTS to verify rotation
     const mCfg1 = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'SQLite uses WAL mode with 5000ms busy timeout.', importance: 75 }).memory
     const mCfg2 = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'JWT token TTL is configured to 900 seconds.', importance: 75 }).memory
     engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'HTTP server listen port defaults to 3000.', importance: 60 })
@@ -381,21 +374,12 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     }
 
     const now = Date.now()
-    const mExpired = engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'NAMING',
-      content: 'Temporary migration branch prefix temp-v1.',
-      importance: 40,
-      expiresAt: now - 10_000,
-    }).memory
-
-    // Seed episodes (fresh, 35d cooling, 100d historic, 120d resolved)
     const epFresh = engine.recordEpisode({ sessionId: 's-ep-1', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: 'Fresh Episode', summary: 'Recent work', createdAt: now - 5 * 86_400_000 })
     const epOld35 = engine.recordEpisode({ sessionId: 's-ep-2', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: '35-day Episode', summary: 'Should cool', createdAt: now - 35 * 86_400_000 })
     const epOld100 = engine.recordEpisode({ sessionId: 's-ep-3', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: '100-day Episode', summary: 'Should become historic', createdAt: now - 100 * 86_400_000 })
     const epResolvedOld = engine.recordEpisode({ sessionId: 's-ep-4', projectId: proj.projectId, status: 'resolved', startSeq: 1, endSeq: 2, title: 'Resolved Old', summary: 'Stays resolved', createdAt: now - 120 * 86_400_000 })
 
-    // Seed old (>30d) and recent session_highlights + old (>14d) processed/failed turn_queue + expired lease
+    // Seed old (>30d) and recent session_highlights + old (>14d) failed turn_queue + expired lease
     engine.recordSessionHighlight('s-old', proj.projectId, 1, 'user', 'Legacy session highlight older than thirty days.')
     engine.storage.db.prepare("UPDATE session_highlights SET created_at = ? WHERE session_id = 's-old'").run(now - 45 * 86_400_000)
     engine.recordSessionHighlight('s-fresh', proj.projectId, 1, 'user', 'Recent session highlight within retention window.')
@@ -413,51 +397,51 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
       .prepare("INSERT INTO leases (lease_key, owner_id, owner_pid, expires_at, heartbeat_at) VALUES ('stale:test', 'old-owner', ?, ?, ?)")
       .run(process.pid, now - 60_000, now - 120_000)
 
-    // 1. Default runManual executes ONLY curate (which bundles pure-SQL housekeep Phase A)
+    // 1. Standalone pure-SQL housekeep task runs with 0 LLM calls and prunes >30d highlights (+ FTS)
+    const hkRuns = await dreamer.runManual(proj.projectId, 'housekeep')
+    expect(hkRuns).toHaveLength(1)
+    expect(hkRuns[0]?.taskName).toBe('housekeep')
+    expect(hkRuns[0]?.status).toBe('success')
+    expect(hkRuns[0]?.modelUsed).toBeNull()
+    expect(llmCalls).toBe(0)
+
+    const epsById = new Map(engine.listEpisodes(proj.projectId, 20).map(e => [e.id, e]))
+    expect(epsById.get(epFresh.id)?.status).toBe('active')
+    expect(epsById.get(epOld35.id)?.status).toBe('cooling')
+    expect(epsById.get(epOld100.id)?.status).toBe('historic')
+    expect(epsById.get(epResolvedOld.id)?.status).toBe('resolved')
+    const remainingHighlights = engine.storage.db.prepare('SELECT session_id FROM session_highlights WHERE project_id = ?').all(proj.projectId) as { session_id: string }[]
+    expect(remainingHighlights.map(r => r.session_id)).toEqual(['s-fresh'])
+    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM session_highlights_fts').get()).toEqual({ cnt: 1 })
+    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM turn_queue WHERE id = ?').get(oldTurn.id)).toEqual({ cnt: 0 })
+    expect(engine.storage.db.prepare("SELECT COUNT(*) AS cnt FROM leases WHERE lease_key = 'stale:test'").get()).toEqual({ cnt: 0 })
+
+    // 2. Default runManual executes curate
     const runs1 = await dreamer.runManual(proj.projectId)
     expect(runs1).toHaveLength(1)
     expect(runs1[0]?.taskName).toBe('curate')
     expect(runs1[0]?.status).toBe('success')
     expect(llmCalls).toBe(1)
     expect(curatedCategories).toEqual(['CONFIG_VALUES'])
-
-    // Verify housekeep Phase A mutations + FTS consistency
-    const epsById = new Map(engine.listEpisodes(proj.projectId, 20).map(e => [e.id, e]))
-    expect(epsById.get(epFresh.id)?.status).toBe('active')
-    expect(epsById.get(epOld35.id)?.status).toBe('cooling')
-    expect(epsById.get(epOld100.id)?.status).toBe('historic')
-    expect(epsById.get(epResolvedOld.id)?.status).toBe('resolved')
     expect(engine.getMemory(mCfg2.id)?.status).toBe('superseded')
     expect(engine.getMemory(mCfg2.id)?.supersededById).toBe(mCfg1.id)
-    expect(engine.getMemory(mExpired.id)?.status).toBe('archived')
-    const remainingHighlights = engine.storage.db.prepare('SELECT session_id FROM session_highlights WHERE project_id = ?').all(proj.projectId) as { session_id: string }[]
-    expect(remainingHighlights.map(r => r.session_id)).toEqual(['s-fresh'])
-    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM turn_queue WHERE id = ?').get(oldTurn.id)).toEqual({ cnt: 0 })
-    expect(engine.storage.db.prepare("SELECT COUNT(*) AS cnt FROM leases WHERE lease_key = 'stale:test'").get()).toEqual({ cnt: 0 })
     expect(engine.runDoctor().ftsConsistent).toBe(true)
 
-    // 2. Incremental watermark gate: immediate second run with 0 new/updated memories skips with 0 LLM calls
+    // 3. Incremental signature gate: immediate second run with 0 new/updated memories skips with 0 LLM calls
     const runs2 = await dreamer.runManual(proj.projectId, 'curate')
     expect(runs2[0]?.status).toBe('skipped')
     expect(llmCalls).toBe(1)
 
-    // Even if Phase A housekeep expires a memory, Phase B still skips with 0 LLM calls
-    engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'NAMING',
-      content: 'Expired temp marker that must not trigger LLM curation.',
-      importance: 40,
-      expiresAt: now - 5_000,
-    })
-    // Reset project memory_epoch back to run1's epoch via a fresh curate after adding an expired row ->
-    // verify standalone runHousekeep also works deterministically with 0 LLM calls
+    // 4. Standalone runHousekeep also prunes 30d+ highlights deterministically with 0 LLM calls
+    engine.recordSessionHighlight('s-old-2', proj.projectId, 1, 'assistant', 'Another expired highlight past thirty days.')
+    engine.storage.db.prepare("UPDATE session_highlights SET created_at = ? WHERE session_id = 's-old-2'").run(now - 31 * 86_400_000)
     const directLease = engine.leases.acquire(`dream:memory:${proj.projectId}`, 60_000)!
-    const hkDirect = runHousekeep(engine, proj.projectId, directLease, Date.now())
+    const hkDirect = runHousekeep(engine, proj.projectId, directLease, now)
     directLease.release()
     expect(hkDirect.ok).toBe(true)
-    if (hkDirect.ok) expect(hkDirect.stats.expiredArchived).toBe(1)
+    if (hkDirect.ok) expect(hkDirect.stats.highlightsPruned).toBe(1)
 
-    // 3. Category rotation: new memory unlocks Run 2 and Run 3 -> rotates fairly across all 3 eligible categories without starving or repeating
+    // 5. Category rotation: new memory unlocks Run 2 and Run 3 -> rotates fairly across all 3 eligible categories
     engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Another config value added after run 1.', importance: 70 })
     const runs3 = await dreamer.runManual(proj.projectId, 'curate')
     expect(runs3[0]?.status).toBe('success')
@@ -472,20 +456,12 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     expect(new Set(curatedCategories)).toEqual(new Set(['CONFIG_VALUES', 'PROJECT_RULES', 'CONSTRAINTS']))
     expect(llmCalls).toBe(3)
 
-    // 4. All 5 retired task names gracefully return status: 'skipped' with 0 LLM calls
-    for (const retired of ['map-memories', 'verify', 'classify-memories', 'retrospective', 'review-user-memories'] as const) {
-      const [rec] = await dreamer.runManual(proj.projectId, retired)
-      expect(rec?.status).toBe('skipped')
-      expect(rec?.summary).toContain('retired')
-    }
-    expect(llmCalls).toBe(3)
-
     dreamer.stop()
   })
 })
 
-describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-search hint)', () => {
-  it('renders deterministic baseline, delta, and auto-search payloads', () => {
+describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search hint)', () => {
+  it('renders deterministic baseline and auto-search payloads', () => {
     const engine = new MemoryEngine({ dbPath: ':memory:' })
     engines.push(engine)
     const pid = 'proj-prompt'
@@ -496,20 +472,14 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
       content: 'Always keep baseline prompt byte-stable.',
       importance: 95,
     }).memory
-    const note = engine.addNote({
-      projectId: pid,
-      title: 'Release note',
-      content: 'Check changelog before tagging.',
-    })
 
     expect(STATIC_MEMORY_SYSTEM_PROMPT).toContain('ctx_memory')
+    expect(STATIC_MEMORY_SYSTEM_PROMPT).not.toContain('ctx_note')
 
     const base = renderBaselinePayload({
       displayName: 'PromptRepo',
       userProfile: [],
       projectMemories: [m],
-      workspaceMemories: [],
-      activeNotes: [note],
       userProfileBudgetTokens: 600,
       baselineBudgetTokens: 3200,
     })
@@ -517,13 +487,6 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(base!.text).toContain('<magic-memory-baseline>')
     expect(base!.text).toContain('### PROJECT_RULES')
     expect(base!.includedIds).toEqual([m.id])
-
-    const delta = renderDeltaPayload({
-      newMemories: [m],
-      mutations: [],
-      budgetTokens: 800,
-    })
-    expect(delta?.text).toContain('<memory-updates>')
 
     const hint = renderAutoSearchHint(
       [
@@ -630,8 +593,6 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
       displayName: 'LeanRepo',
       userProfile: [],
       projectMemories: allMems,
-      workspaceMemories: [],
-      activeNotes: [],
       userProfileBudgetTokens: 600,
       baselineBudgetTokens: 1000,
     })
@@ -711,20 +672,18 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(llmCalls).toBe(0)
     externalLease.release()
 
-    // 3. After releasing canonical lease, drain extracts facts and records batch_receipt
+    // 3. After releasing canonical lease, drain extracts facts and acknowledges turn
     const okRes = await worker.drain({ force: true, now: baseTime + 4_000 })
     expect(okRes.batchesProcessed).toBe(1)
     expect(okRes.factsPromoted).toBe(1)
-    expect(okRes.observationsRecorded).toBe(0)
     expect(llmCalls).toBe(1)
     worker.stop()
   })
 
-  it('handles global-only (no-project) baseline, extraction, dreamer runs, and atomic purgeProject', async () => {
+  it('handles global-only (no-project) baseline, extraction, and dreamer housekeep', async () => {
     const engine = new MemoryEngine({ dbPath: ':memory:' })
     engines.push(engine)
 
-    // Writing with projectId=__global__ normalizes scope/category to global USER_PROFILE
     const normalized = engine.writeMemory({
       projectId: GLOBAL_PROJECT_ID,
       category: 'PROJECT_RULES',
@@ -736,31 +695,14 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(normalized.memory.scope).toBe('global')
     expect(normalized.memory.category).toBe('USER_PROFILE')
 
-    // getBaselineMemories(__global__) returns userProfile only, never duplicating into projectMemories
     const baseline = engine.getBaselineMemories(GLOBAL_PROJECT_ID)
     expect(baseline.userProfile.map(m => m.id)).toContain(normalized.memory.id)
     expect(baseline.projectMemories).toEqual([])
-    expect(baseline.workspaceMemories).toEqual([])
 
-    // renderBaselinePayload(globalOnly: true) suppresses project-memory & notes and emits global-only footer
     const rendered = renderBaselinePayload({
       displayName: 'Global User Profile',
       userProfile: baseline.userProfile,
       projectMemories: baseline.userProfile,
-      workspaceMemories: [],
-      activeNotes: [
-        {
-          id: 1,
-          projectId: GLOBAL_PROJECT_ID,
-          sessionId: null,
-          title: 'Temp note',
-          content: 'Should not appear in global-only baseline',
-          conditionExpr: null,
-          status: 'active',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-      ],
       userProfileBudgetTokens: 600,
       baselineBudgetTokens: 1000,
       globalOnly: true,
@@ -770,10 +712,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(rendered!.text).toContain('global-only mode')
     expect(rendered!.text).toContain('project_id: "__global__"')
     expect(rendered!.text).not.toContain('<project-memory')
-    expect(rendered!.text).not.toContain('<active-notes>')
 
-    // Global-only extraction uses GLOBAL_EXTRACTOR_SYSTEM_PROMPT, records global episode + observations,
-    // and fail-closed skips any project <fact> elements emitted by the LLM.
     const capturedPrompts: Array<{ systemPrompt: string; userPrompt: string }> = []
     const globalExtractXml = [
       '<extract>',
@@ -785,9 +724,6 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
       '  <facts>',
       '    <fact category="PROJECT_RULES" importance="85">Hallucinated project fact that must NOT be promoted in global-only mode.</fact>',
       '  </facts>',
-      '  <user_observations>',
-      '    <user_observation>User prefers dry-run checks before automated system updates.</user_observation>',
-      '  </user_observations>',
       '</extract>',
     ].join('\n')
 
@@ -812,7 +748,6 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(extractRes.status).toBe('extracted')
     expect(extractRes.factsPromoted).toBe(0)
     expect(extractRes.factsDeduplicated).toBe(0)
-    expect(extractRes.observationsRecorded).toBe(0)
     expect(extractRes.episode?.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(capturedPrompts[0]?.systemPrompt).toBe(GLOBAL_EXTRACTOR_SYSTEM_PROMPT)
     expect(capturedPrompts[0]?.userPrompt).toContain('<existing_user_profile>')
@@ -821,61 +756,14 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
       engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'all', status: 'all' }),
     ).toHaveLength(1)
 
-    // Dreamer manual runs on __global__ gracefully return skipped for retired review-user-memories
+    // Dreamer manual runs on __global__ run pure-SQL housekeep with 0 LLM calls and skip curate
     const dreamer = new DreamerScheduler(
       engine,
       makeMockAdapter(() => ''),
     )
     const globalRuns = await dreamer.runManual(GLOBAL_PROJECT_ID)
-    expect(globalRuns.map(r => r.taskName)).toEqual(['review-user-memories'])
-    expect(globalRuns[0]?.status).toBe('skipped')
-    expect(await dreamer.runManual(GLOBAL_PROJECT_ID, 'map-memories')).toEqual([])
-
-    // Atomic purgeProject cleans all project rows & FTS tables while keeping __global__ intact
-    const ghostProj = engine.upsertProject('dir:ghost1234567890', 'magic-memory', '/tmp/fake-plugin')
-    engine.writeMemory({
-      projectId: ghostProj.projectId,
-      category: 'PROJECT_RULES',
-      content: 'Ghost project rule to purge.',
-      importance: 80,
-    })
-    engine.recordEpisode({
-      sessionId: 'ghost-sess',
-      projectId: ghostProj.projectId,
-      startSeq: 0,
-      endSeq: 2,
-      episodeType: 'work',
-      importance: 60,
-      title: 'Ghost episode',
-      summary: 'Ghost summary',
-      keyDecisions: [],
-    })
-    engine.addNote({
-      projectId: ghostProj.projectId,
-      title: 'Ghost note',
-      content: 'Ghost note content',
-    })
-    engine.recordSessionHighlight('ghost-sess', ghostProj.projectId, 0, 'user', 'Ghost highlight', 'agy')
-    engine.ensureSessionState('ghost-sess', ghostProj.projectId, false, 'agy')
-    engine.turnQueue.enqueueTurn({
-      sourceHarness: 'agy',
-      projectId: ghostProj.projectId,
-      sessionId: 'ghost-sess',
-      userPrompt: 'Ghost prompt',
-      assistantResponse: 'Ghost reply',
-    })
-
-    expect(() => engine.purgeProject(GLOBAL_PROJECT_ID)).toThrow(/Cannot purge/)
-    const purged = engine.purgeProject(ghostProj.projectId)
-    expect(purged.projectDeleted).toBe(true)
-    expect(purged.memoriesDeleted).toBe(1)
-    expect(purged.episodesDeleted).toBe(1)
-    expect(purged.notesDeleted).toBe(1)
-    expect(purged.highlightsDeleted).toBe(1)
-    expect(purged.sessionsDeleted).toBe(1)
-    expect(purged.turnsDeleted).toBe(1)
-    expect(engine.getProject(ghostProj.projectId)).toBeNull()
-    expect(engine.getProject(GLOBAL_PROJECT_ID)).not.toBeNull()
+    expect(globalRuns.map(r => r.taskName)).toEqual(['housekeep'])
+    expect(await dreamer.runManual(GLOBAL_PROJECT_ID, 'curate')).toEqual([])
     expect(engine.runDoctor().ftsConsistent).toBe(true)
   })
 
@@ -1191,7 +1079,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     })
 
     const engine = new MemoryEngine(
-      { dbPath: ':memory:', extractor: { enabled: true, triggerTokens: 1, cooldownSeconds: 0 } },
+      { dbPath: ':memory:', extractor: { enabled: true } },
       { llmAdapter: llm, defaultHarness: 'agy' },
     )
     engines.push(engine)
