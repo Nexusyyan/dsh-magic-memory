@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { DreamerScheduler } from '../src/background/dreamer.js'
 import { evaluateClaimSafety, isHeadlessDaemonTccProtectedPath } from '../src/background/dreamer-tasks.js'
 import {
+  EXTRACTOR_SYSTEM_PROMPT,
   GLOBAL_EXTRACTOR_SYSTEM_PROMPT,
   SessionExtractor,
+  isEmptyReceiptEpisode,
   isNoisyExtractedFact,
   parseExtractionManifest,
   turnsToTranscriptEntries,
@@ -27,11 +29,14 @@ import {
 import {
   BASELINE_CATEGORY_ORDER,
   STATIC_MEMORY_SYSTEM_PROMPT,
+  effectiveAutoSearchPromptLength,
   renderAutoSearchHint,
   renderBaselinePayload,
   renderDeltaPayload,
+  sanitizeAutoSearchPrompt,
   selectBaselineProjectMemories,
 } from '../src/prompt/builder.js'
+import type { FetchLike } from '../src/search/embedding.js'
 import { isMultiRepoContainerDir } from '../src/storage/project-identity.js'
 import { GLOBAL_PROJECT_ID, type MemoryRecord } from '../src/shared/types.js'
 
@@ -874,5 +879,425 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(engine.getProject(ghostProj.projectId)).toBeNull()
     expect(engine.getProject(GLOBAL_PROJECT_ID)).not.toBeNull()
     expect(engine.runDoctor().ftsConsistent).toBe(true)
+  })
+
+  it('skips machine probes, strips broadened Win/media paths before truncation, preserves head+tail, and weights CJK length', () => {
+    // 1. Machine probe banners, multi-section headers, schema stats, and high-density Python dicts -> ''
+    expect(sanitizeAutoSearchPrompt('=== SANITIZED JSON PROBE ===')).toBe('')
+    expect(
+      sanitizeAutoSearchPrompt(
+        '=== SANITIZED JSON PROBE (files=15) ===\n{\'DATABASE\': 974, \'FLOW\': 128}\nfield: type=str | uniq=12 | present=15/15',
+      ),
+    ).toBe('')
+    expect(
+      sanitizeAutoSearchPrompt('=== TOP KEYS ===\nfoo bar\n=== SCHEMA SUMMARY ===\nbaz qux'),
+    ).toBe('')
+    expect(
+      sanitizeAutoSearchPrompt("{'DATABASE': 974, 'TABLE': 412, 'INDEX': 88, 'VIEW': 12}"),
+    ).toBe('')
+    expect(
+      sanitizeAutoSearchPrompt('node_id: type=str | uniq=42 | present=15/15'),
+    ).toBe('')
+    // Normal prose containing a tiny inline JSON snippet is preserved
+    expect(
+      sanitizeAutoSearchPrompt('Why does {"timeout": 5000} fail in config.ts?'),
+    ).toBe('Why does {"timeout": 5000} fail in config.ts?')
+
+    // 2. Broadened Windows paths (Downloads/Backup/Archives/Temp/ComfyUI\output) & media attachments stripped BEFORE truncation
+    expect(sanitizeAutoSearchPrompt('D:\\Backup\\Downloads\\Archives\\x.zip')).toBe('')
+    expect(sanitizeAutoSearchPrompt('D:\\ComfyUI\\output\\ComfyUI_00001_.png')).toBe('')
+    expect(sanitizeAutoSearchPrompt('E:\\Temp\\trace_dump.log inspect sqlite lock')).toBe(
+      'inspect sqlite lock',
+    )
+    expect(
+      sanitizeAutoSearchPrompt('D:\\AI_painting\\ComfyUI\\output\\batch_01.webp explain sampler drift'),
+    ).toBe('explain sampler drift')
+    // Bare media path with CJK filename and non-media Backup\Downloads file are both stripped
+    expect(
+      sanitizeAutoSearchPrompt(
+        'D:\\AI_painting\\\u53c2\u8003\u56fe\\\u89d2\u827201.png D:\\Backup\\Downloads\\notes.txt inspect lighting',
+      ),
+    ).toBe('inspect lighting')
+
+    const tenPastedMediaPaths = [
+      '"D:\\AI_painting\\refs\\character shot 01.png"',
+      "'D:\\AI_painting\\refs\\character shot 02.jpg'",
+      'D:\\AI_painting\\refs\\character_03_very_long_filename_padding_segment.jpeg',
+      'D:\\AI_painting\\refs\\character_04_very_long_filename_padding_segment.webp',
+      'D:\\AI_painting\\refs\\character_05_very_long_filename_padding_segment.gif',
+      'D:\\AI_painting\\refs\\turntable_06_very_long_filename_padding_segment.mp4',
+      'D:\\AI_painting\\refs\\turntable_07_very_long_filename_padding_segment.mov',
+      '/Volumes/Studio/assets/archive_08_very_long_filename_padding_segment.zip',
+      '/Volumes/Studio/assets/archive_09_very_long_filename_padding_segment.7z',
+      '~/Downloads/pack_10_very_long_filename_padding_segment.rar',
+    ].join('\n')
+    expect(tenPastedMediaPaths.length).toBeGreaterThan(600)
+    expect(
+      sanitizeAutoSearchPrompt(`${tenPastedMediaPaths}\nWhy is LoRA weight drifting on SDXL?`),
+    ).toBe('Why is LoRA weight drifting on SDXL?')
+
+    // Non-media domain paths, URLs, and bare filenames remain intact
+    expect(
+      sanitizeAutoSearchPrompt('Render D:\\MediaLab\\RenderEngine\\scenes\\project.blend with Blender'),
+    ).toContain('D:\\MediaLab\\RenderEngine\\scenes\\project.blend')
+    expect(
+      sanitizeAutoSearchPrompt('https://cdn.example.com/assets/banner.png why does CDN return 403?'),
+    ).toContain('https://cdn.example.com/assets/banner.png')
+    expect(sanitizeAutoSearchPrompt('Why is icon.png blurry on Retina displays?')).toContain('icon.png')
+
+    // 3. Head + tail preservation on long prompts (> 500 chars)
+    const longPrompt = `BEGIN_CONTEXT ${'word '.repeat(130)} TRAILING_QUESTION_FOR_PALEX_RATES`
+    const sanitizedLong = sanitizeAutoSearchPrompt(longPrompt)
+    expect(sanitizedLong.length).toBeLessThanOrEqual(500)
+    expect(sanitizedLong).toContain(' ... ')
+    expect(sanitizedLong.startsWith('BEGIN_CONTEXT')).toBe(true)
+    expect(sanitizedLong.endsWith('TRAILING_QUESTION_FOR_PALEX_RATES')).toBe(true)
+
+    // 4. CJK-weighted effectiveAutoSearchPromptLength
+    // 10 Han + 1 fullwidth question mark -> 10*1.4 + 1.0 = 15 (>= 13)
+    const zhEleven = '\u4ee5\u540e\u8fd8\u9700\u8981\u91cd\u65b0\u6388\u6743\u5417\uff1f'
+    expect(effectiveAutoSearchPromptLength(zhEleven)).toBe(15)
+    expect(effectiveAutoSearchPromptLength(zhEleven)).toBeGreaterThanOrEqual(13)
+    // 10 pure Han chars -> 14 (>= 13)
+    expect(
+      effectiveAutoSearchPromptLength('\u4ee5\u540e\u8fd8\u9700\u8981\u91cd\u65b0\u6388\u6743\u5417'),
+    ).toBe(14)
+    // Short 3-6 char CJK chitchat stays well below 13
+    expect(effectiveAutoSearchPromptLength('\u7ee7\u7eed\u5427')).toBe(4)
+    expect(effectiveAutoSearchPromptLength('\u597d\u7684\u8c22\u8c22\u4f60\u554a')).toBe(8)
+    expect(effectiveAutoSearchPromptLength('   ')).toBe(0)
+    expect(effectiveAutoSearchPromptLength('ok thanks')).toBe(8)
+  })
+
+  it('deduplicates within-category near-duplicates and reserves CONSTRAINTS & ARCHITECTURE floor quotas in baseline', () => {
+    const engine = new MemoryEngine({ dbPath: ':memory:' })
+    engines.push(engine)
+    const pid = 'proj-quotas'
+    engine.upsertProject(pid, 'QuotaRepo', '/quotas')
+
+    // Seed 12 distinct PROJECT_RULES plus 2 near-duplicate copies of rule #1
+    const distinctRuleTopics = [
+      'Always bump package.json, tauri.conf.json, and Cargo.toml together before tagging a release.',
+      'Never force-push main branch or rewrite shared history after publishing tags.',
+      'Run cargo clippy with zero warnings before cutting Windows installer artifacts.',
+      'Use vitest --run in CI so test workers exit deterministically without watch mode.',
+      'Keep all SQLite schema migrations idempotent inside explicit SAVEPOINT transactions.',
+      'Validate every relative workspace path against canonical root to prevent path traversal.',
+      'Strip synthetic memory-recall-hint XML tags prior to feeding transcripts into extractor.',
+      'Ensure IPC daemon tokens are stored with 0600 permissions outside workspace folders.',
+      'Expose explicit --dry-run mode on every launchd and scheduled task installer command.',
+      'Serialize Float32Array embeddings into aligned little-endian BLOBs for portable reads.',
+      'Preserve pinned memories across baseline selection and automated Dreamer curation runs.',
+      'Use pure 7-bit ASCII identifiers and unicode escapes in all TypeScript source files.',
+    ]
+    for (let i = 0; i < distinctRuleTopics.length; i++) {
+      engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: distinctRuleTopics[i]!,
+        importance: 95 - i,
+      })
+    }
+    // Two near-duplicate rephrasings of distinctRuleTopics[0] with lower importance
+    const dupRuleA = engine.writeMemory({
+      projectId: pid,
+      category: 'PROJECT_RULES',
+      content: 'Before tagging a release, always bump Cargo.toml, tauri.conf.json, and package.json together.',
+      importance: 75,
+    }).memory
+    const dupRuleB = engine.writeMemory({
+      projectId: pid,
+      category: 'PROJECT_RULES',
+      content: 'Always bump package.json, Cargo.toml, and tauri.conf.json together before tagging a release!',
+      importance: 74,
+    }).memory
+
+    // Seed 4 CONSTRAINTS and 3 ARCHITECTURE (imp=95, 85, 83)
+    const c1 = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'macOS launchd daemon must skip TCC-protected Desktop and Documents scans.',
+      importance: 88,
+    }).memory
+    const c2 = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Zero native C++ addons allowed; use built-in node:sqlite exclusively.',
+      importance: 86,
+    }).memory
+    const c3 = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Never restart local proxy service automatically during test suites.',
+      importance: 82,
+    }).memory
+    engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Keep daemon memory footprint under 150MB during background indexing.',
+      importance: 74,
+    })
+
+    const a1 = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Core engine owns SQLite WAL storage, FTS5 search, and Dreamer task leases.',
+      importance: 95,
+    }).memory
+    const a2 = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Host plugins communicate with background daemon over loopback Bearer HTTP RPC.',
+      importance: 85,
+    }).memory
+    engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Turn queue batches completed sessions with claim leases and retry backoff.',
+      importance: 83,
+    })
+
+    const selected = selectBaselineProjectMemories(engine.getBaselineMemories(pid).projectMemories)
+    expect(selected).toHaveLength(12)
+
+    const selectedIds = selected.map(m => m.id)
+    // Near-duplicates in PROJECT_RULES were dropped
+    expect(selectedIds).not.toContain(dupRuleA.id)
+    expect(selectedIds).not.toContain(dupRuleB.id)
+
+    // Floor quotas guaranteed: >= 3 CONSTRAINTS and >= 2 ARCHITECTURE, remaining 7 PROJECT_RULES
+    const rules = selected.filter(m => m.category === 'PROJECT_RULES')
+    const constraints = selected.filter(m => m.category === 'CONSTRAINTS')
+    const archs = selected.filter(m => m.category === 'ARCHITECTURE')
+    expect(constraints).toHaveLength(3)
+    expect(constraints.map(m => m.id)).toEqual([c1.id, c2.id, c3.id])
+    expect(archs).toHaveLength(2)
+    expect(archs.map(m => m.id)).toEqual([a1.id, a2.id])
+    expect(rules).toHaveLength(7)
+
+    // When CONSTRAINTS / ARCHITECTURE have fewer candidates than floor, unused slots return to PROJECT_RULES
+    const sparsePid = 'proj-sparse-quotas'
+    engine.upsertProject(sparsePid, 'SparseRepo', '/sparse')
+    for (let i = 0; i < 12; i++) {
+      engine.writeMemory({
+        projectId: sparsePid,
+        category: 'PROJECT_RULES',
+        content: distinctRuleTopics[i]!,
+        importance: 95 - i,
+      })
+    }
+    const onlyConstraint = engine.writeMemory({
+      projectId: sparsePid,
+      category: 'CONSTRAINTS',
+      content: 'Single pinned constraint counts toward floor without starving rules.',
+      importance: 72,
+      pinned: true,
+    }).memory
+    const sparseSelected = selectBaselineProjectMemories(
+      engine.getBaselineMemories(sparsePid).projectMemories,
+    )
+    expect(sparseSelected).toHaveLength(12)
+    expect(sparseSelected.filter(m => m.category === 'CONSTRAINTS').map(m => m.id)).toEqual([
+      onlyConstraint.id,
+    ])
+    expect(sparseSelected.filter(m => m.category === 'PROJECT_RULES')).toHaveLength(11)
+  })
+
+  it('prevents Dreamer retrospective and review-user-memories from inserting lexical or semantic near-duplicates', async () => {
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const data = body.input.map((text, index) => {
+        const lower = text.toLowerCase()
+        let vec = [0, 0, 1]
+        if (lower.includes('package.json') || lower.includes('cargo.toml') || lower.includes('release')) {
+          vec = [1, 0, 0]
+        } else if (lower.includes('version manifests') || lower.includes('publishing a build')) {
+          vec = [0.98, 0.19, 0]
+        } else if (lower.includes('chinese') || lower.includes('mandarin')) {
+          vec = [0, 1, 0]
+        } else if (lower.includes('typecheck') || lower.includes('tsc')) {
+          vec = [0, 0.2, 0.98]
+        }
+        return { index, embedding: vec }
+      })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data }),
+        text: async () => JSON.stringify({ data }),
+      }
+    }
+
+    const llm = makeMockAdapter((sys, user) => {
+      if (sys.includes('<retrospective>')) {
+        return [
+          '<retrospective>',
+          '  <learning scope="project" category="PROJECT_RULES" importance="82">Before tagging a release, always bump Cargo.toml, tauri.conf.json, and package.json together.</learning>',
+          '  <learning scope="project" category="PROJECT_RULES" importance="85">Keep all version manifests synchronized prior to publishing a build.</learning>',
+          '  <learning scope="project" category="PROJECT_RULES" importance="80">Always run pnpm typecheck before committing TypeScript changes.</learning>',
+          '  <learning scope="project" category="PROJECT_RULES" importance="79">Before committing TypeScript changes, always run pnpm typecheck.</learning>',
+          '</retrospective>',
+        ].join('\n')
+      }
+      if (sys.includes('<user_profile_review>')) {
+        const obsId = /<obs id="(\d+)"/.exec(user)?.[1] ?? '1'
+        return `<user_profile_review><promote obs_id="${obsId}" importance="82">Communicate concisely in Mandarin with clickable links.</promote></user_profile_review>`
+      }
+      return ''
+    })
+
+    const engine = new MemoryEngine(
+      {
+        dbPath: ':memory:',
+        embedding: {
+          provider: 'openai-compatible',
+          endpoint: 'https://mock.embed/v1/embeddings',
+          apiKey: 'test-key',
+          model: 'mock-embed-3d',
+          timeoutMs: 3000,
+        },
+        dreamer: {
+          enabled: true,
+          userMemoriesEnabled: true,
+          userPromoteThreshold: 2,
+        },
+      },
+      { llmAdapter: llm, fetchImpl: mockFetch, defaultHarness: 'agy' },
+    )
+    engines.push(engine)
+
+    const pid = 'proj-dream-guard'
+    engine.upsertProject(pid, 'GuardRepo', '/guard')
+
+    const existingRule = engine.writeMemory({
+      projectId: pid,
+      category: 'PROJECT_RULES',
+      content: 'Always bump package.json, tauri.conf.json, and Cargo.toml together before tagging a release.',
+      importance: 80,
+      sourceKind: 'agent',
+    }).memory
+    const existingProfile = engine.writeMemory({
+      projectId: GLOBAL_PROJECT_ID,
+      scope: 'global',
+      category: 'USER_PROFILE',
+      content: 'User prefers concise Chinese responses with clickable file links.',
+      importance: 85,
+      sourceKind: 'user',
+    }).memory
+    await engine.flushPendingEmbeddings()
+
+    engine.recordSessionHighlight('s1', pid, 1, 'user', 'Remember the release version checklist.')
+    engine.recordSessionHighlight('s2', pid, 1, 'user', 'Do not forget to run pnpm typecheck.')
+    engine.recordSessionHighlight('s3', pid, 1, 'user', 'Please sync all release manifests before tagging.')
+
+    engine.recordUserObservation('User wants concise Mandarin replies', 's1')
+    engine.recordUserObservation('User wants concise Mandarin replies', 's2')
+
+    const dreamer = new DreamerScheduler(engine)
+    const [retroRun] = await dreamer.runManual(pid, 'retrospective')
+    expect(retroRun?.status).toBe('success')
+    expect(retroRun?.mutationsApplied).toBe(1)
+    expect(retroRun?.summary).toContain('3 deduplicated')
+
+    const rulesAfter = engine.listMemories({ projectId: pid, category: 'PROJECT_RULES' })
+    expect(rulesAfter).toHaveLength(2)
+    expect(rulesAfter.some(m => m.id === existingRule.id)).toBe(true)
+    expect(rulesAfter.some(m => m.content.includes('pnpm typecheck'))).toBe(true)
+
+    const [profileRun] = await dreamer.runManual(pid, 'review-user-memories')
+    expect(profileRun?.status).toBe('success')
+    expect(profileRun?.mutationsApplied).toBe(0)
+    expect(profileRun?.summary).toContain('1 deduplicated')
+    expect(engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'global' })).toHaveLength(1)
+    expect(engine.listPendingUserObservations()).toHaveLength(0)
+    expect(engine.getMemory(existingProfile.id)?.id).toBe(existingProfile.id)
+    dreamer.stop()
+  })
+
+  it('filters pure status-receipt and empty-confirmation episodes in SessionExtractor while keeping real episodes', async () => {
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('Omit <episode>')
+    expect(GLOBAL_EXTRACTOR_SYSTEM_PROMPT).toContain('omit <episode>')
+
+    expect(
+      isEmptyReceiptEpisode({
+        type: 'work',
+        importance: 20,
+        title: 'Status confirmation',
+        summary: 'Confirmed no unfinished tasks, no new technical decisions.',
+        decisions: [],
+      }),
+    ).toBe(true)
+    expect(
+      isEmptyReceiptEpisode({
+        type: 'work',
+        importance: 20,
+        title: '\u72b6\u6001\u786e\u8ba4',
+        summary: '\u5df2\u786e\u8ba4\u65e0\u672a\u5b8c\u6210\u4efb\u52a1\uff0c\u6ca1\u6709\u65b0\u7684\u6280\u672f\u51b3\u7b56\u3002',
+        decisions: ['None'],
+      }),
+    ).toBe(true)
+    expect(
+      isEmptyReceiptEpisode({
+        type: 'work',
+        importance: 15,
+        title: 'Idle check-in',
+        summary: 'All clear.',
+        decisions: [],
+      }),
+    ).toBe(true)
+    expect(
+      isEmptyReceiptEpisode({
+        type: 'debugging',
+        importance: 78,
+        title: 'Fixed SQLite lock retry',
+        summary: 'Implemented WAL mode and busy_timeout; no further action needed.',
+        decisions: [],
+      }),
+    ).toBe(false)
+    expect(
+      isEmptyReceiptEpisode({
+        type: 'work',
+        importance: 75,
+        title: 'Status check with routing decision',
+        summary: 'Checked current tasks with no code changes yet.',
+        decisions: ['Keep loopback HTTP RPC port pinned to 19732'],
+      }),
+    ).toBe(false)
+
+    const llm = makeMockAdapter(() => [
+      '<extract>',
+      '  <episode type="work" importance="20">',
+      '    <title>Session status receipt</title>',
+      '    <summary>User checked if anything remained; confirmed no unfinished tasks, no new technical decisions.</summary>',
+      '  </episode>',
+      '  <facts></facts>',
+      '  <user_observations></user_observations>',
+      '</extract>',
+    ].join('\n'))
+
+    const engine = new MemoryEngine(
+      { dbPath: ':memory:', extractor: { enabled: true, triggerTokens: 1, cooldownSeconds: 0 } },
+      { llmAdapter: llm, defaultHarness: 'agy' },
+    )
+    engines.push(engine)
+
+    const pid = 'proj-receipt'
+    engine.upsertProject(pid, 'ReceiptRepo', '/receipt')
+    const extractor = new SessionExtractor(engine)
+
+    const res = await extractor.extractTranscript({
+      sessionId: 'sess-receipt-1',
+      projectId: pid,
+      force: true,
+      entries: [
+        { seq: 1, role: 'user', text: 'Are there any unfinished tasks left?' },
+        { seq: 2, role: 'assistant', text: 'No unfinished tasks, everything is complete.' },
+      ],
+    })
+
+    expect(res.status).toBe('extracted')
+    expect(res.episode).toBeUndefined()
+    expect(engine.listEpisodes(pid)).toHaveLength(0)
+    expect(engine.getSessionState('sess-receipt-1')?.lastExtractedSeq).toBe(2)
   })
 })

@@ -2,27 +2,34 @@
  * Host-agnostic Dreamer task implementations & claim-safety guardrails.
  *
  * Implements all 6 self-maintenance tasks:
- * 1. `map-memories`          — bind memories to backing workspace files (or file-independent)
- * 2. `verify`                — verify mapped memories whose backing files changed since last check
- * 3. `curate`                — Phase A: expire old memories + age episodes (30d cooling, 90d historic);
+ * 1. `map-memories`          -- bind memories to backing workspace files (or file-independent)
+ * 2. `verify`                -- verify mapped memories whose backing files changed since last check
+ * 3. `curate`                -- Phase A: expire old memories + age episodes (30d cooling, 90d historic);
  *                              Phase B: tighten/consolidate within one category
- * 4. `classify-memories`     — score importance & shareability (fail-closed on secrets)
- * 5. `retrospective`         — learn project rules & user habits from recent user friction
- * 6. `review-user-memories`  — promote recurring user observations (>= threshold) to USER_PROFILE
+ * 4. `classify-memories`     -- score importance & shareability (fail-closed on secrets)
+ * 5. `retrospective`         -- learn project rules & user habits from recent user friction
+ * 6. `review-user-memories`  -- promote recurring user observations (>= threshold) to USER_PROFILE
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ResolvedConfig } from '../config.js'
-import type { MemoryEngine } from '../engine/memory-engine.js'
+import {
+  DREAMER_LEXICAL_DEDUP_THRESHOLD,
+  DREAMER_SEMANTIC_DEDUP_THRESHOLD,
+  type MemoryEngine,
+} from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
+import { computeNearDuplicateSimilarity } from '../prompt/builder.js'
+import { cosineSimilarity } from '../search/embedding.js'
 import { containsSecretPattern } from '../search/tokenizer.js'
 import {
   GLOBAL_PROJECT_ID,
   PROJECT_MEMORY_CATEGORIES,
   type DreamFailureClass,
   type DreamTaskName,
+  type MemoryCategory,
   type MemoryRecord,
   type ProjectMemoryCategory,
 } from '../shared/types.js'
@@ -192,7 +199,7 @@ export async function executeDreamTask(params: DreamTaskParams): Promise<DreamTa
   }
 }
 
-// ── 1. map-memories ───────────────────────────────────────────────────────────
+// --- 1. map-memories --------------------------------------------------------
 
 async function runMapMemoriesTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, projectId, lease, signal } = params
@@ -310,7 +317,7 @@ async function runMapMemoriesTask(params: Omit<DreamTaskParams, 'taskName'>): Pr
   }
 }
 
-// ── 2. verify ─────────────────────────────────────────────────────────────────
+// --- 2. verify --------------------------------------------------------------
 
 async function runVerifyTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, projectId, lease, signal } = params
@@ -456,7 +463,7 @@ async function runVerifyTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
   }
 }
 
-// ── 3. curate ─────────────────────────────────────────────────────────────────
+// --- 3. curate --------------------------------------------------------------
 
 async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, projectId, lease, signal } = params
@@ -610,7 +617,7 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
   }
 }
 
-// ── 4. classify-memories ──────────────────────────────────────────────────────
+// --- 4. classify-memories ---------------------------------------------------
 
 async function runClassifyTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, projectId, lease, signal } = params
@@ -681,7 +688,122 @@ async function runClassifyTask(params: Omit<DreamTaskParams, 'taskName'>): Promi
   }
 }
 
-// ── 5. retrospective ──────────────────────────────────────────────────────────
+// --- 5. retrospective -------------------------------------------------------
+
+interface DreamerWriteCandidate {
+  readonly projectId: string
+  readonly category: MemoryCategory
+  readonly scope: 'project' | 'global'
+  readonly content: string
+  readonly importance: number
+}
+
+interface CheckedDreamerCandidate<T extends DreamerWriteCandidate> {
+  readonly candidate: T
+  readonly duplicateOfId: number | null
+  readonly duplicateOfBatchIndex: number | null
+  readonly matchKind: 'exact' | 'lexical' | 'semantic' | 'batch' | null
+}
+
+async function checkDreamerCandidatesForDuplicates<T extends DreamerWriteCandidate>(
+  engine: MemoryEngine,
+  candidates: readonly T[],
+  signal?: AbortSignal,
+): Promise<CheckedDreamerCandidate<T>[]> {
+  if (candidates.length === 0) return []
+
+  const embCfg = engine.getConfig().embedding
+  const candidateVectors: Array<Float32Array | null> = candidates.map(() => null)
+  if (engine.embeddings.isConfigured(embCfg)) {
+    const storedEmbeddings = engine.embeddings.loadEmbeddingsForKind('memory', embCfg)
+    const shouldEmbedBatch = storedEmbeddings.size > 0 || candidates.length >= 2
+    if (shouldEmbedBatch) {
+      const vectors = await engine.embeddings.embedItems(
+        candidates.map(c => ({ text: c.content, title: c.category })),
+        embCfg,
+        { purpose: 'document', signal },
+      )
+      if (vectors && vectors.length === candidates.length) {
+        for (let i = 0; i < vectors.length; i++) {
+          candidateVectors[i] = vectors[i] ?? null
+        }
+      }
+    }
+  }
+
+  const results: CheckedDreamerCandidate<T>[] = []
+  const accepted: Array<{
+    readonly index: number
+    readonly projectId: string
+    readonly category: MemoryCategory
+    readonly content: string
+    readonly vector: Float32Array | null
+  }> = []
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i]!
+    const targetProjectId = c.scope === 'global' || c.category === 'USER_PROFILE' ? GLOBAL_PROJECT_ID : c.projectId
+    const targetCategory: MemoryCategory = c.scope === 'global' ? 'USER_PROFILE' : c.category
+    const vec = candidateVectors[i] ?? null
+
+    const existingDup = await engine.findDreamerNearDuplicate({
+      projectId: targetProjectId,
+      category: targetCategory,
+      scope: c.scope,
+      content: c.content,
+      candidateVector: vec,
+      signal,
+    })
+    if (existingDup) {
+      results.push({
+        candidate: c,
+        duplicateOfId: existingDup.memory.id,
+        duplicateOfBatchIndex: null,
+        matchKind: existingDup.matchKind,
+      })
+      continue
+    }
+
+    let batchDupIndex: number | null = null
+    for (const prev of accepted) {
+      if (prev.projectId !== targetProjectId || prev.category !== targetCategory) continue
+      const lexSim = computeNearDuplicateSimilarity(c.content, prev.content)
+      if (lexSim >= DREAMER_LEXICAL_DEDUP_THRESHOLD) {
+        batchDupIndex = prev.index
+        break
+      }
+      if (vec && prev.vector && cosineSimilarity(vec, prev.vector) >= DREAMER_SEMANTIC_DEDUP_THRESHOLD) {
+        batchDupIndex = prev.index
+        break
+      }
+    }
+    if (batchDupIndex !== null) {
+      results.push({
+        candidate: c,
+        duplicateOfId: null,
+        duplicateOfBatchIndex: batchDupIndex,
+        matchKind: 'batch',
+      })
+      continue
+    }
+
+    accepted.push({
+      index: i,
+      projectId: targetProjectId,
+      category: targetCategory,
+      content: c.content,
+      vector: vec,
+    })
+    results.push({
+      candidate: c,
+      duplicateOfId: null,
+      duplicateOfBatchIndex: null,
+      matchKind: null,
+    })
+  }
+
+  return results
+}
 
 async function runRetrospectiveTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, projectId, lease, signal } = params
@@ -700,6 +822,13 @@ async function runRetrospectiveTask(params: Omit<DreamTaskParams, 'taskName'>): 
     return skipped('Not enough recent user messages for retrospective')
   }
 
+  const existingProjectMemories = engine.listMemories({
+    projectId,
+    scope: 'project',
+    status: 'active',
+    limit: 50,
+  })
+
   const route = await llmAdapter.resolveRoute(
     { provider: config.dreamer.provider, model: config.dreamer.model },
     { projectId },
@@ -708,15 +837,26 @@ async function runRetrospectiveTask(params: Omit<DreamTaskParams, 'taskName'>): 
     route,
     systemPrompt: [
       'Analyze recent user messages for explicit corrections, repeated friction, or persistent workflow preferences.',
+      'Do NOT repeat or rephrase rules already present in <existing_project_memory>.',
       'Only emit durable learnings; emit <retrospective></retrospective> if no clear friction exists.',
       'Return ONLY valid XML:',
       '<retrospective>',
       '  <learning scope="project|user" category="PROJECT_RULES|CONSTRAINTS|ARCHITECTURE|CONFIG_VALUES|NAMING" importance="65">Concise rule or habit</learning>',
       '</retrospective>',
     ].join('\n'),
-    userPrompt: userMsgs
-      .map(m => `<msg session="${m.session_id.slice(0, 8)}">${m.content.slice(0, 500)}</msg>`)
-      .join('\n'),
+    userPrompt: [
+      '<existing_project_memory>',
+      existingProjectMemories.length === 0
+        ? '(none)'
+        : existingProjectMemories.map(m => `- [${m.category}] ${m.content}`).join('\n'),
+      '</existing_project_memory>',
+      '',
+      '<recent_user_messages>',
+      userMsgs
+        .map(m => `<msg session="${m.session_id.slice(0, 8)}">${m.content.slice(0, 500)}</msg>`)
+        .join('\n'),
+      '</recent_user_messages>',
+    ].join('\n'),
     maxTokens: config.dreamer.maxOutputTokens,
     timeoutMs: config.dreamer.timeoutMs,
     purpose: 'magic-memory-dream-retrospective',
@@ -753,42 +893,69 @@ async function runRetrospectiveTask(params: Omit<DreamTaskParams, 'taskName'>): 
     }
   }
 
+  const projectLearnings = learnings
+    .filter(item => item.scope === 'project')
+    .map(item => ({
+      projectId,
+      category: item.category as MemoryCategory,
+      scope: 'project' as const,
+      content: item.content,
+      importance: item.importance,
+    }))
+  const userLearnings = learnings.filter(item => item.scope === 'user')
+  const checkedProjectLearnings = await checkDreamerCandidatesForDuplicates(engine, projectLearnings, signal)
+
   const guarded = engine.leases.runLeaseGuardedWrite(lease, () => {
     let applied = 0
-    for (const item of learnings) {
-      if (item.scope === 'user') {
-        if (config.dreamer.userMemoriesEnabled) {
-          engine.recordUserObservation(item.content, `retrospective:${projectId}`)
-          applied += 1
-        }
-      } else {
-        const res = engine.writeMemory({
-          projectId,
-          category: item.category,
-          content: item.content,
-          importance: item.importance,
-          scope: 'project',
-          sourceKind: 'dreamer',
-        })
-        if (res.action === 'created') applied += 1
+    let deduplicated = 0
+
+    for (const item of userLearnings) {
+      if (config.dreamer.userMemoriesEnabled) {
+        engine.recordUserObservation(item.content, `retrospective:${projectId}`)
+        applied += 1
       }
     }
-    return applied
+
+    for (const checked of checkedProjectLearnings) {
+      if (checked.duplicateOfId !== null) {
+        engine.reinforceDuplicateMemory(checked.duplicateOfId, checked.candidate.importance)
+        deduplicated += 1
+        continue
+      }
+      if (checked.matchKind === 'batch') {
+        deduplicated += 1
+        continue
+      }
+      const res = engine.writeMemory({
+        projectId,
+        category: checked.candidate.category,
+        content: checked.candidate.content,
+        importance: checked.candidate.importance,
+        scope: 'project',
+        sourceKind: 'dreamer',
+      })
+      if (res.action === 'created') applied += 1
+      else deduplicated += 1
+    }
+
+    return { applied, deduplicated }
   })
 
   if (!guarded.ok) return leaseLost()
+  const dedupSuffix =
+    guarded.value.deduplicated > 0 ? ` (${guarded.value.deduplicated} deduplicated)` : ''
   return {
     status: 'success',
-    summary: `Scanned ${userMsgs.length} recent user messages; recorded ${guarded.value} retrospective learnings`,
+    summary: `Scanned ${userMsgs.length} recent user messages; recorded ${guarded.value.applied} retrospective learnings${dedupSuffix}`,
     itemsProcessed: userMsgs.length,
-    mutationsApplied: guarded.value,
+    mutationsApplied: guarded.value.applied,
     modelUsed: `${outcome.route.provider}/${outcome.route.model}`,
     failureClass: null,
     errorMessage: null,
   }
 }
 
-// ── 6. review-user-memories ───────────────────────────────────────────────────
+// --- 6. review-user-memories ------------------------------------------------
 
 async function runReviewUserMemoriesTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<DreamTaskOutcome> {
   const { engine, llmAdapter, config, lease, signal } = params
@@ -818,31 +985,64 @@ async function runReviewUserMemoriesTask(params: Omit<DreamTaskParams, 'taskName
 
   // If no LLM route is configured, promote clean observations directly so the loop never stalls
   if (!route) {
+    const directCandidates = candidates.map(obs => ({
+      obsId: obs.id,
+      projectId: GLOBAL_PROJECT_ID,
+      category: 'USER_PROFILE' as MemoryCategory,
+      scope: 'global' as const,
+      content: obs.observation,
+      importance: 75,
+    }))
+    const checkedDirect = await checkDreamerCandidatesForDuplicates(engine, directCandidates, signal)
     const guarded = engine.leases.runLeaseGuardedWrite(lease, () => {
       let promoted = 0
+      let deduplicated = 0
       const now = Date.now()
-      for (const obs of candidates) {
+      const resolvedIdsByIndex = new Map<number, number>()
+      const updateObs = engine.storage.db.prepare(
+        'UPDATE user_observations SET promoted_memory_id = ?, updated_at = ? WHERE id = ?',
+      )
+
+      for (let i = 0; i < checkedDirect.length; i++) {
+        const checked = checkedDirect[i]!
+        if (checked.duplicateOfId !== null) {
+          engine.reinforceDuplicateMemory(checked.duplicateOfId, checked.candidate.importance)
+          updateObs.run(checked.duplicateOfId, now, checked.candidate.obsId)
+          resolvedIdsByIndex.set(i, checked.duplicateOfId)
+          deduplicated += 1
+          continue
+        }
+        if (checked.duplicateOfBatchIndex !== null) {
+          const batchMemId = resolvedIdsByIndex.get(checked.duplicateOfBatchIndex)
+          if (batchMemId !== undefined) {
+            updateObs.run(batchMemId, now, checked.candidate.obsId)
+          }
+          deduplicated += 1
+          continue
+        }
         const res = engine.writeMemory({
           projectId: GLOBAL_PROJECT_ID,
           category: 'USER_PROFILE',
-          content: obs.observation,
-          importance: 75,
+          content: checked.candidate.content,
+          importance: checked.candidate.importance,
           scope: 'global',
           sourceKind: 'dreamer',
         })
-        engine.storage.db
-          .prepare('UPDATE user_observations SET promoted_memory_id = ?, updated_at = ? WHERE id = ?')
-          .run(res.memory.id, now, obs.id)
-        promoted += 1
+        updateObs.run(res.memory.id, now, checked.candidate.obsId)
+        resolvedIdsByIndex.set(i, res.memory.id)
+        if (res.action === 'created') promoted += 1
+        else deduplicated += 1
       }
-      return promoted
+      return { promoted, deduplicated }
     })
     if (!guarded.ok) return leaseLost()
+    const dedupSuffix =
+      guarded.value.deduplicated > 0 ? ` (${guarded.value.deduplicated} deduplicated)` : ''
     return {
       status: 'success',
-      summary: `Promoted ${guarded.value} recurring user observations directly to global USER_PROFILE`,
+      summary: `Promoted ${guarded.value.promoted} recurring user observations directly to global USER_PROFILE${dedupSuffix}`,
       itemsProcessed: candidates.length,
-      mutationsApplied: guarded.value,
+      mutationsApplied: guarded.value.promoted,
       modelUsed: null,
       failureClass: null,
       errorMessage: null,
@@ -880,7 +1080,14 @@ async function runReviewUserMemoriesTask(params: Omit<DreamTaskParams, 'taskName
   if (!rootMatch) return parseFailed(outcome.route)
 
   const byId = new Map(candidates.map(c => [c.id, c]))
-  const promotions: { obsId: number; importance: number; text: string }[] = []
+  const promotions: {
+    obsId: number
+    projectId: string
+    category: MemoryCategory
+    scope: 'global'
+    importance: number
+    content: string
+  }[] = []
   for (const m of (rootMatch[1] ?? '').matchAll(/<promote\b([^>]*)>([\s\S]*?)<\/promote>/gi)) {
     const attrs = m[1] ?? ''
     const obsId = Number(readAttr(attrs, 'obs_id'))
@@ -890,45 +1097,74 @@ async function runReviewUserMemoriesTask(params: Omit<DreamTaskParams, 'taskName
     if (text.length >= 6) {
       promotions.push({
         obsId,
+        projectId: GLOBAL_PROJECT_ID,
+        category: 'USER_PROFILE',
+        scope: 'global',
         importance: Number.isFinite(imp) ? Math.max(1, Math.min(100, Math.round(imp))) : 75,
-        text,
+        content: text,
       })
     }
   }
 
+  const checkedPromotions = await checkDreamerCandidatesForDuplicates(engine, promotions, signal)
+
   const guarded = engine.leases.runLeaseGuardedWrite(lease, () => {
     let applied = 0
+    let deduplicated = 0
     const now = Date.now()
-    for (const p of promotions) {
+    const resolvedIdsByIndex = new Map<number, number>()
+    const updateObs = engine.storage.db.prepare(
+      'UPDATE user_observations SET promoted_memory_id = ?, updated_at = ? WHERE id = ?',
+    )
+
+    for (let i = 0; i < checkedPromotions.length; i++) {
+      const checked = checkedPromotions[i]!
+      if (checked.duplicateOfId !== null) {
+        engine.reinforceDuplicateMemory(checked.duplicateOfId, checked.candidate.importance)
+        updateObs.run(checked.duplicateOfId, now, checked.candidate.obsId)
+        resolvedIdsByIndex.set(i, checked.duplicateOfId)
+        deduplicated += 1
+        continue
+      }
+      if (checked.duplicateOfBatchIndex !== null) {
+        const batchMemId = resolvedIdsByIndex.get(checked.duplicateOfBatchIndex)
+        if (batchMemId !== undefined) {
+          updateObs.run(batchMemId, now, checked.candidate.obsId)
+        }
+        deduplicated += 1
+        continue
+      }
       const res = engine.writeMemory({
         projectId: GLOBAL_PROJECT_ID,
         category: 'USER_PROFILE',
-        content: p.text,
-        importance: p.importance,
+        content: checked.candidate.content,
+        importance: checked.candidate.importance,
         scope: 'global',
         sourceKind: 'dreamer',
       })
-      engine.storage.db
-        .prepare('UPDATE user_observations SET promoted_memory_id = ?, updated_at = ? WHERE id = ?')
-        .run(res.memory.id, now, p.obsId)
-      applied += 1
+      updateObs.run(res.memory.id, now, checked.candidate.obsId)
+      resolvedIdsByIndex.set(i, res.memory.id)
+      if (res.action === 'created') applied += 1
+      else deduplicated += 1
     }
-    return applied
+    return { applied, deduplicated }
   })
 
   if (!guarded.ok) return leaseLost()
+  const dedupSuffix =
+    guarded.value.deduplicated > 0 ? ` (${guarded.value.deduplicated} deduplicated)` : ''
   return {
     status: 'success',
-    summary: `Reviewed ${candidates.length} user observations; promoted ${guarded.value} to USER_PROFILE`,
+    summary: `Reviewed ${candidates.length} user observations; promoted ${guarded.value.applied} to USER_PROFILE${dedupSuffix}`,
     itemsProcessed: candidates.length,
-    mutationsApplied: guarded.value,
+    mutationsApplied: guarded.value.applied,
     modelUsed: `${outcome.route.provider}/${outcome.route.model}`,
     failureClass: null,
     errorMessage: null,
   }
 }
 
-// ── Shared Outcome Builders ───────────────────────────────────────────────────
+// --- Shared Outcome Builders ------------------------------------------------
 
 function skipped(summary: string): DreamTaskOutcome {
   return {

@@ -4,7 +4,11 @@
  * deltas, and tail-only Auto-Search hints use identical formatting & token budgeting.
  */
 
-import { estimateTokens } from '../search/tokenizer.js'
+import {
+  estimateTokens,
+  extractFtsQueryTerms,
+  ngramJaccardSimilarity,
+} from '../search/tokenizer.js'
 import {
   CATEGORY_PRIORITY,
   type MemoryMutationRecord,
@@ -35,6 +39,9 @@ export interface BaselineSelectionPolicy {
   readonly minRuleConstraintImportance?: number
   readonly minArchitectureImportance?: number
   readonly maxArchitectureItems?: number
+  readonly minConstraintFloor?: number
+  readonly minArchitectureFloor?: number
+  readonly dedupJaccardThreshold?: number
   readonly includeConfigAndNamingUnpinned?: boolean
   readonly maxProjectItems?: number
   readonly maxItemChars?: number
@@ -44,6 +51,9 @@ export const DEFAULT_BASELINE_SELECTION_POLICY: Required<BaselineSelectionPolicy
   minRuleConstraintImportance: 70,
   minArchitectureImportance: 82,
   maxArchitectureItems: 3,
+  minConstraintFloor: 3,
+  minArchitectureFloor: 2,
+  dedupJaccardThreshold: 0.65,
   includeConfigAndNamingUnpinned: false,
   maxProjectItems: 12,
   maxItemChars: 360,
@@ -59,6 +69,8 @@ const CONTAINER_DIR_BASELINE_FOOTER =
   '<!-- Multi-repo container workspace detected: project-scoped memories are omitted to avoid cross-repo bleed. Call `ctx_search` with `all_projects: true` (or `project_id: "*"`), or pass `cwd` for a specific child repository, to retrieve project memories and episodes. -->'
 
 const MAX_AUTO_SEARCH_QUERY_CHARS = 500
+const AUTO_SEARCH_HEAD_CHARS = 300
+const AUTO_SEARCH_TAIL_CHARS = 195
 const LEADING_SLASH_CMD_RE = /^\/[a-z][a-z0-9_-]{0,24}\s+/i
 const QUOTE_MENTION_RE = /@\[Quote\]/gi
 const CONVERSATION_MENTION_RE = /@\[conversation:"([^"]+)"\]/gi
@@ -66,18 +78,88 @@ const GENERIC_MENTION_RE = /@\[(?:file|item):[^\]]+\]/gi
 const SHELL_PROMPT_PREFIX_RE =
   /^(?:[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n\r]{0,80}?[~$#>]\s+|PS\s+[A-Za-z]:\\[^\n\r>]*>\s+|~\/[^\n\r]{0,80}?\u276f\s+|[A-Za-z]:\\Users\\[^\n\r>]*>\s+)/i
 const GENERIC_POSIX_PATH_RE =
-  /['"]?(?:\/Users\/[^/\s'"]+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^\s'"]+|\/private\/tmp\/[^\s'"]+)['"]?/gi
+  /(?:"(?:\/Users\/[^/\r\n"]+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^"\r\n]+|\/private\/tmp\/[^"\r\n]+)"|'(?:\/Users\/[^/\r\n']+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^'\r\n]+|\/private\/tmp\/[^'\r\n]+)'|(?:\/Users\/[^/\s'"]+\/(?:Downloads|Desktop|Documents|Library|\.gemini)\/[^\s'"]+|\/private\/tmp\/[^\s'"]+))/gi
 const GENERIC_WIN_PATH_RE =
-  /['"]?[A-Za-z]:\\Users\\[^\\\s'"]+\\(?:Downloads|Desktop|Documents|AppData|\.gemini)\\[^\s'"]+['"]?/gi
+  /(?:"[A-Za-z]:[\\/](?:Users[\\/][^\\/\r\n"]+[\\/](?:Downloads|Desktop|Documents|AppData|\.gemini)|(?:Backup[\\/])?(?:Downloads|Archives|Temp)|(?:[^\\/\r\n"]+[\\/])*ComfyUI[\\/]output)[\\/][^"\r\n]+"|'[A-Za-z]:[\\/](?:Users[\\/][^\\/\r\n']+[\\/](?:Downloads|Desktop|Documents|AppData|\.gemini)|(?:Backup[\\/])?(?:Downloads|Archives|Temp)|(?:[^\\/\r\n']+[\\/])*ComfyUI[\\/]output)[\\/][^'\r\n]+'|[A-Za-z]:[\\/](?:Users[\\/][^\\/\s'"]+[\\/](?:Downloads|Desktop|Documents|AppData|\.gemini)|(?:Backup[\\/])?(?:Downloads|Archives|Temp)|(?:[^\\/\s'"]+[\\/])*ComfyUI[\\/]output)[\\/][^\s'"]+)/gi
+const MEDIA_ARCHIVE_EXT = '(?:png|jpe?g|webp|gif|mp4|mov|zip|7z|rar)'
+const QUOTED_LOCAL_MEDIA_PATH_RE = new RegExp(
+  `(?:"(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])[^"\\r\\n]+?\\.${MEDIA_ARCHIVE_EXT}"|'(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])[^'\\r\\n]+?\\.${MEDIA_ARCHIVE_EXT}')`,
+  'gi',
+)
+const BARE_LOCAL_MEDIA_PATH_RE = new RegExp(
+  `(?:^|(?<=[\\s(\\[,;\\uff1a\\uff0c\\u3001]))(?:[A-Za-z]:[\\\\/]|~\\/|\\/(?!\\/)|\\\\\\\\|\\.\\.?[\\\\/])[^\\s'"<>|]+?\\.${MEDIA_ARCHIVE_EXT}(?![A-Za-z0-9_])`,
+  'gi',
+)
+const EXPLICIT_PROBE_BANNER_RE =
+  /={3,}\s*[^=\n\r]{0,80}\b(?:SANITIZED\s+JSON\s+PROBE|JSON\s+PROBE|SCHEMA\s+PROBE)\b[^=\n\r]{0,80}={3,}/i
+const SECTION_HEADER_RE = /={3,}\s*[^=\n\r]{2,100}?\s*={3,}/g
+const SCHEMA_TYPE_UNIQ_RE = /\btype\s*=\s*[A-Za-z0-9_|,<>[\]().-]+\s*\|\s*uniq\s*=\s*\d+/gi
+const SCHEMA_PRESENT_RE = /\bpresent\s*=\s*\d+\s*\/\s*\d+/gi
+const QUOTED_KV_PAIR_RE =
+  /['"][^'"\n\r]{1,64}['"]\s*:\s*(?:-?\d+(?:\.\d+)?|true|false|null|none|['"\[{])/gi
+const STRUCT_PUNCT_CHAR_RE = /[{}:'[\]"]/g
+const CJK_HAN_CHAR_RE = /[\u3400-\u9fff]/
+const WHITESPACE_CHAR_RE = /\s/
+
+function isMachineProbeOrStructuredDump(rawText: string): boolean {
+  const trimmed = rawText.trim()
+  if (trimmed.length === 0) return false
+
+  if (EXPLICIT_PROBE_BANNER_RE.test(trimmed)) return true
+
+  const sectionHeaders = trimmed.match(SECTION_HEADER_RE)
+  if (sectionHeaders && sectionHeaders.length >= 2) return true
+
+  const typeUniqHits = trimmed.match(SCHEMA_TYPE_UNIQ_RE)?.length ?? 0
+  const presentHits = trimmed.match(SCHEMA_PRESENT_RE)?.length ?? 0
+  if (typeUniqHits >= 1 || presentHits >= 2) return true
+  if (presentHits >= 1 && (trimmed.includes('===') || trimmed.includes('{') || trimmed.includes('|'))) {
+    return true
+  }
+
+  const nonWs = trimmed.replace(/\s+/g, '')
+  if (nonWs.length === 0) return false
+  const kvHits = trimmed.match(QUOTED_KV_PAIR_RE)?.length ?? 0
+  const structPunctHits = nonWs.match(STRUCT_PUNCT_CHAR_RE)?.length ?? 0
+  const structDensity = structPunctHits / nonWs.length
+
+  const isBracketWrapped =
+    (trimmed.startsWith('{') && trimmed.endsWith('}'))
+    || (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  if (isBracketWrapped && nonWs.length >= 24 && (kvHits >= 2 || structDensity >= 0.14)) {
+    return true
+  }
+
+  if (kvHits >= 4 && structDensity >= 0.12) return true
+  if (nonWs.length >= 100 && structDensity >= 0.2) return true
+
+  return false
+}
 
 /**
- * Strip UI mention tags, shell prompt prefixes, and generic local temp/download file paths
- * before running PreInvocation Auto-Search so raw paths or terminal paste dumps do not trigger
- * low-signal false-positive hints.
+ * Compute effective prompt length for PreInvocation Auto-Search gating.
+ * Weights CJK/Han ideographs (`\u3400-\u9fff`) at 1.4 and other non-whitespace
+ * characters at 1.0 (rounded), so dense 10-11 char Chinese questions clear
+ * `minPromptChars` (default 13) while short 3-6 char chitchat stays suppressed.
+ */
+export function effectiveAutoSearchPromptLength(text: string): number {
+  let weighted = 0
+  for (const ch of text.trim()) {
+    if (WHITESPACE_CHAR_RE.test(ch)) continue
+    weighted += CJK_HAN_CHAR_RE.test(ch) ? 1.4 : 1.0
+  }
+  return Math.round(weighted)
+}
+
+/**
+ * Strip UI mention tags, shell prompt prefixes, machine probe/structured dumps,
+ * generic local temp/download/archive/output paths, and local media/archive attachments
+ * before running PreInvocation Auto-Search, preserving head + tail on long prompts.
  */
 export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
   let text = rawPrompt.trim()
   if (text.length === 0) return ''
+  if (isMachineProbeOrStructuredDump(text)) return ''
 
   text = text
     .replace(QUOTE_MENTION_RE, ' ')
@@ -85,14 +167,19 @@ export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
     .replace(GENERIC_MENTION_RE, ' ')
     .replace(GENERIC_POSIX_PATH_RE, ' ')
     .replace(GENERIC_WIN_PATH_RE, ' ')
+    .replace(QUOTED_LOCAL_MEDIA_PATH_RE, ' ')
+    .replace(BARE_LOCAL_MEDIA_PATH_RE, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 
   text = text.replace(SHELL_PROMPT_PREFIX_RE, '').trim()
   text = text.replace(LEADING_SLASH_CMD_RE, '').trim()
+  if (text.length === 0) return ''
 
   if (text.length > MAX_AUTO_SEARCH_QUERY_CHARS) {
-    text = text.slice(0, MAX_AUTO_SEARCH_QUERY_CHARS).trimEnd()
+    const head = text.slice(0, AUTO_SEARCH_HEAD_CHARS).trimEnd()
+    const tail = text.slice(-AUTO_SEARCH_TAIL_CHARS).trimStart()
+    text = `${head} ... ${tail}`
   }
   return text
 }
@@ -116,6 +203,35 @@ function compareByBaselinePriority(a: MemoryRecord, b: MemoryRecord): number {
   return a.id - b.id
 }
 
+function compareForDedupPreference(a: MemoryRecord, b: MemoryRecord): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  if (a.importance !== b.importance) return b.importance - a.importance
+  if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
+  return b.id - a.id
+}
+
+/**
+ * Language-agnostic near-duplicate similarity in [0, 1], combining normalized
+ * character bigram/trigram Jaccard with stopword-filtered search-term Jaccard
+ * (when both inputs carry >= 3 distinct query terms) to catch reordered rephrasings.
+ */
+export function computeNearDuplicateSimilarity(a: string, b: string): number {
+  const ngramSim = ngramJaccardSimilarity(a, b)
+  const termsA = new Set(extractFtsQueryTerms(a))
+  const termsB = new Set(extractFtsQueryTerms(b))
+  if (termsA.size < 3 || termsB.size < 3) {
+    return ngramSim
+  }
+  let intersection = 0
+  const [smaller, larger] = termsA.size <= termsB.size ? [termsA, termsB] : [termsB, termsA]
+  for (const term of smaller) {
+    if (larger.has(term)) intersection += 1
+  }
+  const union = termsA.size + termsB.size - intersection
+  const tokenSim = union === 0 ? 0 : intersection / union
+  return Math.max(ngramSim, tokenSim)
+}
+
 function formatBudgetedContent(memory: MemoryRecord, maxItemChars: number): string {
   const text = memory.content.trim()
   if (maxItemChars <= 0 || text.length <= maxItemChars) return text
@@ -126,9 +242,9 @@ function formatBudgetedContent(memory: MemoryRecord, maxItemChars: number): stri
 
 /**
  * Filter project/workspace memories eligible for `SessionStart` baseline injection.
- * Keeps high-signal rules, constraints, pinned items, and a small cap of top-level
- * architecture invariants while deferring detail-heavy config/naming/architecture entries
- * to on-demand `PreInvocation` Auto-Search and `ctx_search`.
+ * Deduplicates near-identical candidates within each category, reserves floor quotas
+ * for `CONSTRAINTS` and `ARCHITECTURE` so `PROJECT_RULES` cannot starve them at
+ * `maxProjectItems`, and fills remaining capacity in deterministic priority order.
  */
 export function selectBaselineProjectMemories(
   memories: readonly MemoryRecord[],
@@ -138,50 +254,124 @@ export function selectBaselineProjectMemories(
     ...DEFAULT_BASELINE_SELECTION_POLICY,
     ...policy,
   }
-  const sorted = [...memories].sort(compareByBaselinePriority)
-  const selected: MemoryRecord[] = []
-  let unpinnedArchCount = 0
 
-  for (const m of sorted) {
+  const eligible: MemoryRecord[] = []
+  for (const m of memories) {
     if (m.pinned) {
-      selected.push(m)
+      eligible.push(m)
       continue
     }
 
     if (m.category === 'PROJECT_RULES' || m.category === 'CONSTRAINTS') {
       if (m.importance >= cfg.minRuleConstraintImportance) {
-        selected.push(m)
+        eligible.push(m)
       }
       continue
     }
 
     if (m.category === 'ARCHITECTURE') {
-      if (
-        m.importance >= cfg.minArchitectureImportance
-        && unpinnedArchCount < cfg.maxArchitectureItems
-      ) {
-        selected.push(m)
-        unpinnedArchCount += 1
+      if (m.importance >= cfg.minArchitectureImportance) {
+        eligible.push(m)
       }
       continue
     }
 
     if (m.category === 'CONFIG_VALUES' || m.category === 'NAMING') {
       if (cfg.includeConfigAndNamingUnpinned && m.importance >= cfg.minRuleConstraintImportance) {
-        selected.push(m)
+        eligible.push(m)
       }
     }
   }
 
-  if (cfg.maxProjectItems > 0 && selected.length > cfg.maxProjectItems) {
-    // Never drop pinned items; fill remaining slots by priority order.
-    const pinned = selected.filter(m => m.pinned)
-    const nonPinned = selected.filter(m => !m.pinned)
-    const remaining = Math.max(0, cfg.maxProjectItems - pinned.length)
-    return [...pinned, ...nonPinned.slice(0, remaining)].sort(compareByBaselinePriority)
+  // Within-category near-duplicate deduplication: prefer pinned > higher importance > newer.
+  const byCategory = new Map<string, MemoryRecord[]>()
+  for (const m of eligible) {
+    const list = byCategory.get(m.category)
+    if (list) list.push(m)
+    else byCategory.set(m.category, [m])
   }
 
-  return selected
+  const deduped: MemoryRecord[] = []
+  for (const [category, group] of byCategory) {
+    const ordered = [...group].sort(compareForDedupPreference)
+    const kept: MemoryRecord[] = []
+    for (const candidate of ordered) {
+      if (candidate.pinned) {
+        kept.push(candidate)
+        continue
+      }
+      const isNearDup =
+        cfg.dedupJaccardThreshold > 0
+        && cfg.dedupJaccardThreshold <= 1
+        && kept.some(
+          existing =>
+            computeNearDuplicateSimilarity(candidate.content, existing.content)
+            >= cfg.dedupJaccardThreshold,
+        )
+      if (!isNearDup) {
+        kept.push(candidate)
+      }
+    }
+
+    if (category === 'ARCHITECTURE') {
+      const pinnedArch = kept.filter(m => m.pinned)
+      const unpinnedArch = kept
+        .filter(m => !m.pinned)
+        .sort(compareByBaselinePriority)
+        .slice(0, Math.max(0, cfg.maxArchitectureItems))
+      deduped.push(...pinnedArch, ...unpinnedArch)
+    } else {
+      deduped.push(...kept)
+    }
+  }
+
+  deduped.sort(compareByBaselinePriority)
+
+  if (cfg.maxProjectItems <= 0 || deduped.length <= cfg.maxProjectItems) {
+    return deduped
+  }
+
+  // Never drop pinned items; reserve category floor slots before filling remaining capacity.
+  const pinned = deduped.filter(m => m.pinned)
+  const chosen: MemoryRecord[] = [...pinned]
+  const chosenIds = new Set<number>(pinned.map(m => m.id))
+  let remaining = Math.max(0, cfg.maxProjectItems - chosen.length)
+
+  if (remaining > 0) {
+    const unpinned = deduped.filter(m => !m.pinned)
+
+    const reserveFloor = (category: ProjectMemoryCategory, floor: number): void => {
+      if (remaining <= 0 || floor <= 0) return
+      const alreadySelected = chosen.filter(m => m.category === category).length
+      const needed = Math.max(0, floor - alreadySelected)
+      if (needed <= 0) return
+      let taken = 0
+      for (const m of unpinned) {
+        if (taken >= needed || remaining <= 0) break
+        if (m.category !== category || chosenIds.has(m.id)) continue
+        chosen.push(m)
+        chosenIds.add(m.id)
+        taken += 1
+        remaining -= 1
+      }
+    }
+
+    reserveFloor('CONSTRAINTS', cfg.minConstraintFloor)
+    reserveFloor(
+      'ARCHITECTURE',
+      Math.min(cfg.minArchitectureFloor, Math.max(0, cfg.maxArchitectureItems)),
+    )
+
+    for (const m of unpinned) {
+      if (remaining <= 0) break
+      if (chosenIds.has(m.id)) continue
+      chosen.push(m)
+      chosenIds.add(m.id)
+      remaining -= 1
+    }
+  }
+
+  return chosen.sort(compareByBaselinePriority)
 }
 
 function renderBudgetedMemories(

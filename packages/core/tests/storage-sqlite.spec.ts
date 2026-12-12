@@ -11,6 +11,9 @@ import {
   writeSharedConfigFile,
 } from '../src/config.js'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
+import { selectBaselineProjectMemories } from '../src/prompt/builder.js'
+import type { FetchLike } from '../src/search/embedding.js'
+import { GLOBAL_PROJECT_ID } from '../src/shared/types.js'
 import { MemoryDatabase } from '../src/storage/database.js'
 import { LeaseManager, isPidDefinitelyDead } from '../src/storage/leases.js'
 import { LATEST_SUPPORTED_VERSION, SchemaFenceError } from '../src/storage/migrations.js'
@@ -454,6 +457,210 @@ describe('LeaseManager (multi-process contention, dead-PID takeover, guarded wri
       expect(cleaned.cleaned).toBeGreaterThanOrEqual(1)
     } finally {
       storage.close()
+    }
+  })
+})
+
+describe('MemoryEngine category-aware write importance defaults & Dreamer dedup guard', () => {
+  it('assigns category-aware default importance for explicit agent/user writes while preserving 55 for extractor/dreamer', () => {
+    const engine = new MemoryEngine({ dbPath: ':memory:' })
+    try {
+      const pid = 'proj-defaults'
+      engine.upsertProject(pid, 'DefaultsRepo', '/defaults')
+
+      const rule = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Always update release notes before tagging.',
+      }).memory
+      const constraint = engine.writeMemory({
+        projectId: pid,
+        category: 'CONSTRAINTS',
+        content: 'Do not invoke osascript from headless daemon processes.',
+        sourceKind: 'user',
+      }).memory
+      const arch = engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: 'Daemon exposes authenticated HTTP RPC on loopback only.',
+        sourceKind: 'agent',
+      }).memory
+      const profile = engine.writeMemory({
+        projectId: GLOBAL_PROJECT_ID,
+        scope: 'global',
+        category: 'USER_PROFILE',
+        content: 'Prefer concise Chinese responses with clickable file links.',
+        sourceKind: 'user',
+      }).memory
+      const cfg = engine.writeMemory({
+        projectId: pid,
+        category: 'CONFIG_VALUES',
+        content: 'Default daemon port is 19732.',
+      }).memory
+      const naming = engine.writeMemory({
+        projectId: pid,
+        category: 'NAMING',
+        content: 'Use kebab-case for package folder names.',
+      }).memory
+
+      expect(rule.importance).toBe(78)
+      expect(constraint.importance).toBe(78)
+      expect(arch.importance).toBe(84)
+      expect(profile.importance).toBe(80)
+      expect(cfg.importance).toBe(65)
+      expect(naming.importance).toBe(65)
+
+      // Explicit agent/user rules, constraints, and architecture immediately qualify for Baseline injection
+      const baselineSelected = selectBaselineProjectMemories(engine.getBaselineMemories(pid).projectMemories)
+      const selectedIds = baselineSelected.map(m => m.id)
+      expect(selectedIds).toContain(rule.id)
+      expect(selectedIds).toContain(constraint.id)
+      expect(selectedIds).toContain(arch.id)
+      expect(selectedIds).not.toContain(cfg.id)
+      expect(selectedIds).not.toContain(naming.id)
+
+      // Extractor & Dreamer omitted-importance writes preserve legacy default 55
+      const extMem = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Extractor candidate rule without explicit importance.',
+        sourceKind: 'extractor',
+      }).memory
+      const dreamMem = engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: 'Dreamer candidate note without explicit importance.',
+        sourceKind: 'dreamer',
+      }).memory
+      expect(extMem.importance).toBe(55)
+      expect(dreamMem.importance).toBe(55)
+
+      // Explicit importance always wins regardless of sourceKind
+      const explicitAgent = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Low-priority advisory note explicitly scored by agent.',
+        importance: 42,
+        sourceKind: 'agent',
+      }).memory
+      const explicitExtractor = engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: 'High-priority invariant explicitly scored by extractor.',
+        importance: 88,
+        sourceKind: 'extractor',
+      }).memory
+      expect(explicitAgent.importance).toBe(42)
+      expect(explicitExtractor.importance).toBe(88)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('deduplicates Dreamer writes by lexical Jaccard (>= 0.58) and embedding cosine (>= 0.85)', async () => {
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const data = body.input.map((text, index) => {
+        const lower = text.toLowerCase()
+        let vec = [0, 0, 1]
+        if (lower.includes('release') || lower.includes('manifest') || lower.includes('version')) {
+          vec = [0.99, 0.14, 0]
+        } else if (lower.includes('bump') || lower.includes('package.json') || lower.includes('cargo.toml')) {
+          vec = [1, 0, 0]
+        } else if (lower.includes('sqlite') || lower.includes('wal')) {
+          vec = [0, 1, 0]
+        }
+        return { index, embedding: vec }
+      })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data }),
+        text: async () => JSON.stringify({ data }),
+      }
+    }
+
+    const engine = new MemoryEngine(
+      {
+        dbPath: ':memory:',
+        embedding: {
+          provider: 'openai-compatible',
+          endpoint: 'https://mock.embed/v1/embeddings',
+          apiKey: 'test-key',
+          model: 'mock-embed-3d',
+          timeoutMs: 3000,
+        },
+      },
+      { fetchImpl: mockFetch },
+    )
+
+    try {
+      const pid = 'proj-dream-dedup'
+      engine.upsertProject(pid, 'Bypax', '/bypax')
+
+      const canonical = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Always bump package.json, tauri.conf.json, and Cargo.toml together before tagging a Bypax release.',
+        importance: 80,
+        sourceKind: 'agent',
+      }).memory
+      await engine.flushPendingEmbeddings()
+
+      // 1. Synchronous lexical near-duplicate guard on sourceKind='dreamer'
+      const lexDup = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Before tagging a Bypax release, always bump Cargo.toml, tauri.conf.json, and package.json together.',
+        importance: 86,
+        sourceKind: 'dreamer',
+      })
+      expect(lexDup.action).toBe('deduplicated')
+      expect(lexDup.memory.id).toBe(canonical.id)
+      expect(lexDup.memory.importance).toBe(86)
+      expect(lexDup.nearDuplicates[0]?.id).toBe(canonical.id)
+      expect(engine.listMemories({ projectId: pid, category: 'PROJECT_RULES' })).toHaveLength(1)
+
+      // 2. Semantic cosine (>= 0.85) near-duplicate check catches lexically disjoint paraphrase
+      const semanticHit = await engine.findDreamerNearDuplicate({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Synchronize every version manifest prior to publishing a new build.',
+      })
+      expect(semanticHit).not.toBeNull()
+      expect(semanticHit!.matchKind).toBe('semantic')
+      expect(semanticHit!.memory.id).toBe(canonical.id)
+      expect(semanticHit!.similarity).toBeGreaterThanOrEqual(0.85)
+
+      // 3. Unrelated rule passes both lexical and semantic checks cleanly
+      const unrelatedHit = await engine.findDreamerNearDuplicate({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Enable SQLite WAL journal mode with 5000ms busy timeout.',
+      })
+      expect(unrelatedHit).toBeNull()
+
+      const created = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Enable SQLite WAL journal mode with 5000ms busy timeout.',
+        importance: 78,
+        sourceKind: 'dreamer',
+      })
+      expect(created.action).toBe('created')
+      expect(engine.listMemories({ projectId: pid, category: 'PROJECT_RULES' })).toHaveLength(2)
+
+      // 4. Same wording in a DIFFERENT category is not falsely suppressed by same-category guard
+      const crossCategory = engine.writeMemory({
+        projectId: pid,
+        category: 'CONSTRAINTS',
+        content: 'Always bump package.json, tauri.conf.json, and Cargo.toml together before tagging a Bypax release.',
+        importance: 78,
+        sourceKind: 'dreamer',
+      })
+      expect(crossCategory.action).toBe('created')
+    } finally {
+      engine.dispose()
     }
   })
 })

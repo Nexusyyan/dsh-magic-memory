@@ -1,6 +1,6 @@
 /**
  * Single-source-of-truth host-agnostic MemoryEngine (`@magic-memory/core`).
- * Zero Cordis / DSH / MCP dependencies — pure Node >=24.9 (`node:sqlite` + built-ins).
+ * Zero Cordis / DSH / MCP dependencies -- pure Node >=24.9 (`node:sqlite` + built-ins).
  *
  * Implements all memory, episode, note, workspace, session telemetry, Calm-Memory
  * turn queue, WAL snapshot, vector outbox, settings, export, and doctor operations.
@@ -32,8 +32,10 @@ import {
   fetchAgyAcpModels,
 } from '../llm/agy-acp-adapter.js'
 import { HttpOpenAiLlmAdapter, fetchHttpModels, resolveLlmApiKey } from '../llm/http-adapter.js'
+import { computeNearDuplicateSimilarity } from '../prompt/builder.js'
 import {
   EmbeddingService,
+  cosineSimilarity,
   providerModelKey,
   resolveEmbeddingApiKey,
   type FetchLike,
@@ -128,6 +130,33 @@ interface StoredSettingsOverride {
 const RUNTIME_SETTINGS_KEY = 'runtime_override'
 export const EPISODE_COOLING_AGE_DAYS = 30
 export const EPISODE_HISTORIC_AGE_DAYS = 90
+export const DREAMER_LEXICAL_DEDUP_THRESHOLD = 0.58
+export const DREAMER_SEMANTIC_DEDUP_THRESHOLD = 0.85
+
+const EXPLICIT_WRITE_DEFAULT_IMPORTANCE: Readonly<Record<MemoryCategory, number>> = {
+  PROJECT_RULES: 78,
+  CONSTRAINTS: 78,
+  ARCHITECTURE: 84,
+  USER_PROFILE: 80,
+  CONFIG_VALUES: 65,
+  NAMING: 65,
+}
+
+/**
+ * Resolve category-aware default importance when `WriteMemoryInput.importance` is omitted.
+ * Explicit high-intent writes (`agent` or `user`) default above Baseline injection thresholds
+ * for rules/constraints/architecture/profile so they become visible immediately; background
+ * `extractor` / `dreamer` writes preserve the legacy 55 default unless explicitly scored.
+ */
+export function resolveDefaultMemoryImportance(
+  category: MemoryCategory,
+  sourceKind: MemorySourceKind,
+): number {
+  if (sourceKind === 'agent' || sourceKind === 'user') {
+    return EXPLICIT_WRITE_DEFAULT_IMPORTANCE[category] ?? 55
+  }
+  return 55
+}
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
   const n = Number(val)
@@ -144,10 +173,10 @@ function clampFloat(val: unknown, min: number, max: number, fallback: number): n
 function maskSecret(raw: string | undefined): { hasApiKey: boolean; apiKeyPreview: string } {
   const trimmed = (raw ?? '').trim()
   if (trimmed.length === 0) return { hasApiKey: false, apiKeyPreview: '' }
-  if (trimmed.length <= 8) return { hasApiKey: true, apiKeyPreview: '••••' }
+  if (trimmed.length <= 8) return { hasApiKey: true, apiKeyPreview: '\u2022\u2022\u2022\u2022' }
   return {
     hasApiKey: true,
-    apiKeyPreview: `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`,
+    apiKeyPreview: `${trimmed.slice(0, 4)}\u2022\u2022\u2022\u2022${trimmed.slice(-4)}`,
   }
 }
 
@@ -281,7 +310,7 @@ export class MemoryEngine {
     if (handlers.processQueue) this.processQueueHandler = handlers.processQueue
   }
 
-  // ── Runtime Settings & Diagnostics ──────────────────────────────────────────
+  // --- Runtime Settings & Diagnostics ---------------------------------------
 
   getPublicSettings(): MagicMemorySettingsPayload {
     const cfg = this.getConfig()
@@ -935,7 +964,7 @@ export class MemoryEngine {
     return now
   }
 
-  // ── Project & Workspace Operations ──────────────────────────────────────────
+  // --- Project & Workspace Operations ---------------------------------------
 
   async resolveAndRegisterProject(cwd: string): Promise<ResolvedProjectIdentity> {
     const resolved = await this.projectResolver.resolve(cwd)
@@ -1393,7 +1422,7 @@ export class MemoryEngine {
     })
   }
 
-  // ── Memory CRUD & Deduplication ─────────────────────────────────────────────
+  // --- Memory CRUD & Deduplication ------------------------------------------
 
   writeMemory(input: WriteMemoryInput): WriteMemoryResult {
     const cfg = this.getConfig()
@@ -1412,7 +1441,9 @@ export class MemoryEngine {
     const scope: MemoryScope = isGlobalTarget ? 'global' : 'project'
     const targetProjectId = scope === 'global' ? GLOBAL_PROJECT_ID : input.projectId
     const category: MemoryCategory = scope === 'global' ? 'USER_PROFILE' : input.category
-    const importance = Math.max(1, Math.min(100, Math.round(input.importance ?? 55)))
+    const sourceKind: MemorySourceKind = input.sourceKind ?? 'agent'
+    const defaultImportance = resolveDefaultMemoryImportance(category, sourceKind)
+    const importance = Math.max(1, Math.min(100, Math.round(input.importance ?? defaultImportance)))
     const contentHash = computeContentHash(content)
     const searchTokens = tokenizeForSearch(content)
     const shareable = containsSecretPattern(content) ? 0 : 1
@@ -1442,13 +1473,48 @@ export class MemoryEngine {
         }
       }
 
+      const peerScanLimit = sourceKind === 'dreamer' ? 200 : 80
       const peers = this.storage.db
         .prepare(
-          `SELECT id, content FROM memories
+          `SELECT id, content, importance, pinned FROM memories
            WHERE project_id = ? AND category = ? AND status = 'active'
-           ORDER BY updated_at DESC LIMIT 80`,
+           ORDER BY updated_at DESC LIMIT ?`,
         )
-        .all(targetProjectId, category) as { id: number; content: string }[]
+        .all(targetProjectId, category, peerScanLimit) as {
+        id: number
+        content: string
+        importance: number
+        pinned: number
+      }[]
+
+      if (sourceKind === 'dreamer') {
+        let bestDup: { id: number; content: string; importance: number; pinned: number; sim: number } | null = null
+        for (const peer of peers) {
+          const sim = computeNearDuplicateSimilarity(content, peer.content)
+          if (sim >= DREAMER_LEXICAL_DEDUP_THRESHOLD && (!bestDup || sim > bestDup.sim)) {
+            bestDup = { ...peer, sim }
+          }
+        }
+        if (bestDup) {
+          const nextImportance = Math.max(bestDup.importance, importance)
+          const nextPinned = input.pinned === true ? 1 : bestDup.pinned
+          this.storage.db
+            .prepare('UPDATE memories SET importance = ?, pinned = ?, updated_at = ? WHERE id = ?')
+            .run(nextImportance, nextPinned, now, bestDup.id)
+          const updated = this.getMemory(bestDup.id)!
+          return {
+            action: 'deduplicated' as const,
+            memory: updated,
+            nearDuplicates: [
+              {
+                id: bestDup.id,
+                similarity: Number(bestDup.sim.toFixed(3)),
+                preview: bestDup.content.slice(0, 100),
+              },
+            ],
+          }
+        }
+      }
 
       const nearDuplicates: { id: number; similarity: number; preview: string }[] = []
       for (const peer of peers) {
@@ -1484,7 +1550,7 @@ export class MemoryEngine {
           searchTokens,
           importance,
           scope,
-          input.sourceKind ?? 'agent',
+          sourceKind,
           input.sourceSessionId ?? null,
           sourceHarness,
           backingFilesJson,
@@ -1512,6 +1578,120 @@ export class MemoryEngine {
       this.scheduleEmbedding('memory', result.memory.id, result.memory.content, result.memory.contentHash, result.memory.category)
     }
     return result
+  }
+
+  /**
+   * Check whether a Dreamer candidate memory near-duplicates an existing active memory
+   * in the same `(projectId, category)` via exact hash, normalized lexical Jaccard (>= 0.58),
+   * or embedding cosine similarity (>= 0.85) when embeddings are available.
+   */
+  async findDreamerNearDuplicate(params: {
+    readonly projectId: string
+    readonly category: MemoryCategory
+    readonly scope?: MemoryScope
+    readonly content: string
+    readonly candidateVector?: Float32Array | null
+    readonly signal?: AbortSignal
+  }): Promise<{
+    readonly memory: MemoryRecord
+    readonly similarity: number
+    readonly matchKind: 'exact' | 'lexical' | 'semantic'
+  } | null> {
+    const content = params.content.trim()
+    if (content.length === 0) return null
+
+    const isGlobalTarget =
+      params.scope === 'global'
+      || params.category === 'USER_PROFILE'
+      || params.projectId === GLOBAL_PROJECT_ID
+    const targetProjectId = isGlobalTarget ? GLOBAL_PROJECT_ID : params.projectId
+    const category: MemoryCategory = isGlobalTarget ? 'USER_PROFILE' : params.category
+    const contentHash = computeContentHash(content)
+
+    const peerRows = this.storage.db
+      .prepare(
+        `SELECT * FROM memories
+         WHERE project_id = ? AND category = ? AND status = 'active'
+         ORDER BY pinned DESC, importance DESC, updated_at DESC
+         LIMIT 200`,
+      )
+      .all(targetProjectId, category) as unknown as MemoryRow[]
+
+    if (peerRows.length === 0) return null
+
+    const peers = peerRows.map(mapMemoryRow)
+    for (const peer of peers) {
+      if (peer.contentHash === contentHash) {
+        return { memory: peer, similarity: 1, matchKind: 'exact' }
+      }
+    }
+
+    let bestLexical: { memory: MemoryRecord; similarity: number } | null = null
+    for (const peer of peers) {
+      const sim = computeNearDuplicateSimilarity(content, peer.content)
+      if (sim >= DREAMER_LEXICAL_DEDUP_THRESHOLD && (!bestLexical || sim > bestLexical.similarity)) {
+        bestLexical = { memory: peer, similarity: sim }
+      }
+    }
+    if (bestLexical) {
+      return {
+        memory: bestLexical.memory,
+        similarity: Number(bestLexical.similarity.toFixed(3)),
+        matchKind: 'lexical',
+      }
+    }
+
+    const embCfg = this.getConfig().embedding
+    if (!this.embeddings.isConfigured(embCfg)) return null
+
+    const storedEmbeddings = this.embeddings.loadEmbeddingsForKind('memory', embCfg)
+    const embeddedPeers = peers.filter(peer => storedEmbeddings.has(peer.id))
+    if (embeddedPeers.length === 0) return null
+
+    let candidateVec = params.candidateVector ?? null
+    if (!candidateVec) {
+      const vectors = await this.embeddings.embedItems(
+        [{ text: content, title: category }],
+        embCfg,
+        { purpose: 'document', signal: params.signal },
+      )
+      candidateVec = vectors?.[0] ?? null
+    }
+    if (!candidateVec) return null
+
+    let bestSemantic: { memory: MemoryRecord; similarity: number } | null = null
+    for (const peer of embeddedPeers) {
+      const peerVec = storedEmbeddings.get(peer.id)!
+      const sim = cosineSimilarity(candidateVec, peerVec)
+      if (sim >= DREAMER_SEMANTIC_DEDUP_THRESHOLD && (!bestSemantic || sim > bestSemantic.similarity)) {
+        bestSemantic = { memory: peer, similarity: sim }
+      }
+    }
+    if (bestSemantic) {
+      return {
+        memory: bestSemantic.memory,
+        similarity: Number(bestSemantic.similarity.toFixed(3)),
+        matchKind: 'semantic',
+      }
+    }
+
+    return null
+  }
+
+  /** Reinforce an existing active memory when a Dreamer candidate is deduplicated against it. */
+  reinforceDuplicateMemory(id: number, importance?: number): MemoryRecord | null {
+    const now = Date.now()
+    return this.storage.transaction(() => {
+      const existing = this.getMemory(id)
+      if (!existing || existing.status !== 'active') return null
+      const nextImportance = importance !== undefined
+        ? Math.max(existing.importance, Math.max(1, Math.min(100, Math.round(importance))))
+        : existing.importance
+      this.storage.db
+        .prepare('UPDATE memories SET importance = ?, updated_at = ? WHERE id = ?')
+        .run(nextImportance, now, id)
+      return this.getMemory(id)
+    })
   }
 
   getMemory(id: number): MemoryRecord | null {
@@ -1924,7 +2104,7 @@ export class MemoryEngine {
     })
   }
 
-  // ── Unified Search ──────────────────────────────────────────────────────────
+  // --- Unified Search -------------------------------------------------------
 
   async search(req: UnifiedSearchRequest, signal?: AbortSignal): Promise<UnifiedSearchResponse> {
     const cfg = this.getConfig()
@@ -1944,7 +2124,7 @@ export class MemoryEngine {
     )
   }
 
-  // ── Episodes, Notes, Highlights & User Observations ─────────────────────────
+  // --- Episodes, Notes, Highlights & User Observations ----------------------
 
   recordEpisode(input: {
     sessionId: string
@@ -2228,7 +2408,7 @@ export class MemoryEngine {
     return rows.map(mapObservationRow)
   }
 
-  // ── Session Telemetry State ─────────────────────────────────────────────────
+  // --- Session Telemetry State ----------------------------------------------
 
   getSessionState(sessionId: string): SessionTelemetryState | null {
     const row = this.storage.db
@@ -2381,7 +2561,7 @@ export class MemoryEngine {
     this.updateSessionState(sessionId, projectId, false, { pendingSyncRequested: true })
   }
 
-  // ── Background Trigger Proxies ──────────────────────────────────────────────
+  // --- Background Trigger Proxies -------------------------------------------
 
   async triggerExtract(sessionId: string, signal?: AbortSignal): Promise<ExtractRunResult> {
     if (!this.extractHandler) {
@@ -2421,7 +2601,7 @@ export class MemoryEngine {
     return this.processQueueHandler(force, signal)
   }
 
-  // ── Overview, Dreamer Status, Export & Doctor ───────────────────────────────
+  // --- Overview, Dreamer Status, Export & Doctor ----------------------------
 
   getDreamTaskStatuses(projectId: string): DreamTaskScheduleState[] {
     const cfg = this.getConfig()
@@ -2626,7 +2806,7 @@ export class MemoryEngine {
     }
 
     const lines: string[] = [
-      `# Magic Memory Export — ${project?.displayName ?? projectId}`,
+      `# Magic Memory Export \u2014 ${project?.displayName ?? projectId}`,
       '',
       `- Project ID: \`${projectId}\``,
       `- Exported At: ${new Date().toISOString()}`,
@@ -2724,7 +2904,7 @@ export class MemoryEngine {
     await Promise.allSettled(Array.from(this.pendingEmbedTasks))
   }
 
-  // ── Private Helpers ─────────────────────────────────────────────────────────
+  // --- Private Helpers ------------------------------------------------------
 
   private assertMutationScope(memory: MemoryRecord, callerProjectId: string, allowGlobal: boolean): void {
     if (memory.scope === 'global') {
