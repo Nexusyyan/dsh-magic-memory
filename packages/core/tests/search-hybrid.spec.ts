@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
+import { dispatchMagicMemoryAction } from '../src/engine/rpc-dispatcher.js'
 import { sanitizeAutoSearchPrompt } from '../src/prompt/builder.js'
-import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID } from '../src/shared/types.js'
+import {
+  ALL_PROJECTS_SCOPE,
+  GLOBAL_PROJECT_ID,
+  type UnifiedSearchResponse,
+} from '../src/shared/types.js'
 import {
   resolveGeminiEmbedEndpoint,
   type FetchLike,
@@ -36,11 +41,13 @@ afterEach(() => {
 
 describe('CJK + Code Tokenizer & FTS5 query safety', () => {
   it('tokenizes Chinese bigrams/unigrams and splits camelCase / snake_case identifiers', () => {
-    const tokens = tokenizeForSearch('数据库读写分离配置 useAuthTokenRefresh max_pool_size')
-    expect(tokens).toContain('数据')
-    expect(tokens).toContain('据库')
-    expect(tokens).toContain('读写')
-    expect(tokens).toContain('分离')
+    const tokens = tokenizeForSearch(
+      '\u6570\u636e\u5e93\u8bfb\u5199\u5206\u79bb\u914d\u7f6e useAuthTokenRefresh max_pool_size',
+    )
+    expect(tokens).toContain('\u6570\u636e')
+    expect(tokens).toContain('\u636e\u5e93')
+    expect(tokens).toContain('\u8bfb\u5199')
+    expect(tokens).toContain('\u5206\u79bb')
     expect(tokens).toContain('useauthtokenrefresh')
     expect(tokens).toContain('auth')
     expect(tokens).toContain('token')
@@ -55,31 +62,33 @@ describe('CJK + Code Tokenizer & FTS5 query safety', () => {
   })
 
   it('filters conversational CJK/English stopwords and retains technical identifiers in long prompts', () => {
-    const terms = extractFtsQueryTerms('看下V2 Cache的来源是什么，准备带数据一起清理了')
+    const terms = extractFtsQueryTerms(
+      '\u770b\u4e0bV2 Cache\u7684\u6765\u6e90\u662f\u4ec0\u4e48\uff0c\u51c6\u5907\u5e26\u6570\u636e\u4e00\u8d77\u6e05\u7406\u4e86',
+    )
     expect(terms).toContain('v2')
     expect(terms).toContain('cache')
-    expect(terms).toContain('来源')
-    expect(terms).toContain('清理')
-    expect(terms).not.toContain('看下')
-    expect(terms).not.toContain('看')
-    expect(terms).not.toContain('下')
-    expect(terms).not.toContain('什么')
-    expect(terms).not.toContain('是什')
-    expect(terms).not.toContain('准备')
+    expect(terms).toContain('\u6765\u6e90')
+    expect(terms).toContain('\u6e05\u7406')
+    expect(terms).not.toContain('\u770b\u4e0b')
+    expect(terms).not.toContain('\u770b')
+    expect(terms).not.toContain('\u4e0b')
+    expect(terms).not.toContain('\u4ec0\u4e48')
+    expect(terms).not.toContain('\u662f\u4ec0')
+    expect(terms).not.toContain('\u51c6\u5907')
 
     // Long Chinese prompt with technical tokens at the tail must not drop Latin identifiers past 24-term cap
     const longTerms = extractFtsQueryTerms(
-      '最近团队一直在整理分布式缓存一致性与跨区域索引同步的架构迁移方案，为了提升整体构建验证效率，需要编写一个适用于taskrunner的自动化配置校验脚本，脚本输入就是导出的指标报表Parquet',
+      '\u6700\u8fd1\u56e2\u961f\u4e00\u76f4\u5728\u6574\u7406\u5206\u5e03\u5f0f\u7f13\u5b58\u4e00\u81f4\u6027\u4e0e\u8de8\u533a\u57df\u7d22\u5f15\u540c\u6b65\u7684\u67b6\u6784\u8fc1\u79fb\u65b9\u6848\uff0c\u4e3a\u4e86\u63d0\u5347\u6574\u4f53\u6784\u5efa\u9a8c\u8bc1\u6548\u7387\uff0c\u9700\u8981\u7f16\u5199\u4e00\u4e2a\u9002\u7528\u4e8etaskrunner\u7684\u81ea\u52a8\u5316\u914d\u7f6e\u6821\u9a8c\u811a\u672c\uff0c\u811a\u672c\u8f93\u5165\u5c31\u662f\u5bfc\u51fa\u7684\u6307\u6807\u62a5\u8868Parquet',
     )
     expect(longTerms.length).toBeLessThanOrEqual(24)
     expect(longTerms).toContain('taskrunner')
     expect(longTerms).toContain('parquet')
-    expect(longTerms).not.toContain('方案')
-    expect(longTerms).not.toContain('需要')
+    expect(longTerms).not.toContain('\u65b9\u6848')
+    expect(longTerms).not.toContain('\u9700\u8981')
 
     // Stopword-only queries fall back cleanly instead of returning empty
-    const fallbackTerms = extractFtsQueryTerms('方案')
-    expect(fallbackTerms).toEqual(['方案'])
+    const fallbackTerms = extractFtsQueryTerms('\u65b9\u6848')
+    expect(fallbackTerms).toEqual(['\u65b9\u6848'])
   })
 
   it('detects secret patterns fail-closed', () => {
@@ -97,7 +106,8 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     const m1 = engine.writeMemory({
       projectId: pid,
       category: 'ARCHITECTURE',
-      content: '订单服务采用数据库读写分离配置，主库负责写入，只读副本承担报表查询。',
+      content:
+        '\u8ba2\u5355\u670d\u52a1\u91c7\u7528\u6570\u636e\u5e93\u8bfb\u5199\u5206\u79bb\u914d\u7f6e\uff0c\u4e3b\u5e93\u8d1f\u8d23\u5199\u5165\uff0c\u53ea\u8bfb\u526f\u672c\u627f\u62c5\u62a5\u8868\u67e5\u8be2\u3002',
       importance: 85,
       sourceHarness: 'dsh',
     }).memory
@@ -116,7 +126,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     }).memory
 
     const zhRes = await engine.search({
-      query: '读写分离',
+      query: '\u8bfb\u5199\u5206\u79bb',
       projectId: pid,
       sources: ['memory'],
     })
@@ -410,9 +420,9 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       const data = body.input.map((text, index) => {
         const lower = text.toLowerCase()
         let vec = makeConeVec(0.74, index + 2)
-        if (lower.includes('secrets vault') || lower.includes('vault service') || lower.includes('密钥管理')) {
+        if (lower.includes('secrets vault') || lower.includes('vault service') || lower.includes('\u5bc6\u94a5\u7ba1\u7406')) {
           vec = makeConeVec(0.74, 1) // Same topic direction (cosine ~1.0 with topic 1, ~0.55 with others)
-        } else if (lower.includes('晚饭吃什么')) {
+        } else if (lower.includes('\u665a\u996d\u5403\u4ec0\u4e48')) {
           vec = makeConeVec(0.74, 14) // Distinct topic direction (~0.55 with all stored items)
         } else {
           const m = /topic-(\d+)/.exec(lower)
@@ -474,7 +484,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     // 1. Completely unrelated query: even though raw cosine is ~0.55 across all episodes,
     //    adaptive calibration suppresses every noise hit well below threshold!
     const unrelRes = await engine.search({
-      query: '今天晚饭吃什么好，推荐两个家常菜',
+      query: '\u4eca\u5929\u665a\u996d\u5403\u4ec0\u4e48\u597d\uff0c\u63a8\u8350\u4e24\u4e2a\u5bb6\u5e38\u83dc',
       projectId: pid,
       sources: ['episode'],
       limit: 3,
@@ -484,7 +494,7 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
 
     // 2. Cross-lingual semantic query with ZERO lexical overlap recalls Secrets Vault episode cleanly!
     const relRes = await engine.search({
-      query: '怎么把凭证放进密钥管理工具里',
+      query: '\u600e\u4e48\u628a\u51ed\u8bc1\u653e\u8fdb\u5bc6\u94a5\u7ba1\u7406\u5de5\u5177\u91cc',
       projectId: pid,
       sources: ['episode'],
       limit: 3,
@@ -933,9 +943,646 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     ).toBe('python burst')
     // Non-home domain paths (e.g., D:\MediaLab\...) are preserved for domain recall
     expect(
-      sanitizeAutoSearchPrompt('Render D:\\MediaLab\\RenderEngine\\output\\scene\\sample.png with Blender'),
-    ).toContain('D:\\MediaLab\\RenderEngine\\output\\scene\\sample.png')
+      sanitizeAutoSearchPrompt('Render D:\\MediaLab\\RenderEngine\\scenes\\project.blend with Blender'),
+    ).toContain('D:\\MediaLab\\RenderEngine\\scenes\\project.blend')
     // Long pasted outputs are capped to <= 500 chars
     expect(sanitizeAutoSearchPrompt(`Inspect error ${'x'.repeat(1200)}`).length).toBeLessThanOrEqual(500)
+  })
+
+  it('rebalances cross-lingual vector fusion above 0.50 without lifting anisotropic noise', async () => {
+    // Construct unit vectors in a realistic narrow cone (unrelated cosine ~0.55):
+    // base = [0.7416, 0, ...], orthogonal topic axes occupy dims 1..15 (weight = 0.6708).
+    // For target query along axis 1 + small orthogonal component on axis 2:
+    //   cos(query, target)   ~ 0.55 + 0.45 * 0.384 = 0.723 (mirrors live Gemini defect)
+    //   cos(query, distractor) ~ 0.55 + 0.45 * 0.17 = 0.626 (weak anisotropic noise)
+    //   cos(query, unrelated)  ~ 0.55
+    const base = Math.sqrt(0.55)
+    const orth = Math.sqrt(1 - 0.55)
+    function makeAxisVec(axis: number): number[] {
+      const vec = new Array<number>(16).fill(0)
+      vec[0] = base
+      vec[1 + (axis % 15)] = orth
+      return vec
+    }
+    function makeBlendedVec(primaryAxis: number, secondaryAxis: number, cosineOnPrimaryOrth: number): number[] {
+      const vec = new Array<number>(16).fill(0)
+      vec[0] = base
+      vec[1 + (primaryAxis % 15)] = orth * cosineOnPrimaryOrth
+      vec[1 + (secondaryAxis % 15)] = orth * Math.sqrt(Math.max(0, 1 - cosineOnPrimaryOrth * cosineOnPrimaryOrth))
+      return vec
+    }
+
+    const queryText = '\u6765\u4e00\u4e2a\u6d4b\u4e0a\u4f20\u4e0b\u8f7d\u901f\u5ea6\u7684\u529f\u80fd\u3002\u7ed9\u4e00\u4e2a\u65b9\u6848'
+    const unrelatedQuery = '\u4eca\u5929\u5929\u6c14\u600e\u4e48\u6837\u9002\u5408\u53bb\u6563\u6b65\u5417'
+
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const data = body.input.map((text, index) => {
+        const lower = text.toLowerCase()
+        let vec = makeAxisVec(index + 3)
+        if (text === queryText) {
+          vec = makeAxisVec(0)
+        } else if (text === unrelatedQuery) {
+          vec = makeAxisVec(14)
+        } else if (lower.includes('bandwidth probe')) {
+          // Exact ~0.723 raw cosine with queryText (0.55 + 0.45 * 0.3844 = 0.723)
+          vec = makeBlendedVec(0, 1, 0.3844)
+        } else if (lower.includes('weak anisotropic distractor')) {
+          // Weak ~0.625 raw cosine with queryText (just above floor -> low calibratedVector)
+          vec = makeBlendedVec(0, 2, 0.167)
+        } else {
+          const m = /filler-item-(\d+)/.exec(lower)
+          if (m) vec = makeAxisVec(3 + (Number(m[1]) % 10))
+        }
+        return { index, embedding: vec }
+      })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data }),
+        text: async () => JSON.stringify({ data }),
+      }
+    }
+
+    const engine = createTestEngine(
+      {
+        embedding: {
+          provider: 'openai-compatible',
+          endpoint: 'https://mock.embed/v1/embeddings',
+          apiKey: 'test-key',
+          model: 'mock-anisotropic-16d',
+          timeoutMs: 3000,
+        },
+      },
+      mockFetch,
+    )
+
+    const pid = 'proj-xlingual'
+    engine.upsertProject(pid, 'XLingual', '/xlingual')
+
+    for (let i = 0; i < 9; i++) {
+      engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: `Unrelated repository note filler-item-${i} describing packaging pipeline.`,
+        importance: 75,
+      })
+    }
+    const targetMem = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Bandwidth probe measures HTTP upload and download throughput across relay nodes.',
+      importance: 80,
+    }).memory
+    const weakDistractor = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Weak anisotropic distractor about unrelated TLS handshake buffering.',
+      importance: 80,
+    }).memory
+
+    const drain = await engine.drainVectorJobs()
+    expect(drain.succeeded).toBe(11)
+
+    // 1. Cross-lingual CJK query against English doc with vec~0.723 & bm25=0 clears 0.50 cleanly
+    const res = await engine.search({
+      query: queryText,
+      projectId: pid,
+      sources: ['memory'],
+      limit: 5,
+    })
+    expect(res.usedVectorSearch).toBe(true)
+    expect(res.hits[0]?.id).toBe(targetMem.id)
+    expect(res.hits[0]!.bm25Score).toBe(0)
+    expect(res.hits[0]!.lexicalScore).toBeLessThan(0.05)
+    expect(res.hits[0]!.vectorScore!).toBeCloseTo(0.723, 2)
+    expect(res.hits[0]!.score).toBeGreaterThanOrEqual(0.55)
+
+    // Weak anisotropic distractor must remain well below 0.50
+    const weakHit = res.hits.find(h => h.id === weakDistractor.id)
+    if (weakHit) {
+      expect(weakHit.score).toBeLessThan(0.40)
+    }
+
+    // 2. Unrelated CJK query must still yield zero noise hits >= 0.42
+    const noiseRes = await engine.search({
+      query: unrelatedQuery,
+      projectId: pid,
+      sources: ['memory'],
+      limit: 5,
+    })
+    expect(noiseRes.hits.every(h => h.score < 0.42)).toBe(true)
+  })
+
+  it('dampens low-IDF platform-token and sparse-Latin collisions so stronger semantic hits rank #1', async () => {
+    const base = Math.sqrt(0.55)
+    const orth = Math.sqrt(1 - 0.55)
+    function makeAxisVec(axis: number): number[] {
+      const vec = new Array<number>(16).fill(0)
+      vec[0] = base
+      vec[1 + (axis % 15)] = orth
+      return vec
+    }
+    function makeBlendedVec(primaryAxis: number, secondaryAxis: number, cosineOnPrimaryOrth: number): number[] {
+      const vec = new Array<number>(16).fill(0)
+      vec[0] = base
+      vec[1 + (primaryAxis % 15)] = orth * cosineOnPrimaryOrth
+      vec[1 + (secondaryAxis % 15)] = orth * Math.sqrt(Math.max(0, 1 - cosineOnPrimaryOrth * cosineOnPrimaryOrth))
+      return vec
+    }
+
+    const mixedQuery = 'Mac->Windows\u80fd\u770b\u5230\u4fe9\u9f20\u6807'
+    const ubiqQuery = 'Windows Mac'
+
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const data = body.input.map((text, index) => {
+        const lower = text.toLowerCase()
+        let vec = makeAxisVec(index + 4)
+        if (text === mixedQuery || text === ubiqQuery) {
+          vec = makeAxisVec(0)
+        } else if (lower.includes('dxgi cursor plane')) {
+          // Stronger semantic hit (~0.715 raw cosine -> cal ~0.65)
+          vec = makeBlendedVec(0, 1, 0.367)
+        } else if (lower.includes('windows-habit mode')) {
+          // Off-topic shortcut collision (~0.660 raw cosine -> weak cal ~0.31)
+          vec = makeBlendedVec(0, 2, 0.244)
+        } else if (lower.includes('zero-vector mac windows')) {
+          // Unrelated vector (~0.55 raw cosine -> cal = 0) despite matching both platform tokens
+          vec = makeAxisVec(12)
+        } else {
+          const m = /platform-filler-(\d+)/.exec(lower)
+          if (m) vec = makeAxisVec(3 + (Number(m[1]) % 9))
+        }
+        return { index, embedding: vec }
+      })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data }),
+        text: async () => JSON.stringify({ data }),
+      }
+    }
+
+    const engine = createTestEngine(
+      {
+        embedding: {
+          provider: 'openai-compatible',
+          endpoint: 'https://mock.embed/v1/embeddings',
+          apiKey: 'test-key',
+          model: 'mock-idf-16d',
+          timeoutMs: 3000,
+        },
+      },
+      mockFetch,
+    )
+
+    const pid = 'proj-idf'
+    engine.upsertProject(pid, 'DesktopBridge', '/desktop-bridge')
+
+    // Seed 8 project docs where 4+ mention Mac & Windows (>30% DF ubiquitous tokens)
+    for (let i = 0; i < 4; i++) {
+      engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: `Platform-filler-${i}: Mac and Windows tray build uses Cargo release profiles.`,
+        importance: 75,
+      })
+    }
+    for (let i = 4; i < 8; i++) {
+      engine.writeMemory({
+        projectId: pid,
+        category: 'ARCHITECTURE',
+        content: `Platform-filler-${i}: Generic audio codec resampling runs at 48kHz.`,
+        importance: 70,
+      })
+    }
+
+    const offTopicShortcut = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'In Windows-habit mode, Left Ctrl maps to Mac Cmd while Mac and Windows keep Right Ctrl.',
+      importance: 80,
+    }).memory
+    const trueCursorHit = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Windows DXGI cursor plane polling avoids duplicate pointer rendering across displays.',
+      importance: 80,
+    }).memory
+    const weakCollision = engine.writeMemory({
+      projectId: pid,
+      category: 'CONFIG_VALUES',
+      content: 'Zero-vector Mac Windows packaging checklist verifies Mac and Windows zip checksums.',
+      importance: 80,
+    }).memory
+
+    const drain = await engine.drainVectorJobs()
+    expect(drain.succeeded).toBe(11)
+
+    // 1. Mixed CJK + <=2 Latin query ("Mac->Windows..."): cursor hit beats off-topic shortcut hit!
+    const mixedRes = await engine.search({
+      query: mixedQuery,
+      projectId: pid,
+      sources: ['memory'],
+      limit: 10,
+    })
+    expect(mixedRes.usedVectorSearch).toBe(true)
+    expect(mixedRes.hits[0]?.id).toBe(trueCursorHit.id)
+    expect(mixedRes.hits[0]!.score).toBeGreaterThanOrEqual(0.50)
+
+    const offTopicHit = mixedRes.hits.find(h => h.id === offTopicShortcut.id)
+    expect(offTopicHit).toBeDefined()
+    expect(offTopicHit!.bm25Score).toBeGreaterThan(mixedRes.hits[0]!.bm25Score)
+    expect(offTopicHit!.score).toBeLessThan(0.50)
+    expect(offTopicHit!.score).toBeLessThan(mixedRes.hits[0]!.score)
+
+    const zeroVecHit = mixedRes.hits.find(h => h.id === weakCollision.id)
+    if (zeroVecHit) {
+      expect(zeroVecHit.score).toBeLessThan(0.30)
+    }
+
+    // 2. Pure-Latin ubiquitous-token query ("Windows Mac", both >30% DF): weak-vector collisions stay < 0.50
+    const ubiqRes = await engine.search({
+      query: ubiqQuery,
+      projectId: pid,
+      sources: ['memory'],
+      limit: 10,
+    })
+    expect(ubiqRes.hits[0]?.id).toBe(trueCursorHit.id)
+    const ubiqWeak = ubiqRes.hits.find(h => h.id === weakCollision.id)
+    if (ubiqWeak) {
+      expect(ubiqWeak.score).toBeLessThan(0.30)
+    }
+  })
+
+  it('suppresses semantic baseline near-duplicates (>= 0.88 cosine in same project + category) using local SQLite embeddings', async () => {
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
+      const data = body.input.map((text, index) => {
+        const lower = text.toLowerCase()
+        let vec = [0, 0, 1, 0]
+        if (lower.includes('canonical release checklist') || lower.includes('release checklist')) {
+          vec = [1, 0, 0, 0]
+        } else if (lower.includes('duplicate release workflow')) {
+          // Cosine with [1, 0, 0, 0] = 0.92 >= 0.88
+          vec = [0.92, Math.sqrt(1 - 0.92 * 0.92), 0, 0]
+        } else if (lower.includes('constraint release rule')) {
+          // High cosine 0.95 but different category (CONSTRAINTS) -> must NOT be suppressed
+          vec = [0.95, 0, Math.sqrt(1 - 0.95 * 0.95), 0]
+        } else if (lower.includes('distinct release notes')) {
+          // Cosine with [1, 0, 0, 0] = 0.70 < 0.88 -> must NOT be suppressed
+          vec = [0.70, 0, 0, Math.sqrt(1 - 0.70 * 0.70)]
+        }
+        return { index, embedding: vec }
+      })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data }),
+        text: async () => JSON.stringify({ data }),
+      }
+    }
+
+    const engine = createTestEngine(
+      {
+        embedding: {
+          provider: 'openai-compatible',
+          endpoint: 'https://mock.embed/v1/embeddings',
+          apiKey: 'test-key',
+          model: 'mock-dedup-4d',
+          timeoutMs: 3000,
+        },
+      },
+      mockFetch,
+    )
+
+    const pid = 'proj-sem-dedup'
+    const sid = 'sess-sem-dedup'
+    engine.upsertProject(pid, 'SemDedup', '/sem-dedup')
+
+    const baselineRule = engine.writeMemory({
+      projectId: pid,
+      category: 'PROJECT_RULES',
+      content: 'Canonical release checklist: run cargo clippy, cargo test, and ASCII scan before tagging.',
+      importance: 90,
+    }).memory
+    const nearDupRule = engine.writeMemory({
+      projectId: pid,
+      category: 'PROJECT_RULES',
+      content: 'Duplicate release workflow: always execute cargo test, clippy, and pure ASCII audit prior to tag.',
+      importance: 85,
+    }).memory
+    const otherCategoryRule = engine.writeMemory({
+      projectId: pid,
+      category: 'CONSTRAINTS',
+      content: 'Constraint release rule: signing certificate must remain local and never committed.',
+      importance: 85,
+    }).memory
+    const distinctRule = engine.writeMemory({
+      projectId: pid,
+      category: 'PROJECT_RULES',
+      content: 'Distinct release notes format groups breaking changes at the top of CHANGELOG.md.',
+      importance: 80,
+    }).memory
+
+    const drain = await engine.drainVectorJobs()
+    expect(drain.succeeded).toBe(4)
+
+    engine.updateSessionState(sid, pid, false, { injectedMemoryIds: [baselineRule.id] })
+
+    // 1. Online vector search with includeVisible=false suppresses both exact baseline ID and >=0.88 semantic duplicate
+    const onlineRes = await engine.search({
+      query: 'release checklist cargo test',
+      projectId: pid,
+      sessionId: sid,
+      sources: ['memory'],
+      includeVisible: false,
+      limit: 10,
+    })
+    expect(onlineRes.hits.some(h => h.id === baselineRule.id)).toBe(false)
+    expect(onlineRes.hits.some(h => h.id === nearDupRule.id)).toBe(false)
+    expect(onlineRes.hits.some(h => h.id === otherCategoryRule.id)).toBe(true)
+    expect(onlineRes.hits.some(h => h.id === distinctRule.id)).toBe(true)
+    expect(onlineRes.suppressedCount).toBe(2)
+
+    // 2. includeVisible=true returns baseline and near-duplicate normally
+    const visibleRes = await engine.search({
+      query: 'release checklist cargo test',
+      projectId: pid,
+      sessionId: sid,
+      sources: ['memory'],
+      includeVisible: true,
+      limit: 10,
+    })
+    expect(visibleRes.hits.some(h => h.id === baselineRule.id)).toBe(true)
+    expect(visibleRes.hits.some(h => h.id === nearDupRule.id)).toBe(true)
+
+    // 3. Offline fallback (provider=off, zero network calls) STILL suppresses near-duplicate from local memory_embeddings
+    await engine.updateSettings({ embedding: { provider: 'off' } })
+    const offlineRes = await engine.search({
+      query: 'release checklist cargo test',
+      projectId: pid,
+      sessionId: sid,
+      sources: ['memory'],
+      includeVisible: false,
+      limit: 10,
+    })
+    expect(offlineRes.usedVectorSearch).toBe(false)
+    expect(offlineRes.hits.some(h => h.id === baselineRule.id)).toBe(false)
+    expect(offlineRes.hits.some(h => h.id === nearDupRule.id)).toBe(false)
+    expect(offlineRes.hits.some(h => h.id === otherCategoryRule.id)).toBe(true)
+    expect(offlineRes.hits.some(h => h.id === distinctRule.id)).toBe(true)
+    expect(offlineRes.suppressedCount).toBe(2)
+  })
+
+  it('applies post-compaction sameSessionBeforeVisiblePenalty and throttles/deduplicates episodes per session', async () => {
+    const engine = createTestEngine()
+    const pid = 'proj-post-compact'
+    const now = Date.now()
+    const visibleSinceMs = now + 60_000
+    engine.upsertProject(pid, 'PostCompact', '/post-compact')
+
+    const priorMem = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Hyperion scheduler ring buffer uses lock-free atomic cursor.',
+      importance: 85,
+      sourceSessionId: 'sess-prior',
+    }).memory
+    const samePreMem = engine.writeMemory({
+      projectId: pid,
+      category: 'ARCHITECTURE',
+      content: 'Hyperion scheduler ring buffer uses lock-free atomic cursor in pre-compaction turn.',
+      importance: 85,
+      sourceSessionId: 'sess-current',
+    }).memory
+
+    const priorEp = engine.recordEpisode({
+      sessionId: 'sess-prior',
+      projectId: pid,
+      startSeq: 1,
+      endSeq: 2,
+      importance: 80,
+      title: 'Hyperion scheduler benchmark analysis',
+      summary: 'Measured Hyperion scheduler ring buffer throughput under load.',
+      createdAt: now,
+    })
+    const samePreEp1 = engine.recordEpisode({
+      sessionId: 'sess-current',
+      projectId: pid,
+      startSeq: 1,
+      endSeq: 2,
+      importance: 80,
+      title: 'Hyperion scheduler lock-free audit',
+      summary: 'Audited Hyperion scheduler ring buffer throughput under load.',
+      createdAt: now,
+    })
+    const samePreEp2 = engine.recordEpisode({
+      sessionId: 'sess-current',
+      projectId: pid,
+      startSeq: 3,
+      endSeq: 4,
+      importance: 78,
+      title: 'Hyperion scheduler memory fence review',
+      summary: 'Reviewed Hyperion scheduler ring buffer memory barriers.',
+      createdAt: now + 1000,
+    })
+    const samePreEp3 = engine.recordEpisode({
+      sessionId: 'sess-current',
+      projectId: pid,
+      startSeq: 5,
+      endSeq: 6,
+      importance: 76,
+      title: 'Hyperion scheduler batch drain tuning',
+      summary: 'Tuned Hyperion scheduler ring buffer batch drain size.',
+      createdAt: now + 2000,
+    })
+    const consecutiveDupTitleEp = engine.recordEpisode({
+      sessionId: 'sess-adjacent',
+      projectId: pid,
+      startSeq: 1,
+      endSeq: 2,
+      importance: 79,
+      title: 'Hyperion scheduler benchmark analysis (part 2)',
+      summary: 'Continued Hyperion scheduler ring buffer throughput benchmark.',
+      createdAt: now + 3000,
+    })
+    const distinctOtherEp = engine.recordEpisode({
+      sessionId: 'sess-other',
+      projectId: pid,
+      startSeq: 1,
+      endSeq: 2,
+      importance: 74,
+      title: 'Hyperion scheduler backpressure alerts',
+      summary: 'Added Hyperion scheduler ring buffer alert thresholds.',
+      createdAt: now + 4000,
+    })
+
+    // 1. Without penalty: pre-compaction same-session items retain full score
+    const unpenalized = await engine.search({
+      query: 'Hyperion scheduler ring buffer',
+      projectId: pid,
+      sessionId: 'sess-current',
+      sessionVisibleSinceMs: visibleSinceMs,
+      includeVisible: false,
+      sources: ['memory', 'episode'],
+      limit: 15,
+    })
+    const unpenMem = unpenalized.hits.find(h => h.source === 'memory' && h.id === samePreMem.id)!
+    const unpenEp = unpenalized.hits.find(h => h.source === 'episode' && h.id === samePreEp1.id)!
+    const priorMemScore = unpenalized.hits.find(h => h.source === 'memory' && h.id === priorMem.id)!.score
+    const priorEpScore = unpenalized.hits.find(h => h.source === 'episode' && h.id === priorEp.id)!.score
+
+    // 2. With sameSessionBeforeVisiblePenalty=0.15: same-session pre-compaction items drop by 0.15 while prior-session stays untouched
+    const penalized = await engine.search({
+      query: 'Hyperion scheduler ring buffer',
+      projectId: pid,
+      sessionId: 'sess-current',
+      sessionVisibleSinceMs: visibleSinceMs,
+      sameSessionBeforeVisiblePenalty: 0.15,
+      includeVisible: false,
+      sources: ['memory', 'episode'],
+      limit: 15,
+    })
+    const penMem = penalized.hits.find(h => h.source === 'memory' && h.id === samePreMem.id)!
+    const penEp = penalized.hits.find(h => h.source === 'episode' && h.id === samePreEp1.id)!
+    const penPriorMem = penalized.hits.find(h => h.source === 'memory' && h.id === priorMem.id)!
+    const penPriorEp = penalized.hits.find(h => h.source === 'episode' && h.id === priorEp.id)!
+    expect(penMem.score).toBeCloseTo(Math.max(0, unpenMem.score - 0.15), 5)
+    expect(penEp.score).toBeCloseTo(Math.max(0, unpenEp.score - 0.15), 5)
+    expect(penPriorMem.score).toBeCloseTo(priorMemScore, 5)
+    expect(penPriorEp.score).toBeCloseTo(priorEpScore, 5)
+
+    // 3. Large penalty clamps cleanly to 0 (never negative)
+    const clamped = await engine.search({
+      query: 'Hyperion scheduler ring buffer',
+      projectId: pid,
+      sessionId: 'sess-current',
+      sessionVisibleSinceMs: visibleSinceMs,
+      sameSessionBeforeVisiblePenalty: 5.0,
+      includeVisible: false,
+      sources: ['memory', 'episode'],
+      limit: 15,
+    })
+    expect(clamped.hits.find(h => h.source === 'memory' && h.id === samePreMem.id)!.score).toBe(0)
+    expect(clamped.hits.find(h => h.source === 'episode' && h.id === samePreEp1.id)!.score).toBe(0)
+
+    // 4. maxEpisodesPerSession=1 caps episodes per session AND deduplicates consecutive near-identical titles before slicing to limit
+    const throttled = await engine.search({
+      query: 'Hyperion scheduler ring buffer',
+      projectId: pid,
+      sessionId: 'sess-current',
+      sessionVisibleSinceMs: visibleSinceMs,
+      maxEpisodesPerSession: 1,
+      includeVisible: false,
+      sources: ['memory', 'episode'],
+      limit: 5,
+    })
+    const currentSessEps = throttled.hits.filter(
+      h => h.source === 'episode' && h.sessionId === 'sess-current',
+    )
+    expect(currentSessEps.length).toBeLessThanOrEqual(1)
+    expect(
+      [samePreEp1.id, samePreEp2.id, samePreEp3.id].filter(id =>
+        throttled.hits.some(h => h.source === 'episode' && h.id === id),
+      ).length,
+    ).toBeLessThanOrEqual(1)
+    // Consecutive near-identical title episode from adjacent session is deduplicated in favor of higher-ranked priorEp
+    expect(throttled.hits.some(h => h.source === 'episode' && h.id === priorEp.id)).toBe(true)
+    expect(throttled.hits.some(h => h.source === 'episode' && h.id === consecutiveDupTitleEp.id)).toBe(false)
+    // Distinct other-session episode still gets a slot after throttling frees up limit capacity
+    expect(throttled.hits.some(h => h.source === 'episode' && h.id === distinctOtherEp.id)).toBe(true)
+  })
+
+  it('enforces minScore floor before limit slicing and forwards new search fields through RPC dispatcher', async () => {
+    const engine = createTestEngine()
+    const pid = 'proj-min-score'
+    const now = Date.now()
+    engine.upsertProject(pid, 'MinScore', '/min-score')
+
+    const strongMem = engine.writeMemory({
+      projectId: pid,
+      category: 'CONFIG_VALUES',
+      content: 'Zephyr telemetry collector listens on port 9411 with gzip batch compression.',
+      importance: 90,
+    }).memory
+    const weakMem = engine.writeMemory({
+      projectId: pid,
+      category: 'CONFIG_VALUES',
+      content: 'Unrelated backup script also mentions gzip once in an archival comment.',
+      importance: 30,
+    }).memory
+
+    // Seed two episodes in the same session to verify RPC forwarding of maxEpisodesPerSession
+    engine.recordEpisode({
+      sessionId: 'sess-rpc',
+      projectId: pid,
+      startSeq: 1,
+      endSeq: 2,
+      importance: 85,
+      title: 'Zephyr telemetry collector setup',
+      summary: 'Configured Zephyr telemetry collector on port 9411 with gzip batching.',
+      createdAt: now,
+    })
+    engine.recordEpisode({
+      sessionId: 'sess-rpc',
+      projectId: pid,
+      startSeq: 3,
+      endSeq: 4,
+      importance: 82,
+      title: 'Zephyr telemetry collector TLS checks',
+      summary: 'Verified Zephyr telemetry collector port 9411 gzip health probe.',
+      createdAt: now + 1000,
+    })
+
+    // 1. Omitting minScore preserves backward-compatible recall (returns both strong and weak matches)
+    const unfiltered = await engine.search({
+      query: 'Zephyr telemetry collector port 9411 gzip',
+      projectId: pid,
+      sources: ['memory'],
+      limit: 10,
+    })
+    expect(unfiltered.hits.some(h => h.id === strongMem.id)).toBe(true)
+    expect(unfiltered.hits.some(h => h.id === weakMem.id)).toBe(true)
+    const strongScore = unfiltered.hits.find(h => h.id === strongMem.id)!.score
+    const weakScore = unfiltered.hits.find(h => h.id === weakMem.id)!.score
+    expect(strongScore).toBeGreaterThan(weakScore + 0.15)
+
+    // 2. Setting minScore filters out tail noise before slicing to limit
+    const cutoff = (strongScore + weakScore) / 2
+    const filtered = await engine.search({
+      query: 'Zephyr telemetry collector port 9411 gzip',
+      projectId: pid,
+      sources: ['memory'],
+      minScore: cutoff,
+      limit: 10,
+    })
+    expect(filtered.hits.map(h => h.id)).toEqual([strongMem.id])
+    expect(filtered.totalCandidates).toBe(1)
+
+    // 3. RPC dispatcher forwards minScore, maxEpisodesPerSession, and sameSessionBeforeVisiblePenalty
+    const ac = new AbortController()
+    const rpcRes = await dispatchMagicMemoryAction(
+      engine,
+      'magic-memory/memories.search',
+      {
+        query: 'Zephyr telemetry collector port 9411 gzip',
+        projectId: pid,
+        sources: ['memory', 'episode'],
+        minScore: cutoff,
+        maxEpisodesPerSession: 1,
+        sameSessionBeforeVisiblePenalty: 0.05,
+        limit: 10,
+      },
+      ac.signal,
+    )
+    expect(rpcRes.ok).toBe(true)
+    if (rpcRes.ok) {
+      const val = rpcRes.value as UnifiedSearchResponse
+      expect(val.hits.every(h => h.score >= cutoff)).toBe(true)
+      expect(val.hits.some(h => h.source === 'memory' && h.id === weakMem.id)).toBe(false)
+      expect(val.hits.filter(h => h.source === 'episode' && h.sessionId === 'sess-rpc')).toHaveLength(1)
+    }
   })
 })

@@ -174,6 +174,19 @@ export async function dispatchMagicMemoryAction(
           ? (body['categories'].filter((c): c is MemoryCategory => typeof c === 'string' && VALID_CATEGORIES.has(c)))
           : undefined
         const limit = typeof body['limit'] === 'number' ? body['limit'] : 25
+        const minScore =
+          typeof body['minScore'] === 'number' && Number.isFinite(body['minScore'])
+            ? body['minScore']
+            : undefined
+        const maxEpisodesPerSession =
+          typeof body['maxEpisodesPerSession'] === 'number' && Number.isFinite(body['maxEpisodesPerSession'])
+            ? body['maxEpisodesPerSession']
+            : undefined
+        const sameSessionBeforeVisiblePenalty =
+          typeof body['sameSessionBeforeVisiblePenalty'] === 'number'
+          && Number.isFinite(body['sameSessionBeforeVisiblePenalty'])
+            ? body['sameSessionBeforeVisiblePenalty']
+            : undefined
         const result = await engine.search(
           {
             query,
@@ -185,6 +198,9 @@ export async function dispatchMagicMemoryAction(
             limit,
             includeVisible: true,
             recordRetrieval: false,
+            ...(minScore !== undefined ? { minScore } : {}),
+            ...(maxEpisodesPerSession !== undefined ? { maxEpisodesPerSession } : {}),
+            ...(sameSessionBeforeVisiblePenalty !== undefined ? { sameSessionBeforeVisiblePenalty } : {}),
           },
           signal,
         )

@@ -220,6 +220,9 @@ export interface UnifiedSearchRequest {
   readonly excludeKeys?: readonly string[]
   readonly sessionVisibleSinceMs?: number
   readonly recordRetrieval?: boolean
+  readonly minScore?: number
+  readonly maxEpisodesPerSession?: number
+  readonly sameSessionBeforeVisiblePenalty?: number
 }
 
 export interface UnifiedSearchHit {
@@ -287,7 +290,7 @@ export interface MergeProjectResult {
   readonly turnsMoved: number
 }
 
-// ── Calm-Memory Turn Queue & WAL Snapshots ───────────────────────────────────
+// -- Calm-Memory Turn Queue & WAL Snapshots -----------------------------------
 
 export type TurnQueueStatus = 'pending' | 'claimed' | 'processed' | 'failed'
 
@@ -362,7 +365,7 @@ export interface SnapshotRestoreResult {
   readonly generation: number
 }
 
-// ── Transcript & Overview ────────────────────────────────────────────────────
+// -- Transcript & Overview ----------------------------------------------------
 
 export interface TranscriptEntry {
   readonly seq: number
