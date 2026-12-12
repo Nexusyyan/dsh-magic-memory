@@ -1,18 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DreamerScheduler } from '../src/background/dreamer.js'
-import { evaluateClaimSafety, isHeadlessDaemonTccProtectedPath } from '../src/background/dreamer-tasks.js'
+import { evaluateClaimSafety, runHousekeep } from '../src/background/dreamer-tasks.js'
 import {
   EXTRACTOR_SYSTEM_PROMPT,
   GLOBAL_EXTRACTOR_SYSTEM_PROMPT,
   SessionExtractor,
+  buildExtractorSystemPrompt,
   isEmptyReceiptEpisode,
   isNoisyExtractedFact,
+  isTrivialTranscriptSlice,
   parseExtractionManifest,
   turnsToTranscriptEntries,
 } from '../src/background/extractor.js'
+import { QUEUE_WORKER_LEASE_KEY, QueueWorker } from '../src/background/queue-worker.js'
 import { DEFAULT_LLM } from '../src/config.js'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
 import {
@@ -36,7 +39,6 @@ import {
   sanitizeAutoSearchPrompt,
   selectBaselineProjectMemories,
 } from '../src/prompt/builder.js'
-import type { FetchLike } from '../src/search/embedding.js'
 import { isMultiRepoContainerDir } from '../src/storage/project-identity.js'
 import { GLOBAL_PROJECT_ID, type MemoryRecord } from '../src/shared/types.js'
 
@@ -208,17 +210,25 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
     expect(parsed).not.toBeNull()
     expect(parsed!.episode?.title).toBe('Migrated auth to JWT & Redis')
     expect(parsed!.facts).toHaveLength(1)
-    expect(parsed!.userObservations).toHaveLength(1)
+    expect(parsed!.userObservations).toEqual([])
 
     expect(parseExtractionManifest('<extract><episode><title>Truncated')).toBeNull()
     expect(parseExtractionManifest('No XML envelope here')).toBeNull()
   })
 
-  it('extracts episodes, facts, and observations with sourceHarness and skips synthetic memory tags', async () => {
+  it('extracts episodes and facts with sourceHarness, honors cfg.llm.timeoutMs, and skips synthetic memory tags', async () => {
     let seenUserPrompt = ''
-    const llm = makeMockAdapter((_sys, user) => {
-      seenUserPrompt = user
-      return `
+    let seenTimeoutMs = 0
+    const llm: AuxiliaryLlmAdapter = {
+      name: 'mock',
+      resolveRoute: async () => ({ provider: 'mock', model: 'mock-aux' }),
+      complete: async params => {
+        seenUserPrompt = params.userPrompt
+        seenTimeoutMs = params.timeoutMs
+        return {
+          ok: true,
+          route: params.route ?? { provider: 'mock', model: 'mock-aux' },
+          text: `
 <extract>
   <episode type="bugfix" importance="80">
     <title>Fixed SQLite busy lock retry</title>
@@ -229,14 +239,17 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
     <fact category="PROJECT_RULES" importance="90">Always configure SQLite with WAL mode and busy_timeout=5000.</fact>
     <fact category="CONSTRAINTS" importance="85">Zero native C++ SQLite addons allowed; rely exclusively on node:sqlite.</fact>
   </facts>
-  <user_observations>
-    <user_observation>User prefers running vitest with --run in CI scripts.</user_observation>
-  </user_observations>
-</extract>`
-    })
+</extract>`,
+        }
+      },
+    }
 
     const engine = new MemoryEngine(
-      { dbPath: ':memory:', extractor: { enabled: true, triggerTokens: 10, cooldownSeconds: 0 } },
+      {
+        dbPath: ':memory:',
+        llm: { timeoutMs: 42_000 },
+        extractor: { enabled: true, triggerTokens: 10, cooldownSeconds: 0 },
+      },
       { llmAdapter: llm, defaultHarness: 'agy' },
     )
     engines.push(engine)
@@ -257,11 +270,17 @@ describe('parseExtractionManifest & SessionExtractor (host-agnostic TranscriptEn
     })
 
     expect(res.status).toBe('extracted')
+    expect(seenTimeoutMs).toBe(42_000)
     expect(seenUserPrompt).not.toContain('MUST NOT BE SENT TO EXTRACTOR')
+    expect(EXTRACTOR_SYSTEM_PROMPT).not.toContain('<user_observations>')
+    expect(GLOBAL_EXTRACTOR_SYSTEM_PROMPT).not.toContain('<user_observations>')
+    expect(buildExtractorSystemPrompt(false)).toBe(EXTRACTOR_SYSTEM_PROMPT)
+    expect(buildExtractorSystemPrompt(true)).toBe(GLOBAL_EXTRACTOR_SYSTEM_PROMPT)
     expect(res.episode?.sourceHarness).toBe('agy')
     expect(res.episode?.status).toBe('active')
     expect(res.factsPromoted).toBe(2)
-    expect(res.observationsRecorded).toBe(1)
+    expect(res.observationsRecorded).toBe(0)
+    expect(engine.listPendingUserObservations()).toHaveLength(0)
 
     const mems = engine.listMemories({ projectId: proj.projectId })
     expect(mems).toHaveLength(2)
@@ -321,56 +340,26 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     ).toBe(true)
   })
 
-  it('executes all 6 Dreamer tasks end-to-end including episode aging (30d cooling, 90d historic) in curate Phase A', async () => {
+  it('executes Route-B Dreamer curate + pure-SQL housekeep, category rotation, incremental skip gate, and retired-task skip', async () => {
     const repoDir = makeTempDir('dmm-dream-repo-')
-    mkdirSync(join(repoDir, 'src'), { recursive: true })
-    writeFileSync(join(repoDir, 'src', 'db.ts'), 'export const DB_MODE = "WAL";\nexport const BUSY_MS = 5000;\n')
+    let llmCalls = 0
+    const curatedCategories: string[] = []
 
     const llm = makeMockAdapter((sys, user) => {
-      if (sys.includes('<map>')) {
-        const items = Array.from(user.matchAll(/<memory id="(\d+)" category="([^"]+)">/g))
-        return `<map>${items
-          .map(m =>
-            m[2] === 'PROJECT_RULES'
-              ? `<item id="${m[1]}" files="" independent="true"/>`
-              : `<item id="${m[1]}" files="src/db.ts" independent="false"/>`,
-          )
-          .join('')}</map>`
+      llmCalls += 1
+      const catMatch = /strictly within category ([A-Z_]+)/.exec(sys)
+      if (catMatch) curatedCategories.push(catMatch[1]!)
+      const ids = Array.from(user.matchAll(/<memory id="(\d+)"/g)).map(m => m[1]!)
+      if (catMatch?.[1] === 'CONFIG_VALUES' && ids.length >= 2) {
+        return `<curate><merge target="${ids[0]}" sources="${ids[1]}">SQLite uses WAL mode with 5000ms busy timeout and 900s JWT token TTL.</merge></curate>`
       }
-      if (sys.includes('<verify>')) {
-        const ids = Array.from(user.matchAll(/<check id="(\d+)"/g)).map(m => m[1]!)
-        return `<verify>${ids.map(id => `<verdict id="${id}" action="verified" consolidation="false">OK</verdict>`).join('')}</verify>`
-      }
-      if (sys.includes('<curate>')) {
-        const ids = Array.from(user.matchAll(/<memory id="(\d+)"/g)).map(m => m[1]!)
-        if (ids.length >= 2) {
-          return `<curate><merge target="${ids[0]}" sources="${ids[1]}">SQLite uses WAL mode with 5000ms busy timeout and 900s JWT token TTL.</merge></curate>`
-        }
-        return '<curate></curate>'
-      }
-      if (sys.includes('<classify>')) {
-        const ids = Array.from(user.matchAll(/<memory id="(\d+)"/g)).map(m => m[1]!)
-        return `<classify>${ids.map(id => `<item id="${id}" importance="82" shareable="true"/>`).join('')}</classify>`
-      }
-      if (sys.includes('<retrospective>')) {
-        return `<retrospective><learning scope="project" category="PROJECT_RULES" importance="84">Always run pnpm run typecheck before committing changes.</learning></retrospective>`
-      }
-      if (sys.includes('<user_profile_review>')) {
-        const obsId = /<obs id="(\d+)"/.exec(user)?.[1] ?? '1'
-        return `<user_profile_review><promote obs_id="${obsId}" importance="88">User prefers concise Chinese responses with clickable file links.</promote></user_profile_review>`
-      }
-      return ''
+      return '<curate></curate>'
     })
 
     const engine = new MemoryEngine(
       {
         dbPath: ':memory:',
-        dreamer: {
-          enabled: true,
-          tickIntervalMinutes: 60,
-          userMemoriesEnabled: true,
-          userPromoteThreshold: 3,
-        },
+        dreamer: { enabled: true, tickIntervalMinutes: 60 },
       },
       { llmAdapter: llm, defaultHarness: 'dsh' },
     )
@@ -379,122 +368,117 @@ describe('Dreamer 6-Task Self-Maintenance, Claim-Safety & Episode Aging (30d/90d
     const dreamer = new DreamerScheduler(engine)
     const proj = engine.upsertProject('proj-dream', 'DreamRepo', repoDir)
 
-    const mArch = engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'ARCHITECTURE',
-      content: 'Database opens in WAL mode with 5000ms busy timeout in src/db.ts.',
-      importance: 90,
-    }).memory
-    const mCfg1 = engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'CONFIG_VALUES',
-      content: 'SQLite uses WAL mode with 5000ms busy timeout.',
-      importance: 75,
-    }).memory
-    const mCfg2 = engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'CONFIG_VALUES',
-      content: 'JWT token TTL is configured to 900 seconds.',
-      importance: 75,
-    }).memory
-    engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'CONFIG_VALUES',
-      content: 'HTTP server listen port defaults to 3000.',
-      importance: 60,
-    })
-    engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'CONFIG_VALUES',
-      content: 'Max JSON payload size is 2MB.',
-      importance: 60,
-    })
-    const mSecret = engine.writeMemory({
-      projectId: proj.projectId,
-      category: 'CONSTRAINTS',
-      content: 'Webhook signing uses secret token sk-live-supersecret9876543210abcdef.',
-      importance: 70,
-    }).memory
+    // Seed 5 CONFIG_VALUES (largest), 4 PROJECT_RULES, and 4 CONSTRAINTS to verify rotation
+    const mCfg1 = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'SQLite uses WAL mode with 5000ms busy timeout.', importance: 75 }).memory
+    const mCfg2 = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'JWT token TTL is configured to 900 seconds.', importance: 75 }).memory
+    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'HTTP server listen port defaults to 3000.', importance: 60 })
+    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Max JSON payload size is 2MB.', importance: 60 })
+    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Loopback RPC port defaults to 19732.', importance: 65 })
+
+    for (let i = 1; i <= 4; i++) {
+      engine.writeMemory({ projectId: proj.projectId, category: 'PROJECT_RULES', content: `Project rule invariant number ${i} for release hygiene.`, importance: 85 })
+      engine.writeMemory({ projectId: proj.projectId, category: 'CONSTRAINTS', content: `Runtime constraint number ${i} on SQLite locking.`, importance: 80 })
+    }
+
+    const now = Date.now()
     const mExpired = engine.writeMemory({
       projectId: proj.projectId,
       category: 'NAMING',
       content: 'Temporary migration branch prefix temp-v1.',
       importance: 40,
-      expiresAt: Date.now() - 10_000,
+      expiresAt: now - 10_000,
     }).memory
 
-    // Seed episodes of varying ages to verify 30d cooling / 90d historic aging & resolved preservation
-    const now = Date.now()
-    const epFresh = engine.recordEpisode({
-      sessionId: 's-ep-1',
-      projectId: proj.projectId,
-      startSeq: 1,
-      endSeq: 2,
-      title: 'Fresh Episode',
-      summary: 'Recent work from 5 days ago',
-      createdAt: now - 5 * 86_400_000,
-    })
-    const epOld35 = engine.recordEpisode({
-      sessionId: 's-ep-2',
-      projectId: proj.projectId,
-      startSeq: 1,
-      endSeq: 2,
-      title: '35-day Episode',
-      summary: 'Work from 35 days ago should cool',
-      createdAt: now - 35 * 86_400_000,
-    })
-    const epOld100 = engine.recordEpisode({
-      sessionId: 's-ep-3',
-      projectId: proj.projectId,
-      startSeq: 1,
-      endSeq: 2,
-      title: '100-day Episode',
-      summary: 'Work from 100 days ago should become historic',
-      createdAt: now - 100 * 86_400_000,
-    })
-    const epResolvedOld = engine.recordEpisode({
-      sessionId: 's-ep-4',
-      projectId: proj.projectId,
-      status: 'resolved',
-      startSeq: 1,
-      endSeq: 2,
-      title: 'Resolved Old Episode',
-      summary: 'Already resolved 120 days ago must stay resolved',
-      createdAt: now - 120 * 86_400_000,
-    })
+    // Seed episodes (fresh, 35d cooling, 100d historic, 120d resolved)
+    const epFresh = engine.recordEpisode({ sessionId: 's-ep-1', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: 'Fresh Episode', summary: 'Recent work', createdAt: now - 5 * 86_400_000 })
+    const epOld35 = engine.recordEpisode({ sessionId: 's-ep-2', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: '35-day Episode', summary: 'Should cool', createdAt: now - 35 * 86_400_000 })
+    const epOld100 = engine.recordEpisode({ sessionId: 's-ep-3', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: '100-day Episode', summary: 'Should become historic', createdAt: now - 100 * 86_400_000 })
+    const epResolvedOld = engine.recordEpisode({ sessionId: 's-ep-4', projectId: proj.projectId, status: 'resolved', startSeq: 1, endSeq: 2, title: 'Resolved Old', summary: 'Stays resolved', createdAt: now - 120 * 86_400_000 })
 
-    engine.recordSessionHighlight('s1', proj.projectId, 1, 'user', 'Remember to always run pnpm run typecheck first!')
-    engine.recordSessionHighlight('s2', proj.projectId, 1, 'user', 'Please do not forget pnpm run typecheck before finishing.')
-    engine.recordSessionHighlight('s3', proj.projectId, 1, 'user', 'Typecheck failed again, please run pnpm run typecheck every time.')
+    // Seed old (>30d) and recent session_highlights + old (>14d) processed/failed turn_queue + expired lease
+    engine.recordSessionHighlight('s-old', proj.projectId, 1, 'user', 'Legacy session highlight older than thirty days.')
+    engine.storage.db.prepare("UPDATE session_highlights SET created_at = ? WHERE session_id = 's-old'").run(now - 45 * 86_400_000)
+    engine.recordSessionHighlight('s-fresh', proj.projectId, 1, 'user', 'Recent session highlight within retention window.')
 
-    engine.recordUserObservation('User prefers concise Chinese responses', 'sess-a')
-    engine.recordUserObservation('User prefers concise Chinese responses', 'sess-b')
-    engine.recordUserObservation('User prefers concise Chinese responses', 'sess-c')
+    const oldTurn = engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 's-old-turn',
+      userPrompt: 'Old failed turn prompt',
+      assistantResponse: 'Old failed turn reply',
+      createdAt: now - 20 * 86_400_000,
+    }).item
+    engine.storage.db.prepare("UPDATE turn_queue SET status = 'failed' WHERE id = ?").run(oldTurn.id)
+    engine.storage.db
+      .prepare("INSERT INTO leases (lease_key, owner_id, owner_pid, expires_at, heartbeat_at) VALUES ('stale:test', 'old-owner', ?, ?, ?)")
+      .run(process.pid, now - 60_000, now - 120_000)
 
-    const runs = await dreamer.runManual(proj.projectId)
-    expect(runs).toHaveLength(6)
-    expect(runs.map(r => `${r.taskName}:${r.status}`)).toEqual([
-      'map-memories:success',
-      'verify:success',
-      'curate:success',
-      'classify-memories:success',
-      'retrospective:success',
-      'review-user-memories:success',
-    ])
+    // 1. Default runManual executes ONLY curate (which bundles pure-SQL housekeep Phase A)
+    const runs1 = await dreamer.runManual(proj.projectId)
+    expect(runs1).toHaveLength(1)
+    expect(runs1[0]?.taskName).toBe('curate')
+    expect(runs1[0]?.status).toBe('success')
+    expect(llmCalls).toBe(1)
+    expect(curatedCategories).toEqual(['CONFIG_VALUES'])
 
-    // Verify episode aging occurred in curate Phase A
+    // Verify housekeep Phase A mutations + FTS consistency
     const epsById = new Map(engine.listEpisodes(proj.projectId, 20).map(e => [e.id, e]))
     expect(epsById.get(epFresh.id)?.status).toBe('active')
     expect(epsById.get(epOld35.id)?.status).toBe('cooling')
     expect(epsById.get(epOld100.id)?.status).toBe('historic')
     expect(epsById.get(epResolvedOld.id)?.status).toBe('resolved')
-
-    expect(engine.getMemory(mArch.id)?.verificationState).toBe('verified')
     expect(engine.getMemory(mCfg2.id)?.status).toBe('superseded')
     expect(engine.getMemory(mCfg2.id)?.supersededById).toBe(mCfg1.id)
     expect(engine.getMemory(mExpired.id)?.status).toBe('archived')
-    expect(engine.getMemory(mSecret.id)?.shareable).toBe(false)
-    expect(engine.listPendingUserObservations()).toHaveLength(0)
+    const remainingHighlights = engine.storage.db.prepare('SELECT session_id FROM session_highlights WHERE project_id = ?').all(proj.projectId) as { session_id: string }[]
+    expect(remainingHighlights.map(r => r.session_id)).toEqual(['s-fresh'])
+    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM turn_queue WHERE id = ?').get(oldTurn.id)).toEqual({ cnt: 0 })
+    expect(engine.storage.db.prepare("SELECT COUNT(*) AS cnt FROM leases WHERE lease_key = 'stale:test'").get()).toEqual({ cnt: 0 })
+    expect(engine.runDoctor().ftsConsistent).toBe(true)
+
+    // 2. Incremental watermark gate: immediate second run with 0 new/updated memories skips with 0 LLM calls
+    const runs2 = await dreamer.runManual(proj.projectId, 'curate')
+    expect(runs2[0]?.status).toBe('skipped')
+    expect(llmCalls).toBe(1)
+
+    // Even if Phase A housekeep expires a memory, Phase B still skips with 0 LLM calls
+    engine.writeMemory({
+      projectId: proj.projectId,
+      category: 'NAMING',
+      content: 'Expired temp marker that must not trigger LLM curation.',
+      importance: 40,
+      expiresAt: now - 5_000,
+    })
+    // Reset project memory_epoch back to run1's epoch via a fresh curate after adding an expired row ->
+    // verify standalone runHousekeep also works deterministically with 0 LLM calls
+    const directLease = engine.leases.acquire(`dream:memory:${proj.projectId}`, 60_000)!
+    const hkDirect = runHousekeep(engine, proj.projectId, directLease, Date.now())
+    directLease.release()
+    expect(hkDirect.ok).toBe(true)
+    if (hkDirect.ok) expect(hkDirect.stats.expiredArchived).toBe(1)
+
+    // 3. Category rotation: new memory unlocks Run 2 and Run 3 -> rotates fairly across all 3 eligible categories without starving or repeating
+    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Another config value added after run 1.', importance: 70 })
+    const runs3 = await dreamer.runManual(proj.projectId, 'curate')
+    expect(runs3[0]?.status).toBe('success')
+    expect(curatedCategories).toHaveLength(2)
+    expect(curatedCategories[0]).toBe('CONFIG_VALUES')
+    expect(['PROJECT_RULES', 'CONSTRAINTS']).toContain(curatedCategories[1])
+
+    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Yet another config value added after run 2.', importance: 70 })
+    const runs4 = await dreamer.runManual(proj.projectId, 'curate')
+    expect(runs4[0]?.status).toBe('success')
+    expect(curatedCategories).toHaveLength(3)
+    expect(new Set(curatedCategories)).toEqual(new Set(['CONFIG_VALUES', 'PROJECT_RULES', 'CONSTRAINTS']))
+    expect(llmCalls).toBe(3)
+
+    // 4. All 5 retired task names gracefully return status: 'skipped' with 0 LLM calls
+    for (const retired of ['map-memories', 'verify', 'classify-memories', 'retrospective', 'review-user-memories'] as const) {
+      const [rec] = await dreamer.runManual(proj.projectId, retired)
+      expect(rec?.status).toBe('skipped')
+      expect(rec?.summary).toContain('retired')
+    }
+    expect(llmCalls).toBe(3)
 
     dreamer.stop()
   })
@@ -667,7 +651,6 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(isMultiRepoContainerDir(container)).toBe(true)
 
     // Deterministic extractor noise filter
-    expect(isNoisyExtractedFact('Snippet does not show catalog delete logic.')).toBe(true)
     expect(isNoisyExtractedFact('Release v0.2.0 CI workflow run ID is 46355025876.')).toBe(true)
     expect(isNoisyExtractedFact('Local app relaunched (PID 27822) after update.')).toBe(true)
     expect(isNoisyExtractedFact('QA output saved under /tmp/demo-hud-qa.a1b2c3.')).toBe(true)
@@ -675,52 +658,66 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(isNoisyExtractedFact('Strict known_hosts verification requires SHA-256 fingerprint prompt.')).toBe(false)
   })
 
-  it('skips workspace file scans for macOS TCC-protected folders in headless launchd daemon mode', async () => {
-    expect(
-      isHeadlessDaemonTccProtectedPath('/Users/alice/Desktop/dev', { MAGIC_MEMORY_HEADLESS_DAEMON: '1' }, 'darwin', '/Users/alice'),
-    ).toBe(true)
-    expect(
-      isHeadlessDaemonTccProtectedPath('/Users/alice/Documents/repo', { MAGIC_MEMORY_HEADLESS_DAEMON: '1' }, 'darwin', '/Users/alice'),
-    ).toBe(true)
-    expect(
-      isHeadlessDaemonTccProtectedPath('/Users/alice/Downloads/tmp', { MAGIC_MEMORY_HEADLESS_DAEMON: '1' }, 'darwin', '/Users/alice'),
-    ).toBe(true)
-    expect(
-      isHeadlessDaemonTccProtectedPath('/Users/alice/code/repo', { MAGIC_MEMORY_HEADLESS_DAEMON: '1' }, 'darwin', '/Users/alice'),
-    ).toBe(false)
-    expect(
-      isHeadlessDaemonTccProtectedPath('/Users/alice/Desktop/dev', {}, 'darwin', '/Users/alice'),
-    ).toBe(false)
+  it('runs canonical QueueWorker with single worker:turn_queue lease, <2 entry guard, debounce, and batch_receipts idempotency', async () => {
+    let llmCalls = 0
+    const llm = makeMockAdapter(() => {
+      llmCalls += 1
+      return [
+        '<extract>',
+        '  <episode type="work" importance="75">',
+        '    <title>Lifted canonical QueueWorker</title>',
+        '    <summary>Moved QueueWorker into core with single lease key.</summary>',
+        '  </episode>',
+        '  <facts>',
+        '    <fact category="ARCHITECTURE" importance="85">QueueWorker coordinates turn draining via canonical lease worker:turn_queue.</fact>',
+        '  </facts>',
+        '</extract>',
+      ].join('\n')
+    })
 
-    if (process.platform === 'darwin') {
-      const prev = process.env['MAGIC_MEMORY_HEADLESS_DAEMON']
-      process.env['MAGIC_MEMORY_HEADLESS_DAEMON'] = '1'
-      try {
-        const engine = new MemoryEngine({ dbPath: ':memory:' })
-        engines.push(engine)
-        const proj = engine.upsertProject('proj-tcc', 'DesktopRepo', join(process.env['HOME'] ?? '/Users/alice', 'Desktop', 'dev'))
-        const m = engine.writeMemory({
-          projectId: proj.projectId,
-          category: 'ARCHITECTURE',
-          content: 'Desktop workspace memory should stay unmapped rather than file_independent in headless launchd.',
-          importance: 80,
-        }).memory
+    const engine = new MemoryEngine({ dbPath: ':memory:' }, { llmAdapter: llm, defaultHarness: 'agy' })
+    engines.push(engine)
+    const proj = engine.upsertProject('proj-qw', 'QueueWorkerRepo', '/qw')
+    const worker = new QueueWorker(engine, { llmAdapter: llm })
 
-        const dreamer = new DreamerScheduler(engine, makeMockAdapter(() => ''))
-        const [mapRun] = await dreamer.runManual(proj.projectId, 'map-memories')
-        expect(mapRun?.status).toBe('skipped')
-        expect(mapRun?.summary).toContain('TCC-protected')
-        expect(engine.getMemory(m.id)?.mappingOrigin).toBe('unmapped')
+    const baseTime = 1_750_000_000_000
+    // 1. Trivial single-entry turn (< 2 entries) is skipped with 0 LLM calls and acknowledged
+    engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 's-trivial',
+      userPrompt: 'Only user text without reply',
+      assistantResponse: '',
+      createdAt: baseTime,
+    })
+    const rTrivial = await worker.drain({ force: true, now: baseTime + 1_000 })
+    expect(rTrivial.batchesProcessed).toBe(1)
+    expect(rTrivial.turnsProcessed).toBe(1)
+    expect(llmCalls).toBe(0)
 
-        engine.updateMemoryMetadata(m.id, { backingFiles: ['README.md'], mappingOrigin: 'dreamer' })
-        const [verifyRun] = await dreamer.runManual(proj.projectId, 'verify')
-        expect(verifyRun?.status).toBe('skipped')
-        expect(verifyRun?.summary).toContain('TCC-protected')
-      } finally {
-        if (prev === undefined) delete process.env['MAGIC_MEMORY_HEADLESS_DAEMON']
-        else process.env['MAGIC_MEMORY_HEADLESS_DAEMON'] = prev
-      }
-    }
+    // 2. Real turn honors single canonical lease key `worker:turn_queue`
+    engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 's-real',
+      userPrompt: 'Refactor queue draining into a single canonical QueueWorker.',
+      assistantResponse: 'Lifted QueueWorker into packages/core with lease worker:turn_queue.',
+      createdAt: baseTime + 2_000,
+    })
+    const externalLease = engine.leases.acquire(QUEUE_WORKER_LEASE_KEY, 60_000)!
+    expect(externalLease).not.toBeNull()
+    const busyRes = await worker.drain({ force: true, now: baseTime + 3_000 })
+    expect(busyRes.skippedReason).toBe('worker_busy')
+    expect(llmCalls).toBe(0)
+    externalLease.release()
+
+    // 3. After releasing canonical lease, drain extracts facts and records batch_receipt
+    const okRes = await worker.drain({ force: true, now: baseTime + 4_000 })
+    expect(okRes.batchesProcessed).toBe(1)
+    expect(okRes.factsPromoted).toBe(1)
+    expect(okRes.observationsRecorded).toBe(0)
+    expect(llmCalls).toBe(1)
+    worker.stop()
   })
 
   it('handles global-only (no-project) baseline, extraction, dreamer runs, and atomic purgeProject', async () => {
@@ -815,7 +812,7 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(extractRes.status).toBe('extracted')
     expect(extractRes.factsPromoted).toBe(0)
     expect(extractRes.factsDeduplicated).toBe(0)
-    expect(extractRes.observationsRecorded).toBe(1)
+    expect(extractRes.observationsRecorded).toBe(0)
     expect(extractRes.episode?.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(capturedPrompts[0]?.systemPrompt).toBe(GLOBAL_EXTRACTOR_SYSTEM_PROMPT)
     expect(capturedPrompts[0]?.userPrompt).toContain('<existing_user_profile>')
@@ -824,13 +821,14 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
       engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'all', status: 'all' }),
     ).toHaveLength(1)
 
-    // Dreamer manual runs on __global__ only execute review-user-memories
+    // Dreamer manual runs on __global__ gracefully return skipped for retired review-user-memories
     const dreamer = new DreamerScheduler(
       engine,
-      makeMockAdapter(() => '<review_user_memories></review_user_memories>'),
+      makeMockAdapter(() => ''),
     )
     const globalRuns = await dreamer.runManual(GLOBAL_PROJECT_ID)
     expect(globalRuns.map(r => r.taskName)).toEqual(['review-user-memories'])
+    expect(globalRuns[0]?.status).toBe('skipped')
     expect(await dreamer.runManual(GLOBAL_PROJECT_ID, 'map-memories')).toEqual([])
 
     // Atomic purgeProject cleans all project rows & FTS tables while keeping __global__ intact
@@ -1103,120 +1101,34 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     expect(sparseSelected.filter(m => m.category === 'PROJECT_RULES')).toHaveLength(11)
   })
 
-  it('prevents Dreamer retrospective and review-user-memories from inserting lexical or semantic near-duplicates', async () => {
-    const mockFetch: FetchLike = async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string[] }
-      const data = body.input.map((text, index) => {
-        const lower = text.toLowerCase()
-        let vec = [0, 0, 1]
-        if (lower.includes('package.json') || lower.includes('cargo.toml') || lower.includes('release')) {
-          vec = [1, 0, 0]
-        } else if (lower.includes('version manifests') || lower.includes('publishing a build')) {
-          vec = [0.98, 0.19, 0]
-        } else if (lower.includes('chinese') || lower.includes('mandarin')) {
-          vec = [0, 1, 0]
-        } else if (lower.includes('typecheck') || lower.includes('tsc')) {
-          vec = [0, 0.2, 0.98]
-        }
-        return { index, embedding: vec }
-      })
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ data }),
-        text: async () => JSON.stringify({ data }),
-      }
-    }
-
-    const llm = makeMockAdapter((sys, user) => {
-      if (sys.includes('<retrospective>')) {
-        return [
-          '<retrospective>',
-          '  <learning scope="project" category="PROJECT_RULES" importance="82">Before tagging a release, always bump Cargo.toml, tauri.conf.json, and package.json together.</learning>',
-          '  <learning scope="project" category="PROJECT_RULES" importance="85">Keep all version manifests synchronized prior to publishing a build.</learning>',
-          '  <learning scope="project" category="PROJECT_RULES" importance="80">Always run pnpm typecheck before committing TypeScript changes.</learning>',
-          '  <learning scope="project" category="PROJECT_RULES" importance="79">Before committing TypeScript changes, always run pnpm typecheck.</learning>',
-          '</retrospective>',
-        ].join('\n')
-      }
-      if (sys.includes('<user_profile_review>')) {
-        const obsId = /<obs id="(\d+)"/.exec(user)?.[1] ?? '1'
-        return `<user_profile_review><promote obs_id="${obsId}" importance="82">Communicate concisely in Mandarin with clickable links.</promote></user_profile_review>`
-      }
-      return ''
-    })
-
-    const engine = new MemoryEngine(
-      {
-        dbPath: ':memory:',
-        embedding: {
-          provider: 'openai-compatible',
-          endpoint: 'https://mock.embed/v1/embeddings',
-          apiKey: 'test-key',
-          model: 'mock-embed-3d',
-          timeoutMs: 3000,
-        },
-        dreamer: {
-          enabled: true,
-          userMemoriesEnabled: true,
-          userPromoteThreshold: 2,
-        },
-      },
-      { llmAdapter: llm, fetchImpl: mockFetch, defaultHarness: 'agy' },
-    )
-    engines.push(engine)
-
-    const pid = 'proj-dream-guard'
-    engine.upsertProject(pid, 'GuardRepo', '/guard')
-
-    const existingRule = engine.writeMemory({
-      projectId: pid,
-      category: 'PROJECT_RULES',
-      content: 'Always bump package.json, tauri.conf.json, and Cargo.toml together before tagging a release.',
-      importance: 80,
-      sourceKind: 'agent',
-    }).memory
-    const existingProfile = engine.writeMemory({
-      projectId: GLOBAL_PROJECT_ID,
-      scope: 'global',
-      category: 'USER_PROFILE',
-      content: 'User prefers concise Chinese responses with clickable file links.',
-      importance: 85,
-      sourceKind: 'user',
-    }).memory
-    await engine.flushPendingEmbeddings()
-
-    engine.recordSessionHighlight('s1', pid, 1, 'user', 'Remember the release version checklist.')
-    engine.recordSessionHighlight('s2', pid, 1, 'user', 'Do not forget to run pnpm typecheck.')
-    engine.recordSessionHighlight('s3', pid, 1, 'user', 'Please sync all release manifests before tagging.')
-
-    engine.recordUserObservation('User wants concise Mandarin replies', 's1')
-    engine.recordUserObservation('User wants concise Mandarin replies', 's2')
-
-    const dreamer = new DreamerScheduler(engine)
-    const [retroRun] = await dreamer.runManual(pid, 'retrospective')
-    expect(retroRun?.status).toBe('success')
-    expect(retroRun?.mutationsApplied).toBe(1)
-    expect(retroRun?.summary).toContain('3 deduplicated')
-
-    const rulesAfter = engine.listMemories({ projectId: pid, category: 'PROJECT_RULES' })
-    expect(rulesAfter).toHaveLength(2)
-    expect(rulesAfter.some(m => m.id === existingRule.id)).toBe(true)
-    expect(rulesAfter.some(m => m.content.includes('pnpm typecheck'))).toBe(true)
-
-    const [profileRun] = await dreamer.runManual(pid, 'review-user-memories')
-    expect(profileRun?.status).toBe('success')
-    expect(profileRun?.mutationsApplied).toBe(0)
-    expect(profileRun?.summary).toContain('1 deduplicated')
-    expect(engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'global' })).toHaveLength(1)
-    expect(engine.listPendingUserObservations()).toHaveLength(0)
-    expect(engine.getMemory(existingProfile.id)?.id).toBe(existingProfile.id)
-    dreamer.stop()
-  })
-
-  it('filters pure status-receipt and empty-confirmation episodes in SessionExtractor while keeping real episodes', async () => {
+  it('skips trivial and empty-receipt slices pre-LLM and keeps post-LLM fallback filter in SessionExtractor', async () => {
     expect(EXTRACTOR_SYSTEM_PROMPT).toContain('Omit <episode>')
-    expect(GLOBAL_EXTRACTOR_SYSTEM_PROMPT).toContain('omit <episode>')
+    expect(GLOBAL_EXTRACTOR_SYSTEM_PROMPT).toContain('Omit <episode>')
+
+    expect(
+      isTrivialTranscriptSlice([
+        { seq: 1, role: 'user', text: 'ok thanks' },
+        { seq: 2, role: 'assistant', text: 'You are welcome!' },
+      ]),
+    ).toBe(true)
+    expect(
+      isTrivialTranscriptSlice([
+        { seq: 1, role: 'user', text: '\u597d\u7684\u8c22\u8c22' },
+        { seq: 2, role: 'assistant', text: '\u4e0d\u5ba2\u6c14' },
+      ]),
+    ).toBe(true)
+    expect(
+      isTrivialTranscriptSlice([
+        { seq: 1, role: 'user', text: 'Are there any unfinished tasks left?' },
+        { seq: 2, role: 'assistant', text: 'No unfinished tasks, everything is complete.' },
+      ]),
+    ).toBe(true)
+    expect(
+      isTrivialTranscriptSlice([
+        { seq: 1, role: 'user', text: 'Fix the SQLite busy lock retry.' },
+        { seq: 2, role: 'assistant', text: 'Implemented WAL mode and 5000ms busy_timeout.' },
+      ]),
+    ).toBe(false)
 
     expect(
       isEmptyReceiptEpisode({
@@ -1264,16 +1176,19 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
       }),
     ).toBe(false)
 
-    const llm = makeMockAdapter(() => [
-      '<extract>',
-      '  <episode type="work" importance="20">',
-      '    <title>Session status receipt</title>',
-      '    <summary>User checked if anything remained; confirmed no unfinished tasks, no new technical decisions.</summary>',
-      '  </episode>',
-      '  <facts></facts>',
-      '  <user_observations></user_observations>',
-      '</extract>',
-    ].join('\n'))
+    let llmCalls = 0
+    const llm = makeMockAdapter(() => {
+      llmCalls += 1
+      return [
+        '<extract>',
+        '  <episode type="work" importance="20">',
+        '    <title>Session status receipt</title>',
+        '    <summary>User checked if anything remained; confirmed no unfinished tasks, no new technical decisions.</summary>',
+        '  </episode>',
+        '  <facts></facts>',
+        '</extract>',
+      ].join('\n')
+    })
 
     const engine = new MemoryEngine(
       { dbPath: ':memory:', extractor: { enabled: true, triggerTokens: 1, cooldownSeconds: 0 } },
@@ -1285,7 +1200,8 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
     engine.upsertProject(pid, 'ReceiptRepo', '/receipt')
     const extractor = new SessionExtractor(engine)
 
-    const res = await extractor.extractTranscript({
+    // 1. Pre-LLM skip avoids burning an LLM call on pure empty-receipt exchange and advances watermark
+    const preSkipped = await extractor.extractTranscript({
       sessionId: 'sess-receipt-1',
       projectId: pid,
       force: true,
@@ -1294,10 +1210,26 @@ describe('Prompt builder pure functions (KV-cache-stable baseline, delta, auto-s
         { seq: 2, role: 'assistant', text: 'No unfinished tasks, everything is complete.' },
       ],
     })
-
-    expect(res.status).toBe('extracted')
-    expect(res.episode).toBeUndefined()
+    expect(preSkipped.status).toBe('skipped')
+    expect(llmCalls).toBe(0)
     expect(engine.listEpisodes(pid)).toHaveLength(0)
     expect(engine.getSessionState('sess-receipt-1')?.lastExtractedSeq).toBe(2)
+
+    // 2. Post-LLM fallback suppresses empty-receipt episode when slice includes tool output
+    const postFiltered = await extractor.extractTranscript({
+      sessionId: 'sess-receipt-2',
+      projectId: pid,
+      force: true,
+      entries: [
+        { seq: 1, role: 'user', text: 'Check git status on the repository.' },
+        { seq: 2, role: 'tool_result', label: 'git', text: 'nothing to commit, working tree clean' },
+        { seq: 3, role: 'assistant', text: 'Working tree is clean, ready for next task.' },
+      ],
+    })
+    expect(postFiltered.status).toBe('extracted')
+    expect(llmCalls).toBe(1)
+    expect(postFiltered.episode).toBeUndefined()
+    expect(engine.listEpisodes(pid)).toHaveLength(0)
+    expect(engine.getSessionState('sess-receipt-2')?.lastExtractedSeq).toBe(3)
   })
 })

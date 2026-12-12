@@ -1,14 +1,13 @@
 /**
- * Host-agnostic auxiliary LLM adapter contract & priority-ordered composite adapter.
- *
- * Allows DSH (`ctx.llm.stream()`) and standalone OpenAI-compatible HTTP endpoints
- * (Gemini API, DeepSeek, OpenAI, Ollama, etc.) to share one extractor & Dreamer core.
+ * Host-agnostic auxiliary LLM adapter contract, shared timeout/TTL helpers,
+ * priority-ordered composite adapter, and centralized SharedLlmMode router.
  */
 
 import type {
   AuxiliaryRoute,
   AvailableModelInfo,
   DreamFailureClass,
+  SharedLlmConfig,
 } from '../shared/types.js'
 
 export interface AuxiliaryLlmResult {
@@ -41,7 +40,6 @@ export interface AuxiliaryCompletionRequest {
   readonly purpose: string
   readonly sessionId?: string
   readonly signal?: AbortSignal
-  readonly jsonSchema?: Record<string, unknown>
 }
 
 export interface AuxiliaryLlmAdapter {
@@ -55,9 +53,72 @@ export interface AuxiliaryLlmAdapter {
   dispose?(): void
 }
 
+export interface TimeoutSignalHandle {
+  readonly signal: AbortSignal
+  isTimedOut(): boolean
+  cleanup(): void
+}
+
+/** Combine an optional caller AbortSignal with a bounded timeout AbortController. */
+export function withTimeoutSignal(
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+  timeoutMessage = `Timed out after ${timeoutMs}ms`,
+): TimeoutSignalHandle {
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    if (parentSignal?.aborted) return
+    timedOut = true
+    controller.abort(new Error(timeoutMessage))
+  }, timeoutMs)
+  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal
+  return { signal, isTimedOut: () => timedOut, cleanup: () => clearTimeout(timer) }
+}
+
+/** Lightweight TTL cache with in-flight promise deduplication. */
+export class TtlCache<K, V> {
+  private readonly entries = new Map<K, { readonly value: V; readonly expiresAt: number }>()
+  private readonly inFlight = new Map<K, Promise<V>>()
+
+  get(key: K): V | undefined {
+    const entry = this.entries.get(key)
+    if (!entry) return undefined
+    if (entry.expiresAt <= Date.now()) {
+      this.entries.delete(key)
+      return undefined
+    }
+    return entry.value
+  }
+
+  set(key: K, value: V, ttlMs: number): void {
+    this.entries.set(key, { value, expiresAt: Date.now() + ttlMs })
+  }
+
+  getOrLoad(key: K, loader: () => Promise<{ readonly value: V; readonly ttlMs: number }>): Promise<V> {
+    const cached = this.get(key)
+    if (cached !== undefined) return Promise.resolve(cached)
+    let pending = this.inFlight.get(key)
+    if (!pending) {
+      pending = loader()
+        .then(({ value, ttlMs }) => {
+          this.set(key, value, ttlMs)
+          return value
+        })
+        .finally(() => this.inFlight.delete(key))
+      this.inFlight.set(key, pending)
+    }
+    return pending
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
 /**
- * Priority-ordered composite LLM adapter (e.g., Host LLM -> HTTP OpenAI-compat -> CLI fallback).
- * Tries each child adapter in order when an earlier adapter has no models or fails on transport.
+ * Priority-ordered composite LLM adapter (e.g., Host LLM -> ACP -> HTTP OpenAI-compat).
+ * Preserves the primary substantive failure class and immediately propagates `aborted`.
  */
 export class CompositeLlmAdapter implements AuxiliaryLlmAdapter {
   readonly name = 'composite'
@@ -69,11 +130,7 @@ export class CompositeLlmAdapter implements AuxiliaryLlmAdapter {
 
   dispose(): void {
     for (const adapter of this.adapters) {
-      try {
-        adapter.dispose?.()
-      } catch {
-        // Ignore individual disposal failures
-      }
+      try { adapter.dispose?.() } catch { /* ignore */ }
     }
   }
 
@@ -83,16 +140,13 @@ export class CompositeLlmAdapter implements AuxiliaryLlmAdapter {
     for (const adapter of this.adapters) {
       if (!adapter.listAvailableModels) continue
       try {
-        const models = await adapter.listAvailableModels()
-        for (const m of models) {
+        for (const m of await adapter.listAvailableModels()) {
           const key = `${m.provider}::${m.id}`
           if (seen.has(key)) continue
           seen.add(key)
           merged.push(m)
         }
-      } catch {
-        // Ignore individual failing adapter model discovery
-      }
+      } catch { /* ignore */ }
     }
     return merged
   }
@@ -105,75 +159,71 @@ export class CompositeLlmAdapter implements AuxiliaryLlmAdapter {
       try {
         const route = await adapter.resolveRoute(override, context)
         if (route) return route
-      } catch {
-        // Fall through to next adapter
-      }
+      } catch { /* fall through */ }
     }
     return null
   }
 
   async complete(params: AuxiliaryCompletionRequest): Promise<AuxiliaryLlmOutcome> {
     if (this.adapters.length === 0) {
-      return {
-        ok: false,
-        failureClass: 'no_models',
-        message: 'No auxiliary LLM adapters configured',
-        route: params.route,
-      }
+      return { ok: false, failureClass: 'no_models', message: 'No auxiliary LLM adapters configured', route: params.route }
     }
 
     let primaryFailure: AuxiliaryLlmFailure | null = null
     let lastFailure: AuxiliaryLlmFailure | null = null
-    let activeParams = params
+    let active = params
 
     for (const adapter of this.adapters) {
-      if (activeParams.signal?.aborted) {
-        return {
-          ok: false,
-          failureClass: 'aborted',
-          message: 'Auxiliary completion cancelled by caller',
-          route: activeParams.route,
-        }
+      if (active.signal?.aborted) {
+        return { ok: false, failureClass: 'aborted', message: 'Auxiliary completion cancelled by caller', route: active.route }
       }
+      const route = active.route ?? (await adapter.resolveRoute(undefined, { sessionId: active.sessionId }))
+      const outcome = await adapter.complete({ ...active, route })
+      if (outcome.ok || outcome.failureClass === 'aborted') return outcome
 
-      const routeForAdapter =
-        activeParams.route ?? (await adapter.resolveRoute(undefined, { sessionId: activeParams.sessionId }))
-
-      // When a caller passed an explicit route that this adapter cannot satisfy (no_models),
-      // let the next adapter resolve or handle it without clobbering a prior substantive failure.
-      const outcome = await adapter.complete({
-        ...activeParams,
-        route: routeForAdapter,
-      })
-      if (outcome.ok) return outcome
-      if (outcome.failureClass === 'aborted') return outcome
-
-      if (outcome.failureClass !== 'no_models' && primaryFailure === null) {
-        primaryFailure = outcome
-      }
+      if (outcome.failureClass !== 'no_models' && primaryFailure === null) primaryFailure = outcome
       lastFailure = outcome
-
-      // Clear an adapter-specific route before trying subsequent fallback adapters so a downstream
-      // adapter can resolve its own default route (or cleanly reject under fail-closed modes).
-      if (activeParams.route) {
-        if (outcome.failureClass !== 'no_models') {
-          activeParams = { ...activeParams, route: null }
-        } else if (primaryFailure !== null) {
-          activeParams = { ...activeParams, route: null }
-        }
+      if (active.route && (outcome.failureClass !== 'no_models' || primaryFailure !== null)) {
+        active = { ...active, route: null }
       }
     }
 
-    return (
-      primaryFailure
-      ?? lastFailure
-      ?? {
-        ok: false,
-        failureClass: 'no_models',
-        message: 'No configured LLM adapter could complete the request',
-        route: params.route,
-      }
-    )
+    return primaryFailure ?? lastFailure ?? {
+      ok: false,
+      failureClass: 'no_models',
+      message: 'No configured LLM adapter could complete the request',
+      route: params.route,
+    }
+  }
+}
+
+/**
+ * Centralized `SharedLlmMode` router across Antigravity ACP and HTTP adapters:
+ * - `agy-acp`: strictly routes to ACP (or HTTP only on explicit `provider='http'`).
+ * - `http-only`: strictly routes to HTTP.
+ * - `host-or-http`: routes to HTTP with ACP fallback (preserving primary failure & abort).
+ */
+export function createModeRoutedLlmAdapter(
+  getConfig: () => Readonly<SharedLlmConfig>,
+  adapters: { readonly acp: AuxiliaryLlmAdapter; readonly http: AuxiliaryLlmAdapter },
+): AuxiliaryLlmAdapter {
+  const selectChain = (explicitProvider?: string): readonly AuxiliaryLlmAdapter[] => {
+    const mode = getConfig().mode
+    const provider = explicitProvider?.trim() ?? ''
+    if (mode === 'http-only') return [adapters.http]
+    if (mode === 'agy-acp') return provider === 'http' ? [adapters.http] : [adapters.acp]
+    return provider === 'agy-acp' ? [adapters.acp] : [adapters.http, adapters.acp]
+  }
+
+  return {
+    name: 'default-composite',
+    listAvailableModels: () => new CompositeLlmAdapter(selectChain()).listAvailableModels(),
+    resolveRoute: (override, ctx) => new CompositeLlmAdapter(selectChain(override?.provider)).resolveRoute(override, ctx),
+    complete: params => new CompositeLlmAdapter(selectChain(params.route?.provider)).complete(params),
+    dispose(): void {
+      adapters.acp.dispose?.()
+      adapters.http.dispose?.()
+    },
   }
 }
 

@@ -800,7 +800,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(drained.batchesProcessed).toBe(1)
     expect(drained.turnsProcessed).toBe(1)
     expect(drained.factsPromoted).toBe(2)
-    expect(drained.observationsRecorded).toBe(1)
+    expect(drained.observationsRecorded).toBe(0)
     expect(httpCalls).toHaveBeenCalledTimes(1)
 
     const processedRow = engine.turnQueue.getRecentTurns(5, 'proj-worker')[0]!

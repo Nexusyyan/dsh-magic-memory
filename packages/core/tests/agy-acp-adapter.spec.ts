@@ -389,4 +389,205 @@ describe('AgyAcpLlmAdapter', () => {
       adapter.dispose?.()
     }
   })
+
+  it('aborts and times out queued callers in withMutex without deadlocking subsequent turns', async () => {
+    let releaseFirstPrompt: (() => void) | null = null
+    let promptCount = 0
+
+    const fake = createFakeAcpSpawner((msg, emit) => {
+      if (msg.method === 'initialize') {
+        emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+      } else if (msg.method === 'session/new') {
+        emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sess-${promptCount + 1}` } })
+      } else if (msg.method === 'session/set_model' || msg.method === 'session/close') {
+        emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else if (msg.method === 'session/prompt') {
+        promptCount += 1
+        const sid = String(msg.params?.['sessionId'] ?? '')
+        const finish = () => {
+          emit({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `OK-${sid}` } } },
+          })
+          emit({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        }
+        if (promptCount === 1) releaseFirstPrompt = finish
+        else finish()
+      }
+    })
+
+    const adapter = new AgyAcpLlmAdapter(() => baseCfg(), {
+      spawnImpl: fake.spawnImpl,
+      resolveBinaryImpl: () => '/usr/local/bin/agy',
+    })
+
+    try {
+      const route = { provider: AGY_ACP_PROVIDER_ID, model: DEFAULT_AGY_ACP_MODEL }
+      const p1 = adapter.complete({ route, systemPrompt: 's', userPrompt: '1', maxTokens: 32, timeoutMs: 5_000, purpose: 'p1' })
+      // Wait until Call #1 holds the mutex inside session/prompt
+      await new Promise(r => setTimeout(r, 30))
+
+      // Call #2 times out waiting on mutex
+      const started2 = Date.now()
+      const res2 = await adapter.complete({ route, systemPrompt: 's', userPrompt: '2', maxTokens: 32, timeoutMs: 90, purpose: 'p2' })
+      expect(Date.now() - started2).toBeLessThan(1_000)
+      expect(res2.ok).toBe(false)
+      if (!res2.ok) expect(res2.failureClass).toBe('provider_timeout')
+
+      // Call #3 is aborted by caller AbortSignal while queued on mutex
+      const ac = new AbortController()
+      setTimeout(() => ac.abort(), 40)
+      const res3 = await adapter.complete({ route, systemPrompt: 's', userPrompt: '3', maxTokens: 32, timeoutMs: 5_000, purpose: 'p3', signal: ac.signal })
+      expect(res3.ok).toBe(false)
+      if (!res3.ok) expect(res3.failureClass).toBe('aborted')
+
+      // Unblock Call #1; Call #4 must then acquire the mutex cleanly (no deadlock)
+      expect(releaseFirstPrompt).not.toBeNull()
+      releaseFirstPrompt!()
+      const res1 = await p1
+      expect(res1.ok).toBe(true)
+
+      const res4 = await adapter.complete({ route, systemPrompt: 's', userPrompt: '4', maxTokens: 32, timeoutMs: 5_000, purpose: 'p4' })
+      expect(res4.ok).toBe(true)
+      if (res4.ok) expect(res4.text).toBe('OK-sess-2')
+    } finally {
+      adapter.dispose()
+    }
+  })
+
+  it('tears down wedged subprocess on RPC timeout, escalates SIGTERM to SIGKILL, and respawns cleanly', async () => {
+    let spawnIndex = 0
+    const signalsSent: string[] = []
+
+    const spawnImpl: AcpSpawnLike = () => {
+      spawnIndex += 1
+      const currentSpawn = spawnIndex
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const stderr = new PassThrough()
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        exitCode: null as number | null,
+        killed: false,
+        kill(sig?: NodeJS.Signals | number) {
+          const label = String(sig ?? 'SIGTERM')
+          signalsSent.push(`${currentSpawn}:${label}`)
+          // First child ignores SIGTERM to prove SIGKILL escalation works
+          if (currentSpawn === 1 && label === 'SIGTERM') return true
+          this.killed = true
+          this.exitCode = 0
+          this.emit('exit', 0, label)
+          return true
+        },
+      })
+
+      let buf = ''
+      stdin.on('data', chunk => {
+        buf += chunk.toString('utf8')
+        let nl = buf.indexOf('\n')
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (line) {
+            const msg = JSON.parse(line) as FakeRpcRecord
+            if (msg.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`)
+            } else if (msg.method === 'session/new') {
+              // First spawn wedges on session/new; second spawn responds normally
+              if (currentSpawn === 2) {
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-recovered' } })}\n`)
+              }
+            } else if (msg.method === 'session/set_model' || msg.method === 'session/close') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`)
+            } else if (msg.method === 'session/prompt') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-recovered', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RECOVERED' } } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          }
+          nl = buf.indexOf('\n')
+        }
+      })
+
+      return child as unknown as ChildProcessWithoutNullStreams
+    }
+
+    const adapter = new AgyAcpLlmAdapter(() => baseCfg(), {
+      spawnImpl,
+      resolveBinaryImpl: () => '/usr/local/bin/agy',
+      killGraceMs: 40,
+    })
+
+    try {
+      const route = { provider: AGY_ACP_PROVIDER_ID, model: DEFAULT_AGY_ACP_MODEL }
+      const timedOutRes = await adapter.complete({
+        route,
+        systemPrompt: 's',
+        userPrompt: 'u',
+        maxTokens: 32,
+        timeoutMs: 90,
+        purpose: 'test-hang',
+      })
+      expect(timedOutRes.ok).toBe(false)
+      if (!timedOutRes.ok) expect(timedOutRes.failureClass).toBe('provider_timeout')
+
+      // Allow grace timer to escalate SIGTERM -> SIGKILL
+      await new Promise(r => setTimeout(r, 80))
+      expect(signalsSent).toContain('1:SIGTERM')
+      expect(signalsSent).toContain('1:SIGKILL')
+
+      // Next request spawns a fresh subprocess and succeeds
+      const recovered = await adapter.complete({
+        route,
+        systemPrompt: 's',
+        userPrompt: 'u',
+        maxTokens: 32,
+        timeoutMs: 5_000,
+        purpose: 'test-recover',
+      })
+      expect(recovered.ok).toBe(true)
+      if (recovered.ok) expect(recovered.text).toBe('RECOVERED')
+      expect(spawnIndex).toBe(2)
+    } finally {
+      adapter.dispose()
+    }
+  })
+
+  it('never falls through into HttpOpenAiLlmAdapter when mode is agy-acp', async () => {
+    let httpCalls = 0
+    const cfg = baseCfg({
+      mode: 'agy-acp',
+      endpoint: 'http://127.0.0.1:9090/v1',
+      model: 'deepseek-v4.1-flash',
+      acpModel: 'gemini-4-hydrogen-low',
+    })
+    const adapter = createDefaultLlmAdapter(() => cfg, {
+      fetchImpl: async () => {
+        httpCalls += 1
+        return { ok: true, status: 200, text: async () => '{}' }
+      },
+      acpOptions: { resolveBinaryImpl: () => null },
+    })
+
+    try {
+      const res = await adapter.complete({
+        route: null,
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxTokens: 32,
+        timeoutMs: 2_000,
+        purpose: 'test-no-fallthrough',
+      })
+      expect(res.ok).toBe(false)
+      expect(httpCalls).toBe(0)
+      if (!res.ok) {
+        expect(res.failureClass).toBe('no_models')
+        expect(res.message).toContain('Antigravity CLI')
+      }
+    } finally {
+      adapter.dispose?.()
+    }
+  })
 })

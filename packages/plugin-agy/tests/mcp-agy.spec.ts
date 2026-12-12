@@ -386,7 +386,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(extSc.batchesProcessed).toBe(1)
     expect(extSc.turnsProcessed).toBe(1)
     expect(extSc.factsPromoted).toBe(1)
-    expect(extSc.observationsRecorded).toBe(1)
+    expect(extSc.observationsRecorded).toBe(0)
 
     // 5. ctx_status with runDoctor
     const statusRes = await client.callTool({

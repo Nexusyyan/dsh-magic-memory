@@ -142,13 +142,13 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     expect(res.episode?.sourceHarness).toBe('dsh')
     expect(res.factsPromoted).toBe(2)
     expect(res.factsDeduplicated).toBe(0)
-    expect(res.observationsRecorded).toBe(1)
+    expect(res.observationsRecorded).toBe(0)
 
     const mems = service.listMemories({ projectId: proj.projectId })
     expect(mems).toHaveLength(2)
     expect(mems.every(m => m.sourceHarness === 'dsh')).toBe(true)
     expect(service.listEpisodes(proj.projectId)).toHaveLength(1)
-    expect(service.listPendingUserObservations()).toHaveLength(1)
+    expect(service.listPendingUserObservations()).toHaveLength(0)
     expect(service.getSessionState('sess-ext-1')?.lastExtractedSeq).toBe(2)
 
     // Compaction rescue over explicit range deduplicates cleanly
@@ -264,7 +264,7 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     const longDetail = 'Detailed Redis cluster failover and latency budget analysis. '.repeat(90)
     const sess2 = createFakeSession('sess-obs-2', cwd2, [
       { role: 'user', text: `Please enforce strict 1500ms timeout on all Redis cluster commands in production. ${longDetail}` },
-      { role: 'assistant', text: `Done — set commandTimeout to 1500ms in the Redis cluster config. ${longDetail}` },
+      { role: 'assistant', text: `Done -- set commandTimeout to 1500ms in the Redis cluster config. ${longDetail}` },
     ])
     ctx.emit('session/event' as never, sess2, {
       type: 'turn/end',
@@ -287,9 +287,12 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     ctx.provide(
       'llm' as never,
       makeMockLlm((sys, user) => {
-        if (sys.includes('<map>')) {
+        if (sys.includes('<curate>')) {
           const ids = Array.from(user.matchAll(/<memory id="(\d+)"/g)).map(m => m[1]!)
-          return `<map>${ids.map(id => `<item id="${id}" files="src/db.ts" independent="false"/>`).join('')}</map>`
+          if (ids.length >= 2) {
+            return `<curate><merge target="${ids[0]}" sources="${ids[1]}">SQLite opens in WAL mode with 5000ms busy timeout in src/db.ts.</merge></curate>`
+          }
+          return '<curate></curate>'
         }
         return ''
       }) as never,
@@ -300,16 +303,40 @@ describe('DSH SessionExtractor, SessionObserver & DreamerScheduler Integration',
     dreamer.start()
 
     const proj = service.upsertProject('proj-dsh-dream', 'DreamRepo', repoDir)
-    const mem = service.writeMemory({
+    const m1 = service.writeMemory({
       projectId: proj.projectId,
       category: 'ARCHITECTURE',
       content: 'Database uses WAL mode in src/db.ts.',
       importance: 90,
     }).memory
+    const m2 = service.writeMemory({
+      projectId: proj.projectId,
+      category: 'ARCHITECTURE',
+      content: 'SQLite busy timeout is 5000ms in src/db.ts.',
+      importance: 85,
+    }).memory
+    service.writeMemory({
+      projectId: proj.projectId,
+      category: 'ARCHITECTURE',
+      content: 'FTS5 unicode61 indexes tokenized memories.',
+      importance: 80,
+    })
+    service.writeMemory({
+      projectId: proj.projectId,
+      category: 'ARCHITECTURE',
+      content: 'Leases coordinate Dreamer across processes.',
+      importance: 75,
+    })
 
-    const runs = await dreamer.runManual(proj.projectId, 'map-memories')
+    const runs = await dreamer.runManual(proj.projectId, 'curate')
     expect(runs).toHaveLength(1)
     expect(runs[0]?.status).toBe('success')
-    expect(service.getMemory(mem.id)?.backingFiles).toEqual(['src/db.ts'])
+    expect(service.getMemory(m2.id)?.status).toBe('superseded')
+    expect(service.getMemory(m2.id)?.supersededById).toBe(m1.id)
+
+    // Retired legacy task name skips gracefully without error
+    const retired = await dreamer.runManual(proj.projectId, 'map-memories')
+    expect(retired).toHaveLength(1)
+    expect(retired[0]?.status).toBe('skipped')
   })
 })
