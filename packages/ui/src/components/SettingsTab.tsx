@@ -322,6 +322,7 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
               <label className="dmm-label" htmlFor="dmm-host-model">{t('settings.hostModelLabel')}</label>
               <select
                 id="dmm-host-model"
+                name="hostModel"
                 className="dmm-select"
                 value={routeSelectValue}
                 onChange={e => {

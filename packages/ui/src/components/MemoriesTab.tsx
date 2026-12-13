@@ -346,7 +346,7 @@ export function MemoriesTab({
               {editor.scope !== 'global' && (
                 <div className="dmm-field">
                   <label className="dmm-label" htmlFor="dmm-category">{t('modal.category')}</label>
-                  <select id="dmm-category" className="dmm-select" value={editor.category} onChange={e => setEditor({ ...editor, category: e.target.value as MemoryCategory })}>
+                  <select id="dmm-category" name="category" className="dmm-select" value={editor.category} onChange={e => setEditor({ ...editor, category: e.target.value as MemoryCategory })}>
                     {PROJECT_MEMORY_CATEGORIES.map(cat => <option key={cat} value={cat}>{getCategoryLabel(t, cat)}</option>)}
                   </select>
                 </div>

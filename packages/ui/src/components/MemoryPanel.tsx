@@ -115,6 +115,7 @@ export function MemoryPanel({
         <div className="dmm-header-controls">
           {projects.length > 0 && (
             <select
+              name="project"
               className="dmm-select dmm-select-compact"
               aria-label={t('header.project')}
               value={activeProjectId}
