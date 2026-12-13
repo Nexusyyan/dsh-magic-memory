@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -54,6 +54,11 @@ function resolveRepoRoot() {
   return existsSync(join(parent, 'pnpm-workspace.yaml')) ? parent : process.cwd()
 }
 
+export function shouldCopyPluginEntry(srcPath) {
+  const name = basename(srcPath)
+  return name !== '.DS_Store' && !name.startsWith('._')
+}
+
 export function installAgyPlugin(options = {}) {
   const dryRun = options.dryRun === true
   const sourcePath = resolve(options.sourceDir?.trim() || join(resolveRepoRoot(), 'packages', 'plugin-agy'))
@@ -81,7 +86,10 @@ export function installAgyPlugin(options = {}) {
     }
     mkdirSync(destinationPath, { recursive: true })
     for (const asset of presentAssets) {
-      cpSync(join(sourcePath, asset), join(destinationPath, asset), { recursive: true })
+      cpSync(join(sourcePath, asset), join(destinationPath, asset), {
+        recursive: true,
+        filter: shouldCopyPluginEntry,
+      })
     }
   }
 

@@ -1144,6 +1144,8 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     writeFileSync(join(fakeAgySrc, 'plugin.json'), '{"name":"magic-memory"}\n', 'utf8')
     writeFileSync(join(fakeAgySrc, 'dist', 'hook-agy.mjs'), '// bundle\n', 'utf8')
     writeFileSync(join(fakeAgySrc, 'rules', 'AGENTS.md'), '# rules\n', 'utf8')
+    writeFileSync(join(fakeAgySrc, 'rules', '._AGENTS.md'), Buffer.from([0x00, 0x05, 0x16, 0x07, 0xff, 0xfe]))
+    writeFileSync(join(fakeAgySrc, 'dist', '.DS_Store'), 'junk\n', 'utf8')
     writeFileSync(join(fakeAgySrc, 'src', 'hook-agy.ts'), '// dev source\n', 'utf8')
     writeFileSync(join(fakeAgySrc, 'tsconfig.json'), '{}\n', 'utf8')
     writeFileSync(join(fakeDshSrc, 'package.json'), '{"name":"dsh-magic-memory"}\n', 'utf8')
@@ -1167,6 +1169,8 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(existsSync(join(fakeAgyDst, 'plugin.json'))).toBe(true)
     expect(existsSync(join(fakeAgyDst, 'dist', 'hook-agy.mjs'))).toBe(true)
     expect(existsSync(join(fakeAgyDst, 'rules', 'AGENTS.md'))).toBe(true)
+    expect(existsSync(join(fakeAgyDst, 'rules', '._AGENTS.md'))).toBe(false)
+    expect(existsSync(join(fakeAgyDst, 'dist', '.DS_Store'))).toBe(false)
     expect(existsSync(join(fakeAgyDst, 'src'))).toBe(false)
     expect(existsSync(join(fakeAgyDst, 'tsconfig.json'))).toBe(false)
 
