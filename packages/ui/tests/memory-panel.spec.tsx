@@ -155,9 +155,22 @@ function createMockBackend() {
       apiKeyEnv: 'OPENAI_API_KEY',
       timeoutMs: 15000,
     },
+    decision: {
+      mode: 'off',
+      endpoint: '',
+      model: 'gemini-decision-2',
+      hasApiKey: false,
+      apiKeyPreview: '',
+      apiKeyEnv: 'GEMINI_API_KEY',
+      timeoutMs: 1500,
+      autoSearchThreshold: 0.65,
+      autoSearchGate: true,
+      backgroundGate: true,
+    },
   }
 
   let savedEmbeddingApiKey = ''
+  let savedDecisionApiKey = ''
   let savedHttpLlmApiKey = ''
   const calls: Array<{ op: string; payload: Record<string, unknown> }> = []
 
@@ -216,6 +229,8 @@ function createMockBackend() {
     resolvedExtractorRoute: { provider: 'deepseek', model: 'deepseek-chat' },
     resolvedDreamerRoute: { provider: 'deepseek', model: 'deepseek-chat' },
     hasEnvEmbeddingKey: false,
+    hasEnvDecisionKey: false,
+    decisionInheritsEmbedding: settings.embedding.provider === 'gemini' && settings.embedding.endpoint.length > 0 && !(settings.decision?.endpoint ?? ''),
     hasEnvLlmKey: false,
     dbPath: '/tmp/.magic-memory/memory.db',
   })
@@ -331,6 +346,9 @@ function createMockBackend() {
         if (patch.embedding?.clearApiKey) savedEmbeddingApiKey = ''
         else if (patch.embedding?.apiKey) savedEmbeddingApiKey = patch.embedding.apiKey
 
+        if (patch.decision?.clearApiKey) savedDecisionApiKey = ''
+        else if (patch.decision?.apiKey) savedDecisionApiKey = patch.decision.apiKey
+
         if (patch.llm?.clearApiKey) savedHttpLlmApiKey = ''
         else if (patch.llm?.apiKey) savedHttpLlmApiKey = patch.llm.apiKey
 
@@ -359,9 +377,35 @@ function createMockBackend() {
             hasApiKey: savedEmbeddingApiKey.length > 0,
             apiKeyPreview: savedEmbeddingApiKey ? maskKey(savedEmbeddingApiKey) : '',
           },
+          decision: {
+            ...settings.decision!,
+            ...(patch.decision?.mode ? { mode: patch.decision.mode } : {}),
+            ...(patch.decision?.endpoint !== undefined ? { endpoint: patch.decision.endpoint } : {}),
+            ...(patch.decision?.model !== undefined ? { model: patch.decision.model } : {}),
+            ...(patch.decision?.apiKeyEnv !== undefined ? { apiKeyEnv: patch.decision.apiKeyEnv } : {}),
+            ...(patch.decision?.timeoutMs !== undefined ? { timeoutMs: patch.decision.timeoutMs } : {}),
+            ...(patch.decision?.autoSearchThreshold !== undefined ? { autoSearchThreshold: patch.decision.autoSearchThreshold } : {}),
+            ...(patch.decision?.autoSearchGate !== undefined ? { autoSearchGate: patch.decision.autoSearchGate } : {}),
+            ...(patch.decision?.backgroundGate !== undefined ? { backgroundGate: patch.decision.backgroundGate } : {}),
+            hasApiKey: savedDecisionApiKey.length > 0,
+            apiKeyPreview: savedDecisionApiKey ? maskKey(savedDecisionApiKey) : '',
+          },
         }
         return { ok: true, value: buildSettingsResponse() }
       }
+      case 'settings.testDecision':
+        return {
+          ok: true,
+          value: {
+            ok: true,
+            latencyMs: 386,
+            endpoint: 'https://gemini-proxy.example.com/v1beta/decisions',
+            model: 'gemini-decision-2',
+            probability: 0.996,
+            inheritedEmbedding: true,
+            message: 'Connected (inherited Gemini route, gemini-decision-2, p=0.996 in 386ms)',
+          },
+        }
       case 'settings.listHttpModels':
         return {
           ok: true,
@@ -588,6 +632,21 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
     expect(savedSettings.embedding.model).toBe('BAAI/bge-m3')
     expect(savedSettings.embedding.hasApiKey).toBe(true)
     expect(savedSettings.embedding.apiKeyPreview).toBe('sk-t\u2022\u2022\u2022\u20229876')
+
+    // Configure Decision 2 card: switch to Shadow, test connectivity, and save
+    expect(screen.getByTestId('magic-memory-decision-settings')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Shadow' }))
+    expect(screen.getByText(/decision-shadow\.jsonl/i)).toBeTruthy()
+    fireEvent.change(screen.getByLabelText(/Relevance Threshold/i), { target: { value: '0.7' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Test Decision' }))
+    await waitFor(() => {
+      expect(screen.getByText(/p=0\.996 in 386ms/i)).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+    await waitFor(() => {
+      expect(backend.getSettings().decision?.mode).toBe('shadow')
+    })
+    expect(backend.getSettings().decision?.autoSearchThreshold).toBe(0.7)
   })
 
   it('syncs initialProjectId changes via useEffect without unmounting or losing active tab state', async () => {

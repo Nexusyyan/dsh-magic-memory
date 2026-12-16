@@ -104,7 +104,7 @@ export function Segmented<T extends string>({
   return (
     <div className="dmm-segmented" role="group" aria-label={ariaLabel}>
       {options.map(opt => (
-        <button key={opt.value} type="button" className="dmm-seg-btn" data-active={value === opt.value} onClick={() => onChange(opt.value)}>
+        <button key={opt.value} type="button" className="dmm-seg-btn" data-active={value === opt.value} aria-pressed={value === opt.value} onClick={() => onChange(opt.value)}>
           {opt.label}
         </button>
       ))}

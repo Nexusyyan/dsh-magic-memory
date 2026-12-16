@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from 'react'
 import type {
   AvailableModelInfo,
+  DecisionMode,
   EmbeddingProviderMode,
   MagicMemorySettingsPatch,
   MagicMemorySettingsPayload,
   SettingsGetResponse,
   SettingsListHttpModelsResponse,
+  SettingsTestDecisionResponse,
   SettingsTestEmbeddingResponse,
   SettingsTestLlmResponse,
   SharedLlmMode,
@@ -47,6 +49,16 @@ interface DraftState {
   embeddingApiKeyInput: string
   embeddingClearApiKey: boolean
   embeddingApiKeyEnv: string
+  decisionMode: DecisionMode
+  decisionEndpoint: string
+  decisionModel: string
+  decisionApiKeyInput: string
+  decisionClearApiKey: boolean
+  decisionApiKeyEnv: string
+  decisionTimeoutMs: string
+  decisionAutoSearchThreshold: string
+  decisionAutoSearchGate: boolean
+  decisionBackgroundGate: boolean
 }
 
 const AUTO_VALUE = '__auto__'
@@ -100,11 +112,37 @@ function buildDraft(s: MagicMemorySettingsPayload, catalog: readonly AvailableMo
     embeddingApiKeyInput: '',
     embeddingClearApiKey: false,
     embeddingApiKeyEnv: s.embedding.apiKeyEnv,
+    decisionMode: s.decision?.mode ?? 'off',
+    decisionEndpoint: s.decision?.endpoint ?? '',
+    decisionModel: s.decision?.model ?? 'gemini-decision-2',
+    decisionApiKeyInput: '',
+    decisionClearApiKey: false,
+    decisionApiKeyEnv: s.decision?.apiKeyEnv ?? 'GEMINI_API_KEY',
+    decisionTimeoutMs: String(s.decision?.timeoutMs ?? 2000),
+    decisionAutoSearchThreshold: String(s.decision?.autoSearchThreshold ?? 0.55),
+    decisionAutoSearchGate: s.decision?.autoSearchGate ?? true,
+    decisionBackgroundGate: s.decision?.backgroundGate ?? true,
   }
 }
 
 const buildSecretPatch = (input: string, clear: boolean) =>
   clear ? { clearApiKey: true } : input.trim().length > 0 ? { apiKey: input.trim() } : {}
+
+const buildDecisionDraft = (d: DraftState): NonNullable<MagicMemorySettingsPatch['decision']> => {
+  const timeoutMs = Number.parseInt(d.decisionTimeoutMs, 10)
+  const autoSearchThreshold = Number.parseFloat(d.decisionAutoSearchThreshold)
+  return {
+    mode: d.decisionMode,
+    endpoint: d.decisionEndpoint.trim(),
+    model: d.decisionModel.trim() || 'gemini-decision-2',
+    apiKeyEnv: d.decisionApiKeyEnv.trim(),
+    ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+    ...(Number.isFinite(autoSearchThreshold) ? { autoSearchThreshold } : {}),
+    autoSearchGate: d.decisionAutoSearchGate,
+    backgroundGate: d.decisionBackgroundGate,
+    ...buildSecretPatch(d.decisionApiKeyInput, d.decisionClearApiKey),
+  }
+}
 
 const buildLlmDraft = (d: DraftState): NonNullable<MagicMemorySettingsPatch['llm']> => ({
   mode: d.llmMode,
@@ -234,6 +272,7 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
         apiKeyEnv: draft.embeddingApiKeyEnv.trim(),
         ...buildSecretPatch(draft.embeddingApiKeyInput, draft.embeddingClearApiKey),
       },
+      decision: buildDecisionDraft(draft),
     }
     applyServerState(await api.updateSettings(patch))
     onNotice(t('settings.savedNotice'))
@@ -275,6 +314,20 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
     })
   }, { fallback: message => ({ ok: false, latencyMs: 0, message }) })
 
+  const decTest = useAsyncAction<[], SettingsTestDecisionResponse>(async () => {
+    if (!draft) throw new Error('Settings not loaded')
+    return api.testDecision({
+      decision: buildDecisionDraft(draft),
+      embedding: {
+        provider: draft.embeddingProvider,
+        endpoint: draft.embeddingEndpoint.trim(),
+        model: draft.embeddingModel.trim(),
+        apiKeyEnv: draft.embeddingApiKeyEnv.trim(),
+        ...buildSecretPatch(draft.embeddingApiKeyInput, draft.embeddingClearApiKey),
+      },
+    })
+  }, { fallback: message => ({ ok: false, latencyMs: 0, message }) })
+
   const reindexAction = useAsyncAction(async () => {
     const res = await api.reindexEmbeddings({ projectId })
     onMutated()
@@ -291,6 +344,14 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
   const routeSelectValue = draft.routeCustomMode ? CUSTOM_VALUE : draft.routeProvider && draft.routeModel ? encodeModelKey(draft.routeProvider, draft.routeModel) : AUTO_VALUE
   const httpModelOptions = catalog.filter(m => m.provider === 'http')
   const acpModelOptions = catalog.filter(m => m.provider === 'agy-acp')
+  const decisionInheritsEmbedding =
+    draft.decisionEndpoint.trim().length === 0
+    && draft.embeddingProvider === 'gemini'
+    && draft.embeddingEndpoint.trim().length > 0
+  const showDecisionSecrets =
+    !decisionInheritsEmbedding
+    || Boolean(serverState.settings.decision?.hasApiKey)
+    || draft.decisionApiKeyInput.length > 0
 
   return (
     <div className="dmm-stack" data-testid="magic-memory-settings">
@@ -478,6 +539,148 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
             </div>
             {embTest.result && <ActionResultBanner ok={embTest.result.ok} message={embTest.result.message} />}
             {reindexAction.result && <ActionResultBanner ok={reindexAction.result.failed === 0} message={reindexAction.result.message} />}
+          </div>
+        )}
+      </section>
+
+      {/* Decision Model */}
+      <section className="dmm-card dmm-settings-card" data-testid="magic-memory-decision-settings">
+        <div className="dmm-settings-head">
+          <div>
+            <h3 className="dmm-section-title">{t('settings.decisionSection')}</h3>
+            <p className="dmm-section-desc">{t('settings.decisionDesc')}</p>
+          </div>
+          <Segmented
+            ariaLabel={t('settings.decisionSection')}
+            value={draft.decisionMode}
+            options={[
+              { value: 'off', label: t('settings.decisionModeOff') },
+              { value: 'shadow', label: t('settings.decisionModeShadow') },
+              { value: 'active', label: t('settings.decisionModeActive') },
+            ]}
+            onChange={decisionMode => { decTest.setResult(null); patchDraft({ decisionMode }) }}
+          />
+        </div>
+
+        {draft.decisionMode !== 'off' && (
+          <div className="dmm-settings-body">
+            {draft.decisionMode === 'shadow' && (
+              <p className="dmm-section-desc" style={{ margin: 0 }}>{t('settings.decisionShadowHint')}</p>
+            )}
+            {decisionInheritsEmbedding && (
+              <div className="dmm-row">
+                <span className="dmm-status-inline">
+                  <CheckMiniIcon size={11} />
+                  <span>{t('settings.decisionInheritingHint', { endpoint: draft.embeddingEndpoint.trim() })}</span>
+                </span>
+              </div>
+            )}
+            <div className="dmm-row">
+              <span className="dmm-label">{t('settings.presets')}:</span>
+              {draft.embeddingProvider === 'gemini' && draft.embeddingEndpoint.trim().length > 0 && (
+                <button
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => patchDraft({ decisionEndpoint: '', decisionModel: 'gemini-decision-2', decisionApiKeyInput: '', decisionClearApiKey: false })}
+                >
+                  {t('settings.decisionPresetInherit')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="dmm-preset-btn"
+                onClick={() => patchDraft({ decisionEndpoint: 'https://generativelanguage.googleapis.com', decisionModel: 'gemini-decision-2', decisionApiKeyEnv: 'GEMINI_API_KEY' })}
+              >
+                {t('settings.decisionPresetGemini')}
+              </button>
+            </div>
+            <div>
+              {([
+                ['decisionAutoSearchGate', 'settings.decisionAutoSearchGateLabel', 'settings.decisionAutoSearchGateHint'],
+                ['decisionBackgroundGate', 'settings.decisionBackgroundGateLabel', 'settings.decisionBackgroundGateHint'],
+              ] as const).map(([field, titleKey, hintKey]) => (
+                <div key={field} className="dmm-settings-row">
+                  <div className="dmm-settings-row-info">
+                    <span className="dmm-settings-row-title">{t(titleKey)}</span>
+                    <span className="dmm-settings-row-hint">{t(hintKey)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={draft[field]}
+                    aria-label={t(titleKey)}
+                    className="dmm-switch"
+                    onClick={() => patchDraft({ [field]: !draft[field] } as Partial<DraftState>)}
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="dmm-field-row">
+              <TextField
+                id="dmm-decision-threshold"
+                label={t('settings.decisionThresholdLabel')}
+                type="number"
+                min={0.05}
+                max={0.99}
+                step={0.05}
+                value={draft.decisionAutoSearchThreshold}
+                onChange={decisionAutoSearchThreshold => patchDraft({ decisionAutoSearchThreshold })}
+              />
+              <TextField
+                id="dmm-decision-timeout"
+                label={t('settings.decisionTimeoutLabel')}
+                type="number"
+                min={300}
+                max={15000}
+                step={100}
+                value={draft.decisionTimeoutMs}
+                onChange={decisionTimeoutMs => patchDraft({ decisionTimeoutMs })}
+              />
+            </div>
+            <div className="dmm-field-row">
+              <TextField
+                id="dmm-decision-endpoint"
+                label={t('settings.decisionEndpointLabel')}
+                type="url"
+                placeholder={
+                  decisionInheritsEmbedding
+                    ? t('settings.decisionEndpointPlaceholderInherit', { endpoint: draft.embeddingEndpoint.trim() })
+                    : t('settings.decisionEndpointPlaceholder')
+                }
+                value={draft.decisionEndpoint}
+                onChange={decisionEndpoint => patchDraft({ decisionEndpoint })}
+              />
+              <TextField
+                id="dmm-decision-model"
+                label={t('settings.decisionModelLabel')}
+                placeholder={t('settings.decisionModelPlaceholder')}
+                value={draft.decisionModel}
+                onChange={decisionModel => patchDraft({ decisionModel })}
+              />
+            </div>
+            {showDecisionSecrets && (
+              <SecretAndEnvFields
+                idPrefix="dmm-decision"
+                apiKeyLabel={t('settings.decisionApiKeyLabel')}
+                envLabel={t('settings.decisionApiKeyEnvLabel')}
+                hasSaved={Boolean(serverState.settings.decision?.hasApiKey)}
+                preview={serverState.settings.decision?.apiKeyPreview ?? ''}
+                hasEnv={Boolean(serverState.hasEnvDecisionKey)}
+                apiKey={draft.decisionApiKeyInput}
+                cleared={draft.decisionClearApiKey}
+                env={draft.decisionApiKeyEnv}
+                t={t}
+                onKey={v => patchDraft({ decisionApiKeyInput: v, decisionClearApiKey: false })}
+                onClear={() => patchDraft({ decisionClearApiKey: true, decisionApiKeyInput: '' })}
+                onEnv={decisionApiKeyEnv => patchDraft({ decisionApiKeyEnv })}
+              />
+            )}
+            <div className="dmm-row">
+              <button type="button" className="dmm-btn dmm-btn-sm" disabled={decTest.busy} onClick={() => void decTest.run()}>
+                {decTest.busy ? t('settings.testing') : t('settings.decisionTest')}
+              </button>
+            </div>
+            {decTest.result && <ActionResultBanner ok={decTest.result.ok} message={decTest.result.message} />}
           </div>
         )}
       </section>

@@ -324,7 +324,8 @@ export const MAGIC_MEMORY_CSS = `
 /* Badges, Eyebrows & Harness Tokens */
 .dmm-cat-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--dmm-fg); }
 .dmm-id-tag { font-family: var(--dmm-mono); font-size: 11px; color: var(--dmm-fg-muted); }
-.dmm-status-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 500; color: var(--dmm-ok); }
+.dmm-status-inline { display: inline-flex; align-items: flex-start; gap: 5px; font-size: 11.5px; font-weight: 500; line-height: 1.45; color: var(--dmm-ok); }
+.dmm-status-inline svg { flex-shrink: 0; margin-top: 2.5px; }
 .dmm-card-actions { display: inline-flex; align-items: center; gap: 2px; opacity: 0.78; transition: opacity 120ms ease; flex-wrap: wrap; }
 .dmm-card:hover .dmm-card-actions, .dmm-card:focus-within .dmm-card-actions { opacity: 1; }
 
@@ -433,7 +434,7 @@ export const MAGIC_MEMORY_CSS = `
 }
 
 /* Settings */
-.dmm-settings-card { padding: 0; gap: 0; border-radius: 12px; }
+.dmm-settings-card { padding: 0; gap: 0; border-radius: 12px; scroll-margin-top: 12px; }
 .dmm-settings-head {
   padding: 14px 16px 12px; border-radius: 11px 11px 0 0; border-bottom: 1px solid var(--dmm-border-subtle);
   background: var(--dmm-surface); display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -473,7 +474,7 @@ export const MAGIC_MEMORY_CSS = `
 .dmm-test-result { font-size: 12px; padding: 8px 11px; border-radius: 8px; display: flex; align-items: center; gap: 8px; line-height: 1.45; word-break: break-word; }
 
 .dmm-save-bar {
-  margin-top: 4px; padding: 11px 14px; border-radius: 11px; border: 1px solid var(--dmm-border); background: var(--dmm-surface);
+  margin-top: 12px; padding: 11px 14px; border-radius: 11px; border: 1px solid var(--dmm-border); background: var(--dmm-surface);
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
 .dmm-save-bar[data-dirty="true"] {

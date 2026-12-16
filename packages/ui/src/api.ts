@@ -22,6 +22,7 @@ import type {
   SettingsGetResponse,
   SettingsListHttpModelsResponse,
   SettingsReindexEmbeddingsResponse,
+  SettingsTestDecisionResponse,
   SettingsTestEmbeddingResponse,
   SettingsTestLlmResponse,
   SnapshotInfo,
@@ -285,6 +286,16 @@ export class MagicMemoryApi {
 
   testEmbedding(params: NonNullable<MagicMemorySettingsPatch['embedding']>, signal?: AbortSignal) {
     return this.invoke<SettingsTestEmbeddingResponse>('settings.testEmbedding', { embedding: params }, signal)
+  }
+
+  testDecision(
+    params: {
+      decision: NonNullable<MagicMemorySettingsPatch['decision']>
+      embedding?: MagicMemorySettingsPatch['embedding']
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<SettingsTestDecisionResponse>('settings.testDecision', params, signal)
   }
 
   reindexEmbeddings(params: { projectId?: string }, signal?: AbortSignal) {
