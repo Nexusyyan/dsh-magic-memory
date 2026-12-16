@@ -8,6 +8,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import {
   DEFAULT_AUTO_SEARCH,
+  DEFAULT_DECISION,
   DEFAULT_DREAMER,
   DEFAULT_EMBEDDING,
   DEFAULT_EXTRACTOR,
@@ -98,6 +99,21 @@ export const Config = z.object({
     .default(DEFAULT_EMBEDDING)
     .volatile()
     .description('Optional OpenAI-compatible or Gemini remote embedding provider for hybrid reranking.'),
+  decision: z
+    .object({
+      mode: z.union(['off', 'shadow', 'active'] as const).default(DEFAULT_DECISION.mode),
+      endpoint: z.string().default(DEFAULT_DECISION.endpoint),
+      model: z.string().default(DEFAULT_DECISION.model),
+      apiKey: z.string().role('secret').default(''),
+      apiKeyEnv: z.string().default(DEFAULT_DECISION.apiKeyEnv),
+      timeoutMs: z.number().step(100).min(300).max(15_000).default(DEFAULT_DECISION.timeoutMs),
+      autoSearchThreshold: z.number().step(0.05).min(0.05).max(0.99).default(DEFAULT_DECISION.autoSearchThreshold),
+      autoSearchGate: z.boolean().default(DEFAULT_DECISION.autoSearchGate),
+      backgroundGate: z.boolean().default(DEFAULT_DECISION.backgroundGate),
+    })
+    .default(DEFAULT_DECISION)
+    .volatile()
+    .description('Optional Gemini Decision 2 semantic gate for Auto-Search reranking and background extraction/curation.'),
   llm: z
     .object({
       mode: z

@@ -68,7 +68,7 @@ export function resolveDshDbPath(configuredDbPath?: string, env: NodeJS.ProcessE
 }
 
 const ENGINE_SUBSERVICES = [
-  'storage', 'leases', 'embeddings', 'searchEngine', 'projectResolver',
+  'storage', 'leases', 'embeddings', 'decisions', 'searchEngine', 'projectResolver',
   'turnQueue', 'snapshots', 'store', 'settings', 'maintenance', 'defaultHarness',
 ] as const
 
