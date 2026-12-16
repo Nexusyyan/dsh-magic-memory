@@ -313,6 +313,34 @@ function createMockBackend() {
         queueStats = { ...queueStats, pending: queueStats.pending + requeued, failed: 0 }
         return { ok: true, value: { requeued } }
       }
+      case 'decision.stats':
+        return {
+          ok: true,
+          value: {
+            mode: settings.decision?.mode ?? 'off',
+            windowHours: Number(payload['windowHours'] ?? 24),
+            logPath: '/tmp/.magic-memory/logs/decision-events.jsonl',
+            totalCalls: settings.decision?.mode === 'off' ? 0 : 12,
+            okCalls: settings.decision?.mode === 'off' ? 0 : 11,
+            failedCalls: settings.decision?.mode === 'off' ? 0 : 1,
+            fallbackCalls: settings.decision?.mode === 'off' ? 0 : 1,
+            avgLatencyMs: settings.decision?.mode === 'off' ? 0 : 520,
+            p95LatencyMs: settings.decision?.mode === 'off' ? 0 : 1100,
+            totalInputTokens: settings.decision?.mode === 'off' ? 0 : 18400,
+            autoSearchCalls: settings.decision?.mode === 'off' ? 0 : 8,
+            autoSearchSuppressedHints: settings.decision?.mode === 'off' ? 0 : 4,
+            autoSearchPromotedHints: settings.decision?.mode === 'off' ? 0 : 2,
+            autoSearchEmptyAfterGate: settings.decision?.mode === 'off' ? 0 : 1,
+            extractPreCalls: settings.decision?.mode === 'off' ? 0 : 2,
+            extractPreSkipped: settings.decision?.mode === 'off' ? 0 : 2,
+            extractPostCalls: settings.decision?.mode === 'off' ? 0 : 1,
+            extractPostDropped: settings.decision?.mode === 'off' ? 0 : 3,
+            extractPostDeduplicated: settings.decision?.mode === 'off' ? 0 : 1,
+            dreamPreCalls: settings.decision?.mode === 'off' ? 0 : 1,
+            dreamPreSkipped: settings.decision?.mode === 'off' ? 0 : 1,
+            recentEvents: [],
+          },
+        }
       case 'snapshots.list':
         return { ok: true, value: { snapshots: [...snapshots] } }
       case 'snapshots.create': {
@@ -494,6 +522,9 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
     })
     expect(screen.getByText(/KV Cache 90% defer/i)).toBeTruthy()
 
+    // Decision 2 Telemetry card stays hidden when mode='off' and 0 events
+    expect(screen.queryByTestId('magic-memory-decision-stats-card')).toBeNull()
+
     // Requeue failed turns
     fireEvent.click(screen.getByRole('button', { name: 'Requeue Failed' }))
     await waitFor(() => {
@@ -636,7 +667,7 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
     // Configure Decision 2 card: switch to Shadow, test connectivity, and save
     expect(screen.getByTestId('magic-memory-decision-settings')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Shadow' }))
-    expect(screen.getByText(/decision-shadow\.jsonl/i)).toBeTruthy()
+    expect(screen.getByText(/decision-events\.jsonl/i)).toBeTruthy()
     fireEvent.change(screen.getByLabelText(/Relevance Threshold/i), { target: { value: '0.7' } })
     fireEvent.click(screen.getByRole('button', { name: 'Test Decision' }))
     await waitFor(() => {
@@ -647,6 +678,16 @@ describe('@magic-memory/ui - MemoryPanel 4-Tab Flow, Transports & Multi-Host The
       expect(backend.getSettings().decision?.mode).toBe('shadow')
     })
     expect(backend.getSettings().decision?.autoSearchThreshold).toBe(0.7)
+
+    // Switch back to Ops tab: Decision 2 Telemetry card is now visible with 24h counters
+    fireEvent.click(screen.getByRole('tab', { name: /Ops/i }))
+    await waitFor(() => {
+      expect(screen.getByTestId('magic-memory-decision-stats-card')).toBeTruthy()
+    })
+    expect(screen.getByText('12 / 92%')).toBeTruthy()
+    expect(screen.getByText('4 / 2')).toBeTruthy()
+    expect(screen.getByText('520ms / 1.1s')).toBeTruthy()
+    expect(screen.getByText(/18\.4k input tokens/i)).toBeTruthy()
   })
 
   it('syncs initialProjectId changes via useEffect without unmounting or losing active tab state', async () => {

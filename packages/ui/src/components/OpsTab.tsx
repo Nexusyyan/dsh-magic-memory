@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react'
 import {
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
+  type DecisionTelemetrySummary,
   type DoctorCheckResult,
   type DreamTaskName,
   type MagicMemoryOverview,
@@ -40,6 +41,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+function formatLatencyMs(ms: number): string {
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function formatCompactCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
+  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`
+  return value.toLocaleString()
+}
+
 async function copyTextWithFallback(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try { await navigator.clipboard.writeText(text); return true } catch { /* fallback below */ }
@@ -64,6 +76,7 @@ export function OpsTab({
 }: OpsTabProps): React.ReactElement {
   const [runningTask, setRunningTask] = useState<string | null>(null)
   const [queueStats, setQueueStats] = useState<TurnQueueStats | null>(overview.queueStats ?? null)
+  const [decisionStats, setDecisionStats] = useState<DecisionTelemetrySummary | null>(null)
   const [snapshots, setSnapshots] = useState<SnapshotInfo[]>([])
   const [confirmRestoreFilename, setConfirmRestoreFilename] = useState<string | null>(null)
   const [doctor, setDoctor] = useState<DoctorCheckResult | null>(null)
@@ -71,11 +84,16 @@ export function OpsTab({
   const [copied, setCopied] = useState(false)
 
   const loadAux = useCallback((signal?: AbortSignal) => {
-    Promise.allSettled([api.getQueueStatus({ limit: 10 }, signal), api.listSnapshots(signal)]).then(([qRes, sRes]) => {
+    Promise.allSettled([
+      api.getQueueStatus({ limit: 10 }, signal),
+      api.listSnapshots(signal),
+      api.getDecisionStats({ windowHours: 24 }, signal),
+    ]).then(([qRes, sRes, dRes]) => {
       if (signal?.aborted) return
       if (qRes.status === 'fulfilled') setQueueStats(qRes.value.stats)
       else if (overview.queueStats) setQueueStats(overview.queueStats)
       if (sRes.status === 'fulfilled') setSnapshots(sRes.value.snapshots)
+      if (dRes.status === 'fulfilled') setDecisionStats(dRes.value)
     })
   }, [api, overview.queueStats])
 
@@ -156,6 +174,7 @@ export function OpsTab({
   }
 
   const effectiveQueue = queueStats ?? overview.queueStats ?? EMPTY_QUEUE
+  const showDecisionTelemetry = Boolean(decisionStats && (decisionStats.mode !== 'off' || decisionStats.totalCalls > 0))
   const sess = overview.session
   const deferRatio = sess && sess.totalSteps > 0 ? Math.round((sess.deferSteps / sess.totalSteps) * 100) : 100
   const memTotal = projectId === GLOBAL_PROJECT_ID ? overview.globalProfileCount : overview.activeMemoryCount
@@ -257,6 +276,70 @@ export function OpsTab({
           </div>
         ))}
       </div>
+
+      {/* Decision 2 Telemetry (24h) */}
+      {showDecisionTelemetry && decisionStats && (
+        <>
+          <div className="dmm-section-head">
+            <div className="dmm-row">
+              <h3 className="dmm-section-title">{t('ops.decisionTitle')}</h3>
+              <span
+                className={
+                  decisionStats.mode === 'active'
+                    ? 'dmm-badge dmm-badge-ok'
+                    : decisionStats.mode === 'shadow'
+                      ? 'dmm-badge dmm-badge-accent'
+                      : 'dmm-badge'
+                }
+              >
+                {t(`ops.decisionMode.${decisionStats.mode}` as MagicMemoryLocaleKey)}
+              </span>
+            </div>
+            {decisionStats.totalCalls > 0 && (
+              <span className="dmm-meta">
+                {t('ops.decisionMeta', {
+                  tokens: formatCompactCount(decisionStats.totalInputTokens),
+                  fallbacks: decisionStats.fallbackCalls,
+                  drops: decisionStats.extractPostDropped,
+                })}
+              </span>
+            )}
+          </div>
+
+          {decisionStats.totalCalls === 0 ? (
+            <div className="dmm-card dmm-card-muted" data-testid="magic-memory-decision-stats-card">
+              <div className="dmm-meta">{t('ops.decisionEmpty')}</div>
+            </div>
+          ) : (
+            <div className="dmm-stat-grid" data-testid="magic-memory-decision-stats-card">
+              <div className="dmm-stat-card">
+                <div className="dmm-stat-label">{t('ops.decisionCalls')}</div>
+                <div className="dmm-stat-value">
+                  {decisionStats.totalCalls} / {Math.round((decisionStats.okCalls / decisionStats.totalCalls) * 100)}%
+                </div>
+              </div>
+              <div className="dmm-stat-card">
+                <div className="dmm-stat-label">{t('ops.decisionHints')}</div>
+                <div className="dmm-stat-value">
+                  {decisionStats.autoSearchSuppressedHints} / {decisionStats.autoSearchPromotedHints}
+                </div>
+              </div>
+              <div className="dmm-stat-card">
+                <div className="dmm-stat-label">{t('ops.decisionBgSkips')}</div>
+                <div className="dmm-stat-value">
+                  {decisionStats.extractPreSkipped + decisionStats.dreamPreSkipped}
+                </div>
+              </div>
+              <div className="dmm-stat-card">
+                <div className="dmm-stat-label">{t('ops.decisionLatency')}</div>
+                <div className="dmm-stat-value">
+                  {formatLatencyMs(decisionStats.avgLatencyMs)} / {formatLatencyMs(decisionStats.p95LatencyMs)}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
 
       {/* WAL Snapshots */}
       <div className="dmm-section-head">

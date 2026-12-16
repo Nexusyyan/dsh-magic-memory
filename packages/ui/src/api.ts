@@ -5,6 +5,7 @@
  */
 
 import type {
+  DecisionTelemetrySummary,
   DoctorCheckResult,
   DreamRunRecord,
   DreamTaskName,
@@ -266,6 +267,10 @@ export class MagicMemoryApi {
 
   requeueFailedTurns(signal?: AbortSignal) {
     return this.invoke<{ requeued: number }>('queue.requeue', {}, signal)
+  }
+
+  getDecisionStats(params: { windowHours?: number } = {}, signal?: AbortSignal) {
+    return this.invoke<DecisionTelemetrySummary>('decision.stats', params, signal)
   }
 
   getSettings(signal?: AbortSignal) {

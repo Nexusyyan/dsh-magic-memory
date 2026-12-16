@@ -119,7 +119,7 @@ function buildDraft(s: MagicMemorySettingsPayload, catalog: readonly AvailableMo
     decisionClearApiKey: false,
     decisionApiKeyEnv: s.decision?.apiKeyEnv ?? 'GEMINI_API_KEY',
     decisionTimeoutMs: String(s.decision?.timeoutMs ?? 2000),
-    decisionAutoSearchThreshold: String(s.decision?.autoSearchThreshold ?? 0.55),
+    decisionAutoSearchThreshold: String(s.decision?.autoSearchThreshold ?? 0.5),
     decisionAutoSearchGate: s.decision?.autoSearchGate ?? true,
     decisionBackgroundGate: s.decision?.backgroundGate ?? true,
   }
