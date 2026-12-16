@@ -209,7 +209,7 @@ function applySameSessionPenalty(score: number, req: UnifiedSearchRequest, hitSe
   return score
 }
 
-function applyEpisodeSessionThrottle(rankedHits: readonly UnifiedSearchHit[], maxEpisodesPerSession: number): UnifiedSearchHit[] {
+export function applyEpisodeSessionThrottle(rankedHits: readonly UnifiedSearchHit[], maxEpisodesPerSession: number): UnifiedSearchHit[] {
   const maxPerSession = Math.floor(maxEpisodesPerSession)
   if (!Number.isFinite(maxPerSession) || maxPerSession <= 0) return [...rankedHits]
   const out: UnifiedSearchHit[] = []

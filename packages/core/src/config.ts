@@ -10,6 +10,8 @@ import { dirname, join, resolve } from 'node:path'
 import type {
   AutoSearchConfig,
   CoreRuntimeSettings,
+  DecisionConfig,
+  DecisionMode,
   DreamTaskName,
   DreamerConfig,
   EmbeddingConfig,
@@ -22,6 +24,8 @@ import type {
 
 export type {
   AutoSearchConfig,
+  DecisionConfig,
+  DecisionMode,
   DreamerConfig,
   EmbeddingConfig,
   EmbeddingProviderMode,
@@ -33,6 +37,10 @@ export type {
 
 export function isEmbeddingProviderMode(value: unknown): value is EmbeddingProviderMode {
   return value === 'off' || value === 'openai-compatible' || value === 'gemini'
+}
+
+export function isDecisionMode(value: unknown): value is DecisionMode {
+  return value === 'off' || value === 'shadow' || value === 'active'
 }
 
 export function isSubagentMemoryMode(value: unknown): value is SubagentMemoryMode {
@@ -63,6 +71,7 @@ export interface MagicMemoryConfigInput {
   userProfileBudgetTokens?: number
   autoSearch?: Partial<AutoSearchConfig>
   embedding?: Partial<EmbeddingConfig>
+  decision?: Partial<DecisionConfig>
   llm?: Partial<SharedLlmConfig>
   extractor?: Partial<ExtractorConfig>
   dreamer?: Partial<DreamerConfig>
@@ -71,6 +80,7 @@ export interface MagicMemoryConfigInput {
 export interface ResolvedConfig extends CoreRuntimeSettings {
   readonly dbPath: string
   readonly embedding: Readonly<EmbeddingConfig>
+  readonly decision: Readonly<DecisionConfig>
   readonly llm: Readonly<SharedLlmConfig>
 }
 
@@ -88,6 +98,18 @@ export const DEFAULT_EMBEDDING: Readonly<EmbeddingConfig> = {
   apiKey: '',
   apiKeyEnv: 'OPENAI_API_KEY',
   timeoutMs: 15_000,
+}
+
+export const DEFAULT_DECISION: Readonly<DecisionConfig> = {
+  mode: 'off',
+  endpoint: '',
+  model: 'gemini-decision-2',
+  apiKey: '',
+  apiKeyEnv: 'GEMINI_API_KEY',
+  timeoutMs: 2_000,
+  autoSearchThreshold: 0.55,
+  autoSearchGate: true,
+  backgroundGate: true,
 }
 
 export const DEFAULT_LLM: Readonly<SharedLlmConfig> = {
@@ -157,6 +179,7 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
   const src = asObj(raw)
   const autoSrc = asObj(src['autoSearch'])
   const embSrc = asObj(src['embedding'])
+  const decSrc = asObj(src['decision'])
   const extSrc = asObj(src['extractor'])
   const drmSrc = asObj(src['dreamer'])
 
@@ -186,6 +209,17 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
       apiKey: pickStr(embSrc, 'apiKey', DEFAULT_EMBEDDING.apiKey ?? ''),
       apiKeyEnv: pickStr(embSrc, 'apiKeyEnv', DEFAULT_EMBEDDING.apiKeyEnv),
       timeoutMs: pickNum(embSrc, 'timeoutMs', DEFAULT_EMBEDDING.timeoutMs),
+    },
+    decision: {
+      mode: isDecisionMode(decSrc['mode']) ? decSrc['mode'] : DEFAULT_DECISION.mode,
+      endpoint: pickStr(decSrc, 'endpoint', DEFAULT_DECISION.endpoint),
+      model: pickStr(decSrc, 'model', DEFAULT_DECISION.model),
+      apiKey: pickStr(decSrc, 'apiKey', DEFAULT_DECISION.apiKey ?? ''),
+      apiKeyEnv: pickStr(decSrc, 'apiKeyEnv', DEFAULT_DECISION.apiKeyEnv),
+      timeoutMs: pickNum(decSrc, 'timeoutMs', DEFAULT_DECISION.timeoutMs),
+      autoSearchThreshold: pickNum(decSrc, 'autoSearchThreshold', DEFAULT_DECISION.autoSearchThreshold),
+      autoSearchGate: pickBool(decSrc, 'autoSearchGate', DEFAULT_DECISION.autoSearchGate),
+      backgroundGate: pickBool(decSrc, 'backgroundGate', DEFAULT_DECISION.backgroundGate),
     },
     extractor: {
       enabled: pickBool(extSrc, 'enabled', DEFAULT_EXTRACTOR.enabled),
@@ -232,6 +266,9 @@ export function readSharedConfigFile(configPath: string = resolveSharedConfigPat
         : {}),
       ...(obj['embedding'] && typeof obj['embedding'] === 'object' && !Array.isArray(obj['embedding'])
         ? { embedding: obj['embedding'] as Partial<EmbeddingConfig> }
+        : {}),
+      ...(obj['decision'] && typeof obj['decision'] === 'object' && !Array.isArray(obj['decision'])
+        ? { decision: obj['decision'] as Partial<DecisionConfig> }
         : {}),
     }
   } catch {

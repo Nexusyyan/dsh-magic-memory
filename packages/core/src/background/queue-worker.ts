@@ -382,6 +382,7 @@ export class QueueWorker {
       entries,
       sourceHarness: state?.sourceHarness ?? (rows[0]!.source_harness as HarnessId),
       force: true,
+      skipDecisionGate: true,
       signal,
     })
   }

@@ -11,12 +11,14 @@
 import { INTERNAL_CONFIG } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter, AuxiliaryLlmContext } from '../llm/adapter.js'
+import { appendDecisionShadowLog } from '../search/decision.js'
 import { estimateTokens } from '../search/tokenizer.js'
 import {
   GLOBAL_PROJECT_ID,
   PROJECT_MEMORY_CATEGORIES,
   type ExtractRunResult,
   type HarnessId,
+  type MemoryRecord,
   type ProjectMemoryCategory,
   type TranscriptEntry,
   type TurnQueueItem,
@@ -25,6 +27,14 @@ import {
 const VALID_FACT_CATEGORIES = new Set<string>(PROJECT_MEMORY_CATEGORIES)
 const MAX_TRANSCRIPT_CHARS = 36_000
 const MAX_AUTO_EXTRACTED_FACT_CHARS = 600
+const DECISION_BACKGROUND_MIN_TIMEOUT_MS = 8_000
+const PRE_EXTRACT_FACT_SKIP_BELOW = 0.35
+const PRE_EXTRACT_EPISODE_SKIP_BELOW = 0.35
+const PRE_EXTRACT_WRONG_PROJECT_ABOVE = 0.85
+const POST_EXTRACT_NOISE_DROP_AT = 0.75
+const POST_EXTRACT_SENSITIVE_DROP_AT = 0.65
+const POST_EXTRACT_DUP_AT = 0.80
+const POST_EXTRACT_CONFLICT_AT = 0.75
 const SYNTHETIC_MEMORY_TAG_RE = /<(?:magic-memory-baseline|memory-recall-hint|memory-updates)\b/i
 
 const NOISY_EXTRACTED_FACT_PATTERNS: readonly RegExp[] = [
@@ -252,6 +262,8 @@ export class SessionExtractor {
     readonly sourceHarness?: HarnessId
     readonly explicitRange?: { readonly startSeq: number; readonly endSeq: number }
     readonly force?: boolean
+    readonly skipDecisionGate?: boolean
+    readonly shadowLogPath?: string
     readonly advanceWatermark?: boolean
     readonly llmContext?: AuxiliaryLlmContext
     readonly signal?: AbortSignal
@@ -303,12 +315,84 @@ export class SessionExtractor {
         }
       }
 
+      const isGlobalOnly = projectId === GLOBAL_PROJECT_ID
+      const projectRecord = !isGlobalOnly ? this.engine.getProject(projectId) : null
+      const projectLabel = isGlobalOnly ? 'global-only' : (projectRecord?.displayName || projectId)
+      const bgDecisionEnabled =
+        !params.skipDecisionGate
+        && cfg.decision.mode !== 'off'
+        && cfg.decision.backgroundGate
+        && this.engine.decisions.isConfigured(cfg)
+      const bgDecisionTimeoutMs = Math.max(cfg.decision.timeoutMs, DECISION_BACKGROUND_MIN_TIMEOUT_MS)
+
+      if (bgDecisionEnabled) {
+        const preRes = await this.engine.decisions.evaluateExtractPreGate({
+          transcriptText: transcript.text,
+          projectLabel,
+          isGlobalOnly,
+          config: cfg,
+          timeoutMs: bgDecisionTimeoutMs,
+          signal: params.signal,
+        })
+        if (preRes.ok) {
+          const wouldSkip =
+            (preRes.hasDurableFact < PRE_EXTRACT_FACT_SKIP_BELOW && preRes.hasSubstantiveEpisode < PRE_EXTRACT_EPISODE_SKIP_BELOW)
+            || (!isGlobalOnly && preRes.wrongProjectOnly >= PRE_EXTRACT_WRONG_PROJECT_ABOVE && preRes.hasDurableFact < PRE_EXTRACT_FACT_SKIP_BELOW)
+          if (cfg.decision.mode === 'shadow') {
+            appendDecisionShadowLog(
+              {
+                stage: 'extract-pre',
+                mode: 'shadow',
+                ok: true,
+                projectId,
+                sessionId,
+                model: preRes.model,
+                latencyMs: preRes.latencyMs,
+                inputTokens: preRes.totalInputTokens,
+                wouldSkip,
+                hasDurableFact: Number(preRes.hasDurableFact.toFixed(3)),
+                hasSubstantiveEpisode: Number(preRes.hasSubstantiveEpisode.toFixed(3)),
+                wrongProjectOnly: Number(preRes.wrongProjectOnly.toFixed(3)),
+              },
+              { logPath: params.shadowLogPath },
+            )
+          } else if (wouldSkip) {
+            if (params.advanceWatermark !== false) {
+              this.engine.leases.runLeaseGuardedWrite(lease, () => {
+                this.engine.updateSessionState(sessionId, projectId, isSubagent, {
+                  sourceHarness,
+                  lastExtractedSeq: Math.max(state.lastExtractedSeq, transcript.endSeq),
+                })
+              })
+            }
+            return {
+              status: 'skipped',
+              reason: 'decision-gate: no durable facts or substantive episode',
+              ...ZERO_COUNTS,
+              range: { startSeq: transcript.startSeq, endSeq: transcript.endSeq },
+            }
+          }
+        } else if (cfg.decision.mode === 'shadow') {
+          appendDecisionShadowLog(
+            {
+              stage: 'extract-pre',
+              mode: 'shadow',
+              ok: false,
+              projectId,
+              sessionId,
+              latencyMs: preRes.latencyMs,
+              error: preRes.error,
+            },
+            { logPath: params.shadowLogPath },
+          )
+        }
+      }
+
       const adapter = this.getLlmAdapter()
       const route = await adapter.resolveRoute(
         { provider: cfg.extractor.provider, model: cfg.extractor.model },
         { sessionId, projectId, ...params.llmContext },
       )
-      const isGlobalOnly = projectId === GLOBAL_PROJECT_ID
       const existing = this.engine.listMemories({ projectId, scope: isGlobalOnly ? 'global' : 'project', status: 'active', limit: 80 })
       const memoryTag = isGlobalOnly ? 'existing_user_profile' : 'existing_project_memory'
       const outcome = await adapter.complete({
@@ -338,6 +422,104 @@ export class SessionExtractor {
         return { status: 'failed', reason: 'parse_failed: model output did not contain a valid <extract>...</extract> root block', ...ZERO_COUNTS }
       }
 
+      const candidateFacts = isGlobalOnly ? [] : parsed.facts.filter(f => !isNoisyExtractedFact(f.content))
+      let approvedFacts = candidateFacts
+      let preDeduplicatedCount = 0
+
+      if (bgDecisionEnabled && candidateFacts.length > 0) {
+        const existingByCategory = new Map<ProjectMemoryCategory, MemoryRecord[]>()
+        for (const m of existing) {
+          if (!VALID_FACT_CATEGORIES.has(m.category)) continue
+          const cat = m.category as ProjectMemoryCategory
+          const bucket = existingByCategory.get(cat)
+          if (bucket) bucket.push(m)
+          else existingByCategory.set(cat, [m])
+        }
+
+        const postRes = await this.engine.decisions.evaluateExtractedFacts({
+          facts: candidateFacts,
+          existingByCategory,
+          projectLabel,
+          config: cfg,
+          timeoutMs: bgDecisionTimeoutMs,
+          signal: params.signal,
+        })
+
+        if (postRes.ok) {
+          const shadowDetails: Record<string, unknown>[] = []
+          const nextApproved: typeof candidateFacts = []
+          candidateFacts.forEach((fact, idx) => {
+            const v = postRes.verdicts[idx]
+            if (!v) {
+              nextApproved.push(fact)
+              return
+            }
+            const dropSensitive = v.sensitive >= POST_EXTRACT_SENSITIVE_DROP_AT
+            const dropNoise = v.ephemeralNoise >= POST_EXTRACT_NOISE_DROP_AT
+            const isDup = !dropSensitive && !dropNoise && v.duplicate >= POST_EXTRACT_DUP_AT
+            const hasConflict = v.conflicts >= POST_EXTRACT_CONFLICT_AT
+            const verdictAction = dropSensitive
+              ? 'drop_sensitive'
+              : dropNoise
+                ? 'drop_noise'
+                : isDup
+                  ? 'deduplicate'
+                  : hasConflict
+                    ? 'keep_conflict'
+                    : 'keep'
+            shadowDetails.push({
+              category: fact.category,
+              preview: fact.content.slice(0, 100),
+              verdict: verdictAction,
+              noise: Number(v.ephemeralNoise.toFixed(3)),
+              duplicate: Number(v.duplicate.toFixed(3)),
+              sensitive: Number(v.sensitive.toFixed(3)),
+              conflicts: Number(v.conflicts.toFixed(3)),
+            })
+            if (cfg.decision.mode === 'active') {
+              if (dropSensitive || dropNoise) return
+              if (isDup) {
+                preDeduplicatedCount += 1
+                return
+              }
+            }
+            nextApproved.push(fact)
+          })
+
+          if (cfg.decision.mode === 'shadow') {
+            appendDecisionShadowLog(
+              {
+                stage: 'extract-post',
+                mode: 'shadow',
+                ok: true,
+                projectId,
+                sessionId,
+                model: postRes.model,
+                latencyMs: postRes.latencyMs,
+                inputTokens: postRes.totalInputTokens,
+                facts: shadowDetails,
+              },
+              { logPath: params.shadowLogPath },
+            )
+          } else {
+            approvedFacts = nextApproved
+          }
+        } else if (cfg.decision.mode === 'shadow') {
+          appendDecisionShadowLog(
+            {
+              stage: 'extract-post',
+              mode: 'shadow',
+              ok: false,
+              projectId,
+              sessionId,
+              latencyMs: postRes.latencyMs,
+              error: postRes.error,
+            },
+            { logPath: params.shadowLogPath },
+          )
+        }
+      }
+
       const guarded = this.engine.leases.runLeaseGuardedWrite(lease, () => {
         const episode = parsed.episode && !isEmptyReceiptEpisode(parsed.episode)
           ? this.engine.recordEpisode({
@@ -348,10 +530,9 @@ export class SessionExtractor {
           : undefined
 
         let factsPromoted = 0
-        let factsDeduplicated = 0
+        let factsDeduplicated = preDeduplicatedCount
         if (!isGlobalOnly) {
-          for (const fact of parsed.facts) {
-            if (isNoisyExtractedFact(fact.content)) continue
+          for (const fact of approvedFacts) {
             try {
               const res = this.engine.writeMemory({
                 projectId, category: fact.category, content: fact.content, importance: fact.importance,

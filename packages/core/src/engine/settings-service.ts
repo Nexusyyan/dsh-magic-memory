@@ -8,14 +8,17 @@
 
 import {
   DEFAULT_AUTO_SEARCH,
+  DEFAULT_DECISION,
   DEFAULT_DREAMER,
   DEFAULT_EMBEDDING,
   DEFAULT_EXTRACTOR,
   DEFAULT_LLM,
+  isDecisionMode,
   isEmbeddingProviderMode,
   isSubagentMemoryMode,
   normalizeSharedLlmConfig,
   readConfigSnapshot,
+  type DecisionConfig,
   type EmbeddingConfig,
   type MagicMemoryConfigInput,
   type ResolvedConfig,
@@ -23,6 +26,7 @@ import {
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
 import { AGY_ACP_PROVIDER_ID, AgyAcpLlmAdapter, fetchAgyAcpModels } from '../llm/agy-acp-adapter.js'
 import { HttpOpenAiLlmAdapter, fetchHttpModels, resolveLlmApiKey } from '../llm/http-adapter.js'
+import { resolveDecisionConnection, type DecisionClient } from '../search/decision.js'
 import {
   providerModelKey,
   resolveEmbeddingApiKey,
@@ -37,6 +41,7 @@ import type {
   SettingsGetResponse,
   SettingsListHttpModelsResponse,
   SettingsReindexEmbeddingsResponse,
+  SettingsTestDecisionResponse,
   SettingsTestEmbeddingResponse,
   SettingsTestLlmResponse,
   SharedLlmConfig,
@@ -49,6 +54,7 @@ const SETTINGS_REFRESH_TTL_MS = 2_000
 export interface SettingsServiceDeps {
   readonly storage: MemoryDatabase
   readonly embeddings: EmbeddingService
+  readonly decisions: DecisionClient
   readonly rawConfig: Partial<MagicMemoryConfigInput>
   readonly fetchImpl?: FetchLike
   readonly getLlmAdapter: () => AuxiliaryLlmAdapter
@@ -107,6 +113,7 @@ export class SettingsService {
       userProfileBudgetTokens: typeof ov['userProfileBudgetTokens'] === 'number' ? ov['userProfileBudgetTokens'] : base.userProfileBudgetTokens,
       autoSearch: { ...DEFAULT_AUTO_SEARCH, ...base.autoSearch, ...asObj(ov['autoSearch']) },
       embedding: { ...DEFAULT_EMBEDDING, ...base.embedding, ...asObj(ov['embedding']) },
+      decision: { ...DEFAULT_DECISION, ...base.decision, ...asObj(ov['decision']) },
       extractor: { ...DEFAULT_EXTRACTOR, ...base.extractor, ...asObj(ov['extractor']) },
       dreamer: { ...DEFAULT_DREAMER, ...base.dreamer, ...asObj(ov['dreamer']) },
       llm: { ...DEFAULT_LLM, ...base.llm, ...asObj(ov['llm']) },
@@ -116,6 +123,7 @@ export class SettingsService {
   getPublicSettings(): PublicSettings {
     const cfg = this.getConfig()
     const { apiKey: embKey, ...embPublic } = cfg.embedding
+    const { apiKey: decKey, ...decPublic } = cfg.decision
     const { apiKey: llmKey, ...llmPublic } = cfg.llm
     return {
       enabled: cfg.enabled,
@@ -128,6 +136,7 @@ export class SettingsService {
       extractor: { ...cfg.extractor },
       dreamer: { ...cfg.dreamer },
       embedding: { ...embPublic, ...maskSecret(embKey) },
+      decision: { ...decPublic, ...maskSecret(decKey) },
       llm: { ...llmPublic, acpBinaryPath: llmPublic.acpBinaryPath ?? '', acpModel: llmPublic.acpModel ?? DEFAULT_LLM.acpModel, ...maskSecret(llmKey) },
     }
   }
@@ -141,12 +150,15 @@ export class SettingsService {
       adapter.resolveRoute({ provider: cfg.dreamer.provider, model: cfg.dreamer.model }),
     ])
     const hasEnv = (envVar: string) => envVar.trim().length > 0 && (process.env[envVar.trim()] ?? '').trim().length > 0
+    const decConn = resolveDecisionConnection(cfg)
     return {
       settings: this.getPublicSettings(),
       availableModels,
       resolvedExtractorRoute,
       resolvedDreamerRoute,
       hasEnvEmbeddingKey: hasEnv(cfg.embedding.apiKeyEnv),
+      hasEnvDecisionKey: hasEnv(cfg.decision.apiKeyEnv),
+      decisionInheritsEmbedding: decConn.inheritedEmbedding,
       hasEnvLlmKey: hasEnv(cfg.llm.apiKeyEnv),
       dbPath: this.deps.storage.path,
     }
@@ -194,6 +206,7 @@ export class SettingsService {
       }
     }
     if (patch.embedding) next['embedding'] = this.mergeEmbeddingDraft(cur.embedding, patch.embedding)
+    if (patch.decision) next['decision'] = this.mergeDecisionDraft(cur.decision, patch.decision)
     if (patch.llm) next['llm'] = this.mergeLlmDraft(cur.llm, patch.llm)
 
     this.settingsOverride = next
@@ -248,6 +261,20 @@ export class SettingsService {
       return { ...res, message: `${res.message} (no API key configured and env ${effective.apiKeyEnv || 'unset'} is empty)` }
     }
     return res
+  }
+
+  async testDecisionSettings(
+    draft: Partial<DecisionConfig> & { clearApiKey?: boolean } = {},
+    signal?: AbortSignal,
+    embeddingDraft?: Partial<EmbeddingConfig> & { clearApiKey?: boolean },
+  ): Promise<SettingsTestDecisionResponse> {
+    const cur = this.getConfig()
+    const effectiveDecision = this.mergeDecisionDraft(cur.decision, draft)
+    const effectiveEmbedding = embeddingDraft ? this.mergeEmbeddingDraft(cur.embedding, embeddingDraft) : cur.embedding
+    return this.deps.decisions.testConnectivity(
+      { decision: effectiveDecision, embedding: effectiveEmbedding },
+      signal,
+    )
   }
 
   /** Enqueue stale active memories & episodes into `vector_index_jobs` via SQL and drain via `EmbeddingService`. */
@@ -324,6 +351,24 @@ export class SettingsService {
       ...(typeof draft.model === 'string' ? { model: draft.model.trim() } : {}),
       ...(typeof draft.apiKeyEnv === 'string' ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
       ...(draft.timeoutMs !== undefined ? { timeoutMs: clampInt(draft.timeoutMs, 1000, 120_000, cur.timeoutMs) } : {}),
+      apiKey: mergeSecretKey(cur.apiKey, draft),
+    }
+  }
+
+  private mergeDecisionDraft(cur: Readonly<DecisionConfig>, draft?: Partial<DecisionConfig> & { clearApiKey?: boolean }): DecisionConfig {
+    if (!draft) return { ...cur }
+    return {
+      ...cur,
+      ...(isDecisionMode(draft.mode) ? { mode: draft.mode } : {}),
+      ...(typeof draft.endpoint === 'string' ? { endpoint: draft.endpoint.trim() } : {}),
+      ...(typeof draft.model === 'string' ? { model: draft.model.trim() || DEFAULT_DECISION.model } : {}),
+      ...(typeof draft.apiKeyEnv === 'string' ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
+      ...(draft.timeoutMs !== undefined ? { timeoutMs: clampInt(draft.timeoutMs, 300, 15_000, cur.timeoutMs) } : {}),
+      ...(draft.autoSearchThreshold !== undefined
+        ? { autoSearchThreshold: clampFloat(draft.autoSearchThreshold, 0.05, 0.99, cur.autoSearchThreshold) }
+        : {}),
+      ...(typeof draft.autoSearchGate === 'boolean' ? { autoSearchGate: draft.autoSearchGate } : {}),
+      ...(typeof draft.backgroundGate === 'boolean' ? { backgroundGate: draft.backgroundGate } : {}),
       apiKey: mergeSecretKey(cur.apiKey, draft),
     }
   }

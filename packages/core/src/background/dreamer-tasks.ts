@@ -12,6 +12,7 @@
 import { INTERNAL_CONFIG, type ResolvedConfig } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
+import { appendDecisionShadowLog } from '../search/decision.js'
 import type { DreamFailureClass, DreamTaskName, MemoryRecord, ProjectMemoryCategory } from '../shared/types.js'
 import type { LeaseHandle } from '../storage/leases.js'
 import { readAttr, unescapeXml } from './extractor.js'
@@ -19,6 +20,9 @@ import { readAttr, unescapeXml } from './extractor.js'
 const HIGHLIGHT_RETENTION_DAYS = 30
 const TURN_QUEUE_RETENTION_DAYS = 14
 const MIN_CATEGORY_CURATE_ITEMS = 4
+const DREAMER_DECISION_MIN_TIMEOUT_MS = 8_000
+const DREAMER_CURATE_CONSOLIDATION_SKIP_BELOW = 0.40
+const DREAMER_CURATE_OBSOLETE_SKIP_BELOW = 0.40
 const CURATE_CATEGORY_ORDER: readonly ProjectMemoryCategory[] = [
   'PROJECT_RULES',
   'CONSTRAINTS',
@@ -52,6 +56,8 @@ export interface DreamTaskParams {
   readonly config: ResolvedConfig
   readonly projectId: string
   readonly taskName: DreamTaskName
+  readonly trigger?: 'scheduled' | 'manual'
+  readonly shadowLogPath?: string
   readonly lease: LeaseHandle
   readonly signal?: AbortSignal
 }
@@ -236,6 +242,71 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
   }
 
   const { category: targetCategory, items: targetItems } = selected
+
+  // Scheduled Decision 2 pre-check: skip expensive LLM curation if category is already clean
+  if (
+    params.trigger !== 'manual'
+    && config.decision.mode !== 'off'
+    && config.decision.backgroundGate
+    && engine.decisions.isConfigured(config)
+  ) {
+    const preRes = await engine.decisions.evaluateDreamCuratePreCheck({
+      category: targetCategory,
+      memories: targetItems,
+      config,
+      timeoutMs: Math.max(config.decision.timeoutMs, DREAMER_DECISION_MIN_TIMEOUT_MS),
+      signal,
+    })
+    if (preRes.ok) {
+      const isClean =
+        preRes.needsConsolidation < DREAMER_CURATE_CONSOLIDATION_SKIP_BELOW
+        && preRes.hasObsoleteOrConflict < DREAMER_CURATE_OBSOLETE_SKIP_BELOW
+      if (config.decision.mode === 'shadow') {
+        appendDecisionShadowLog(
+          {
+            stage: 'dream-curate-pre',
+            mode: 'shadow',
+            ok: true,
+            projectId,
+            category: targetCategory,
+            items: targetItems.length,
+            model: preRes.model,
+            latencyMs: preRes.latencyMs,
+            inputTokens: preRes.totalInputTokens,
+            wouldSkipLlm: isClean,
+            needsConsolidation: Number(preRes.needsConsolidation.toFixed(3)),
+            hasObsoleteOrConflict: Number(preRes.hasObsoleteOrConflict.toFixed(3)),
+          },
+          { logPath: params.shadowLogPath },
+        )
+      } else if (isClean) {
+        const postSig = readActiveMemorySignature(engine, projectId)
+        return {
+          status: 'success',
+          summary: `Curated ${targetCategory} (${targetItems.length} scanned, decision pre-check clean, 0 LLM calls; ${formatHk(hk)}) [sig=${postSig}]`,
+          itemsProcessed: targetItems.length + hk.totalMutations,
+          mutationsApplied: hk.totalMutations,
+          modelUsed: `decision/${preRes.model}`,
+          failureClass: null,
+          errorMessage: null,
+        }
+      }
+    } else if (config.decision.mode === 'shadow') {
+      appendDecisionShadowLog(
+        {
+          stage: 'dream-curate-pre',
+          mode: 'shadow',
+          ok: false,
+          projectId,
+          category: targetCategory,
+          latencyMs: preRes.latencyMs,
+          error: preRes.error,
+        },
+        { logPath: params.shadowLogPath },
+      )
+    }
+  }
+
   const route = await llmAdapter.resolveRoute({ provider: config.dreamer.provider, model: config.dreamer.model }, { projectId })
   const outcome = await llmAdapter.complete({
     route,

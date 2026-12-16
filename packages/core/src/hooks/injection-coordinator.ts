@@ -14,10 +14,15 @@ import {
   type RenderedAutoSearchHint,
   type RenderedBaselinePayload,
 } from '../prompt/builder.js'
-import { evaluateAutoSearchGate } from '../search/unified-search.js'
-import { GLOBAL_PROJECT_ID, type HarnessId } from '../shared/types.js'
+import { appendDecisionShadowLog } from '../search/decision.js'
+import { applyEpisodeSessionThrottle, evaluateAutoSearchGate } from '../search/unified-search.js'
+import { GLOBAL_PROJECT_ID, type DecisionMode, type HarnessId, type UnifiedSearchHit } from '../shared/types.js'
 
 export const AUTO_SEARCH_EMBEDDING_TIMEOUT_MS = 4_000
+export const AUTO_SEARCH_DECISION_TIMEOUT_MS = 2_000
+export const AUTO_SEARCH_DECISION_MAX_CANDIDATES = 10
+export const AUTO_SEARCH_DECISION_PRE_FLOOR_DELTA = 0.12
+export const AUTO_SEARCH_DECISION_PRE_FLOOR_MIN = 0.35
 export const AUTO_SEARCH_SAME_SESSION_PENALTY = 0.07
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP = 0.04
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP = 0.64
@@ -108,6 +113,8 @@ export interface AutoSearchRecallParams {
   readonly isContainerDir?: boolean
   readonly isGlobalOnly?: boolean
   readonly maxEmbeddingTimeoutMs?: number
+  readonly maxDecisionTimeoutMs?: number
+  readonly shadowLogPath?: string
   readonly signal?: AbortSignal
   readonly commitState?: boolean
 }
@@ -117,11 +124,14 @@ export interface AutoSearchRecallResult {
   readonly hintedKeys: readonly string[]
   readonly effectiveThreshold: number
   readonly usedVectorSearch: boolean
+  readonly decisionMode?: DecisionMode
+  readonly decisionApplied?: boolean
 }
 
 /**
  * Run tail-only Auto-Search recall on a sanitized prompt with capped embedding timeout,
- * episode throttling, post-compaction penalty, and consistent `hintedKeys` / `autoSearchHits`.
+ * optional Gemini Decision 2 semantic gate/reranking (fail-open), episode throttling,
+ * post-compaction penalty, and consistent `hintedKeys` / `autoSearchHits`.
  */
 export async function runAutoSearchRecall(
   engine: MemoryEngine,
@@ -145,6 +155,14 @@ export async function runAutoSearchRecall(
     : cfg
 
   const useCrossProject = params.isGlobalOnly === true || params.isContainerDir === true
+  const decisionEnabled =
+    cfg.decision.mode !== 'off'
+    && cfg.decision.autoSearchGate
+    && engine.decisions.isConfigured(cfg)
+  const searchLimit = decisionEnabled
+    ? Math.min(12, Math.max(8, cfg.autoSearch.maxHints * 3))
+    : cfg.autoSearch.maxHints
+
   const searchRes = await engine.searchEngine.search(
     {
       query,
@@ -152,7 +170,7 @@ export async function runAutoSearchRecall(
       allProjects: useCrossProject,
       sessionId: params.sessionId,
       sources: ['memory', 'episode'],
-      limit: cfg.autoSearch.maxHints,
+      limit: searchLimit,
       includeVisible: false,
       excludeKeys: existingHintedKeys,
       maxEpisodesPerSession: 1,
@@ -169,14 +187,107 @@ export async function runAutoSearchRecall(
     ? Math.min(AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP, cfg.autoSearch.scoreThreshold + AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP)
     : cfg.autoSearch.scoreThreshold
 
-  const gate = evaluateAutoSearchGate(searchRes.hits, {
+  const baselineGate = evaluateAutoSearchGate(searchRes.hits, {
     scoreThreshold: effectiveThreshold,
     maxHints: cfg.autoSearch.maxHints,
     maxEpisodesPerSession: 1,
   })
-  if (!gate.shouldInject) return null
 
-  const hint = renderAutoSearchHint(gate.qualifiedHits, effectiveThreshold)
+  let selectedHits: readonly UnifiedSearchHit[] = baselineGate.qualifiedHits
+  let renderThreshold = effectiveThreshold
+  let decisionApplied = false
+
+  if (decisionEnabled && searchRes.hits.length > 0) {
+    const preGateFloor = Math.max(
+      AUTO_SEARCH_DECISION_PRE_FLOOR_MIN,
+      effectiveThreshold - AUTO_SEARCH_DECISION_PRE_FLOOR_DELTA,
+    )
+    const candidates = applyEpisodeSessionThrottle(searchRes.hits, 1)
+      .filter(h => h.score >= preGateFloor)
+      .slice(0, AUTO_SEARCH_DECISION_MAX_CANDIDATES)
+
+    if (candidates.length > 0) {
+      const projectRecord = params.projectId !== GLOBAL_PROJECT_ID ? engine.getProject(params.projectId) : null
+      const projectLabel = useCrossProject
+        ? (params.isGlobalOnly ? 'global-only (all projects)' : 'container workspace (all projects)')
+        : (projectRecord?.displayName || params.projectId)
+      const maxDecisionTimeoutMs = params.maxDecisionTimeoutMs ?? AUTO_SEARCH_DECISION_TIMEOUT_MS
+      const decRes = await engine.decisions.evaluateAutoSearchCandidates({
+        query,
+        projectLabel,
+        candidates,
+        config: cfg,
+        timeoutMs: Math.min(cfg.decision.timeoutMs, maxDecisionTimeoutMs),
+        signal: params.signal,
+      })
+
+      if (decRes.ok) {
+        const decisionThreshold = cfg.decision.autoSearchThreshold
+        const scored: UnifiedSearchHit[] = candidates
+          .map(hit => {
+            const prob = decRes.scoresByKey.get(`${hit.source}:${hit.id}`) ?? 0
+            return { ...hit, decisionScore: prob }
+          })
+          .filter(hit => (hit.decisionScore ?? 0) >= decisionThreshold)
+          .sort((a, b) => (b.decisionScore ?? 0) - (a.decisionScore ?? 0) || b.score - a.score)
+        const decisionSelected = applyEpisodeSessionThrottle(scored, 1).slice(0, cfg.autoSearch.maxHints)
+
+        if (cfg.decision.mode === 'shadow') {
+          const baselineKeys = baselineGate.qualifiedHits.map(h => `${h.source}:${h.id}`)
+          const decisionKeys = decisionSelected.map(h => `${h.source}:${h.id}`)
+          const baselineSet = new Set(baselineKeys)
+          const decisionSet = new Set(decisionKeys)
+          appendDecisionShadowLog(
+            {
+              stage: 'auto-search',
+              mode: 'shadow',
+              ok: true,
+              projectId: params.projectId,
+              sessionId: params.sessionId,
+              queryPreview: query.slice(0, 120),
+              model: decRes.model,
+              latencyMs: decRes.latencyMs,
+              inputTokens: decRes.totalInputTokens,
+              retrievalThreshold: effectiveThreshold,
+              decisionThreshold,
+              baselineKeys,
+              decisionKeys,
+              suppressedKeys: baselineKeys.filter(k => !decisionSet.has(k)),
+              promotedKeys: decisionKeys.filter(k => !baselineSet.has(k)),
+              candidates: candidates.map(h => ({
+                key: `${h.source}:${h.id}`,
+                score: Number(h.score.toFixed(3)),
+                decisionScore: Number((decRes.scoresByKey.get(`${h.source}:${h.id}`) ?? 0).toFixed(3)),
+              })),
+            },
+            { logPath: params.shadowLogPath },
+          )
+        } else {
+          selectedHits = decisionSelected
+          renderThreshold = decisionThreshold
+          decisionApplied = true
+        }
+      } else if (cfg.decision.mode === 'shadow') {
+        appendDecisionShadowLog(
+          {
+            stage: 'auto-search',
+            mode: 'shadow',
+            ok: false,
+            projectId: params.projectId,
+            sessionId: params.sessionId,
+            queryPreview: query.slice(0, 120),
+            latencyMs: decRes.latencyMs,
+            error: decRes.error,
+          },
+          { logPath: params.shadowLogPath },
+        )
+      }
+    }
+  }
+
+  if (selectedHits.length === 0) return null
+
+  const hint = renderAutoSearchHint(selectedHits, renderThreshold)
   if (!hint) return null
 
   const hintedKeys = Array.from(new Set([...existingHintedKeys, ...hint.qualifiedHits.map(h => `${h.source}:${h.id}`)]))
@@ -187,5 +298,12 @@ export async function runAutoSearchRecall(
       incAutoSearchHits: hint.hitCount,
     })
   }
-  return { hint, hintedKeys, effectiveThreshold, usedVectorSearch: searchRes.usedVectorSearch }
+  return {
+    hint,
+    hintedKeys,
+    effectiveThreshold: renderThreshold,
+    usedVectorSearch: searchRes.usedVectorSearch,
+    decisionMode: cfg.decision.mode,
+    decisionApplied,
+  }
 }

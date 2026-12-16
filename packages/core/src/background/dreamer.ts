@@ -155,6 +155,7 @@ export class DreamerScheduler {
         config: cfg,
         projectId,
         taskName,
+        trigger,
         lease,
         signal: combinedSignal,
       })

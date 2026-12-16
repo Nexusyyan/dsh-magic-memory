@@ -8,6 +8,7 @@
 import { readConfigSnapshot, type MagicMemoryConfigInput, type ResolvedConfig } from '../config.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
 import { createDefaultLlmAdapter } from '../llm/agy-acp-adapter.js'
+import { DecisionClient } from '../search/decision.js'
 import { EmbeddingService, type EmbeddingTargetKind, type FetchLike, type VectorDrainResult } from '../search/embedding.js'
 import { UnifiedSearchEngine } from '../search/unified-search.js'
 import type {
@@ -52,6 +53,7 @@ export class MemoryEngine {
   readonly storage: MemoryDatabase
   readonly leases: LeaseManager
   readonly embeddings: EmbeddingService
+  readonly decisions: DecisionClient
   readonly searchEngine: UnifiedSearchEngine
   readonly projectResolver: ProjectIdentityResolver
   readonly turnQueue: TurnQueueManager
@@ -74,6 +76,7 @@ export class MemoryEngine {
     this.storage = new MemoryDatabase(snap.dbPath, { readOnly: deps.readOnly })
     this.leases = new LeaseManager(this.storage)
     this.embeddings = new EmbeddingService(this.storage, deps.fetchImpl)
+    this.decisions = new DecisionClient(deps.fetchImpl)
     this.searchEngine = new UnifiedSearchEngine(this.storage, this.embeddings)
     this.projectResolver = new ProjectIdentityResolver()
     this.turnQueue = new TurnQueueManager(this.storage)
@@ -82,6 +85,7 @@ export class MemoryEngine {
     this.settings = new SettingsService({
       storage: this.storage,
       embeddings: this.embeddings,
+      decisions: this.decisions,
       rawConfig: config,
       fetchImpl: deps.fetchImpl,
       getLlmAdapter: () => this.llmAdapter,
@@ -148,6 +152,7 @@ export class MemoryEngine {
   listHttpModels(...args: Parameters<SettingsService['listHttpModels']>) { return this.settings.listHttpModels(...args) }
   testLlmRoute(...args: Parameters<SettingsService['testLlmRoute']>) { return this.settings.testLlmRoute(...args) }
   testEmbeddingSettings(...args: Parameters<SettingsService['testEmbeddingSettings']>) { return this.settings.testEmbeddingSettings(...args) }
+  testDecisionSettings(...args: Parameters<SettingsService['testDecisionSettings']>) { return this.settings.testDecisionSettings(...args) }
   reindexProjectEmbeddings(...args: Parameters<SettingsService['reindexProjectEmbeddings']>) { return this.settings.reindexProjectEmbeddings(...args) }
 
   // --- Store Facade ---------------------------------------------------------

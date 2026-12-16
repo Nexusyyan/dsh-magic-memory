@@ -353,13 +353,14 @@ export interface RenderedAutoSearchHint {
 }
 
 export function renderAutoSearchHint(hits: readonly UnifiedSearchHit[], scoreThreshold: number): RenderedAutoSearchHint | null {
-  const qualified = hits.filter(h => h.score >= scoreThreshold)
+  const qualified = hits.filter(h => (h.decisionScore ?? h.score) >= scoreThreshold)
   if (qualified.length === 0) return null
   const hasCross = qualified.some(h => Boolean(h.projectName))
   const hintLines = qualified.map(h => {
     const snippet = h.content.replace(/\s+/g, ' ').slice(0, 120)
     const projectTag = h.projectName ? `, project=${h.projectName}` : ''
-    return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}) ${h.title}: ${snippet}`
+    const relTag = h.decisionScore !== undefined ? `, rel=${h.decisionScore.toFixed(2)}` : ''
+    return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}${relTag}) ${h.title}: ${snippet}`
   })
   const guidance = hasCross
     ? 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` (pass `all_projects: true` for cross-project items) for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'

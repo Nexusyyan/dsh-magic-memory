@@ -167,6 +167,7 @@ export interface UnifiedSearchHit {
   readonly source: SearchSource
   readonly id: number
   readonly score: number
+  readonly decisionScore?: number
   readonly bm25Score: number
   readonly lexicalScore: number
   readonly vectorScore: number | null
@@ -394,6 +395,7 @@ export interface AvailableModelInfo {
 
 export type SubagentMemoryMode = 'search-only' | 'full' | 'off'
 export type EmbeddingProviderMode = 'off' | 'openai-compatible' | 'gemini'
+export type DecisionMode = 'off' | 'shadow' | 'active'
 export type SharedLlmMode = 'host-or-http' | 'http-only' | 'agy-acp'
 
 export interface AutoSearchConfig {
@@ -410,6 +412,18 @@ export interface EmbeddingConfig {
   apiKey?: string
   apiKeyEnv: string
   timeoutMs: number
+}
+
+export interface DecisionConfig {
+  mode: DecisionMode
+  endpoint: string
+  model: string
+  apiKey?: string
+  apiKeyEnv: string
+  timeoutMs: number
+  autoSearchThreshold: number
+  autoSearchGate: boolean
+  backgroundGate: boolean
 }
 
 export interface SharedLlmConfig {
@@ -439,6 +453,7 @@ export interface SharedRuntimeConfig {
   readonly dbPath?: string
   readonly llm?: Partial<SharedLlmConfig>
   readonly embedding?: Partial<EmbeddingConfig>
+  readonly decision?: Partial<DecisionConfig>
 }
 
 type MaskedSecretConfig<T extends { apiKey?: string }> = Readonly<Omit<T, 'apiKey'>> & {
@@ -447,6 +462,7 @@ type MaskedSecretConfig<T extends { apiKey?: string }> = Readonly<Omit<T, 'apiKe
 }
 
 export type PublicEmbeddingSettings = MaskedSecretConfig<EmbeddingConfig>
+export type PublicDecisionSettings = MaskedSecretConfig<DecisionConfig>
 export type PublicLlmSettings = MaskedSecretConfig<SharedLlmConfig>
 
 export interface CoreRuntimeSettings {
@@ -463,6 +479,7 @@ export interface CoreRuntimeSettings {
 
 export type PublicSettings = CoreRuntimeSettings & {
   readonly embedding: PublicEmbeddingSettings
+  readonly decision?: PublicDecisionSettings
   readonly llm?: PublicLlmSettings
 }
 
@@ -475,6 +492,7 @@ export type MagicMemorySettingsPatch = Partial<
   readonly extractor?: Partial<ExtractorConfig>
   readonly dreamer?: Partial<DreamerConfig>
   readonly embedding?: Partial<EmbeddingConfig> & { readonly clearApiKey?: boolean }
+  readonly decision?: Partial<DecisionConfig> & { readonly clearApiKey?: boolean }
   readonly llm?: Partial<SharedLlmConfig> & { readonly clearApiKey?: boolean }
 }
 
@@ -484,6 +502,8 @@ export interface SettingsGetResponse {
   readonly resolvedExtractorRoute: AuxiliaryRoute | null
   readonly resolvedDreamerRoute: AuxiliaryRoute | null
   readonly hasEnvEmbeddingKey: boolean
+  readonly hasEnvDecisionKey?: boolean
+  readonly decisionInheritsEmbedding?: boolean
   readonly hasEnvLlmKey?: boolean
   readonly dbPath: string
 }
@@ -509,6 +529,16 @@ export interface SettingsTestEmbeddingResponse {
   readonly dims?: number
   readonly endpoint?: string
   readonly model?: string
+  readonly message: string
+}
+
+export interface SettingsTestDecisionResponse {
+  readonly ok: boolean
+  readonly latencyMs: number
+  readonly endpoint?: string
+  readonly model?: string
+  readonly probability?: number
+  readonly inheritedEmbedding?: boolean
   readonly message: string
 }
 

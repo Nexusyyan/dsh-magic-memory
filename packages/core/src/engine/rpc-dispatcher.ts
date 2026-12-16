@@ -10,6 +10,7 @@ import {
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
+  type DecisionConfig,
   type DreamTaskName,
   type EmbeddingConfig,
   type HarnessId,
@@ -228,6 +229,14 @@ export async function dispatchMagicMemoryAction(
         return ok(await engine.listHttpModels(asLlmDraft(body['llm']), signal))
       case 'settings.testEmbedding':
         return ok(await engine.testEmbeddingSettings(asRecord(body['embedding'] ?? body) as Partial<EmbeddingConfig> & { clearApiKey?: boolean }, signal))
+      case 'settings.testDecision': {
+        const decDraft = asRecord(body['decision'] ?? body) as Partial<DecisionConfig> & { clearApiKey?: boolean }
+        const embRaw = body['embedding']
+        const embDraft = typeof embRaw === 'object' && embRaw !== null && !Array.isArray(embRaw)
+          ? (embRaw as Partial<EmbeddingConfig> & { clearApiKey?: boolean })
+          : undefined
+        return ok(await engine.testDecisionSettings(decDraft, signal, embDraft))
+      }
       case 'settings.reindexEmbeddings': {
         const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         return ok(await engine.reindexProjectEmbeddings(projectId, signal))
