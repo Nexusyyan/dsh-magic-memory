@@ -542,6 +542,48 @@ export interface SettingsTestDecisionResponse {
   readonly message: string
 }
 
+export type DecisionTelemetryStage =
+  | 'auto-search'
+  | 'extract-pre'
+  | 'extract-post'
+  | 'dream-curate-pre'
+
+export interface DecisionTelemetryEventPreview {
+  readonly ts: string
+  readonly stage: DecisionTelemetryStage
+  readonly mode: DecisionMode
+  readonly ok: boolean
+  readonly fallbackUsed: boolean
+  readonly latencyMs: number
+  readonly inputTokens: number
+  readonly summary: string
+}
+
+export interface DecisionTelemetrySummary {
+  readonly mode: DecisionMode
+  readonly windowHours: number
+  readonly logPath: string
+  readonly totalCalls: number
+  readonly okCalls: number
+  readonly failedCalls: number
+  readonly fallbackCalls: number
+  readonly avgLatencyMs: number
+  readonly p95LatencyMs: number
+  readonly totalInputTokens: number
+  readonly autoSearchCalls: number
+  readonly autoSearchSuppressedHints: number
+  readonly autoSearchPromotedHints: number
+  readonly autoSearchEmptyAfterGate: number
+  readonly extractPreCalls: number
+  readonly extractPreSkipped: number
+  readonly extractPostCalls: number
+  readonly extractPostDropped: number
+  readonly extractPostDeduplicated: number
+  readonly dreamPreCalls: number
+  readonly dreamPreSkipped: number
+  readonly recentEvents: readonly DecisionTelemetryEventPreview[]
+}
+
 export interface SettingsReindexEmbeddingsResponse {
   readonly total: number
   readonly embedded: number

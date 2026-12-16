@@ -9,12 +9,15 @@ import {
   DreamerScheduler,
   MemoryEngine,
   SessionExtractor,
+  appendDecisionEventLog,
   dispatchMagicMemoryAction,
   executeDreamTask,
   resolveDecisionConnection,
   resolveGeminiDecisionsEndpoint,
   runAutoSearchRecall,
+  summarizeDecisionEventLog,
   type AuxiliaryLlmAdapter,
+  type DecisionTelemetrySummary,
   type FetchLike,
 } from '../src/index.js'
 
@@ -52,6 +55,40 @@ function noulPayload(probs: Record<string, number>, inputTokens = 128) {
     answers,
     usage: { total_tokens: inputTokens, total_input_tokens: inputTokens, total_output_tokens: 0 },
   }
+}
+
+function choicePayload(
+  spec: Record<string, { readonly choice: string; readonly probabilities: Record<string, number>; readonly confidence?: number }>,
+  inputTokens = 180,
+) {
+  const answers: Record<string, { type: 'choice'; choice: string; confidence: number; probabilities: Record<string, number> }> = {}
+  for (const [k, v] of Object.entries(spec)) {
+    answers[k] = {
+      type: 'choice',
+      choice: v.choice,
+      confidence: v.confidence ?? v.probabilities[v.choice] ?? 0,
+      probabilities: v.probabilities,
+    }
+  }
+  return {
+    answers,
+    usage: { total_tokens: inputTokens, total_input_tokens: inputTokens, total_output_tokens: 0 },
+  }
+}
+
+function autoChoice(choice: 'inject' | 'borderline' | 'unrelated', injectProb: number) {
+  const rem = Math.max(0, 1 - injectProb)
+  if (choice === 'inject') {
+    return { choice, probabilities: { inject: injectProb, borderline: rem * 0.7, unrelated: rem * 0.3 } }
+  }
+  if (choice === 'borderline') {
+    const border = Math.max(injectProb + 0.05, rem * 0.8)
+    const unrel = Math.max(0, 1 - injectProb - border)
+    return { choice, probabilities: { inject: injectProb, borderline: Math.min(1, border), unrelated: unrel } }
+  }
+  const unrel = Math.max(injectProb + 0.05, rem * 0.85)
+  const border = Math.max(0, 1 - injectProb - unrel)
+  return { choice, probabilities: { inject: injectProb, borderline: border, unrelated: Math.min(1, unrel) } }
 }
 
 function createStubLlmAdapter(replyText: string): { adapter: AuxiliaryLlmAdapter; calls: number } {
@@ -145,15 +182,16 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
     expect(openaiEmb.endpoint).toBe('')
   })
 
-  it('sends valid /v1beta/decisions noul wire payloads and fails open on HTTP, schema, or timeout errors', async () => {
+  it('sends valid /v1beta/decisions noul and choice wire payloads and fails open on errors', async () => {
     const recorded: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = []
+    let nextBody: unknown = noulPayload({ isGreeting: 0.9963 }, 141)
     const okFetch: FetchLike = async (input, init) => {
       recorded.push({
         url: String(input),
         headers: (init?.headers ?? {}) as Record<string, string>,
         body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
       })
-      return jsonResponse(noulPayload({ isGreeting: 0.9963 }, 141))
+      return jsonResponse(nextBody)
     }
 
     const client = new DecisionClient(okFetch)
@@ -171,6 +209,38 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
     expect(recorded[0]!.body['model']).toBe('gemini-decision-2')
     const q = (recorded[0]!.body['questions'] as Record<string, { type: string; instructions: string }>)['isGreeting']
     expect(q?.type).toBe('noul')
+
+    // Native choice wire payload + parsing (requires both instructions and criteria per Gemini Decisions API)
+    nextBody = choicePayload({ action: { choice: 'clean', probabilities: { clean: 0.97, curate: 0.03 } } }, 188)
+    const choiceRes = await client.evaluateChoice({
+      input: 'Check category health',
+      questions: { action: { instructions: 'Decide if cleanup is needed.', criteria: { clean: 'No work needed', curate: 'Needs cleanup' } } },
+      config: cfg,
+    })
+    expect(choiceRes.ok).toBe(true)
+    if (choiceRes.ok) {
+      expect(choiceRes.answers['action']?.choice).toBe('clean')
+      expect(choiceRes.answers['action']?.confidence).toBeCloseTo(0.97, 3)
+      expect(choiceRes.answers['action']?.probabilities['curate']).toBeCloseTo(0.03, 3)
+      expect(choiceRes.totalInputTokens).toBe(188)
+    }
+    const sentChoiceQ = (
+      recorded[1]!.body['questions'] as Record<string, { type: string; instructions: string; criteria: Record<string, string> }>
+    )['action']
+    expect(sentChoiceQ?.type).toBe('choice')
+    expect(sentChoiceQ?.instructions).toBe('Decide if cleanup is needed.')
+    expect(Object.keys(sentChoiceQ?.criteria ?? {})).toEqual(['clean', 'curate'])
+
+    // Invalid choice key fails open cleanly
+    const unknownChoiceClient = new DecisionClient(async () =>
+      jsonResponse(choicePayload({ action: { choice: 'invented', probabilities: { clean: 0.5, curate: 0.5 } } })),
+    )
+    const badChoiceRes = await unknownChoiceClient.evaluateChoice({
+      input: 'Check',
+      questions: { action: { instructions: 'Pick one.', criteria: { clean: 'a', curate: 'b' } } },
+      config: cfg,
+    })
+    expect(badChoiceRes.ok).toBe(false)
 
     // HTTP 503 fails open cleanly
     const errClient = new DecisionClient(async () => jsonResponse('upstream down', 503, 'Service Unavailable'))
@@ -191,12 +261,13 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
     expect(slowRes.ok).toBe(false)
   })
 
-  it('supports off, shadow (with JSONL diff), active (suppress false positive + rescue borderline), and fail-open in runAutoSearchRecall', async () => {
+  it('supports off, shadow, active (native 3-way choice + unified active logs), cross-project tightening, and fail-open in runAutoSearchRecall', async () => {
     const dir = makeTempDir('mm-decision-autosearch-')
-    const shadowLogPath = join(dir, 'decision-shadow.jsonl')
+    const decisionLogPath = join(dir, 'decision-events.jsonl')
     let decisionCalls = 0
     let failDecision = false
-    let probById = new Map<number, number>()
+    let lastRequestInput = ''
+    let verdictById = new Map<number, { choice: 'inject' | 'borderline' | 'unrelated'; injectProb: number }>()
 
     const mockFetch: FetchLike = async (input, init) => {
       const url = String(input)
@@ -204,16 +275,25 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       decisionCalls += 1
       if (failDecision) return jsonResponse('timeout', 504, 'Gateway Timeout')
 
-      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string; questions: Record<string, unknown> }
-      const probs: Record<string, number> = {}
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        input: string
+        questions: Record<string, { type: string; instructions: string; criteria: Record<string, string> }>
+      }
+      lastRequestInput = body.input
+      const spec: Record<string, { choice: string; probabilities: Record<string, number> }> = {}
       const lines = body.input.split('\n')
-      for (const qKey of Object.keys(body.questions)) {
+      for (const [qKey, qDef] of Object.entries(body.questions)) {
+        expect(qDef.type).toBe('choice')
+        expect(typeof qDef.instructions).toBe('string')
+        expect(qDef.instructions.length).toBeGreaterThan(0)
+        expect(Object.keys(qDef.criteria)).toEqual(['inject', 'borderline', 'unrelated'])
         const line = lines.find(l => l.startsWith(`[${qKey}]`)) ?? ''
         const idMatch = /#(\d+)/.exec(line)
         const id = idMatch ? Number(idMatch[1]) : -1
-        probs[qKey] = probById.get(id) ?? 0.1
+        const cfgVerdict = verdictById.get(id) ?? { choice: 'unrelated' as const, injectProb: 0.05 }
+        spec[qKey] = autoChoice(cfgVerdict.choice, cfgVerdict.injectProb)
       }
-      return jsonResponse(noulPayload(probs, 320))
+      return jsonResponse(choicePayload(spec, 320))
     }
 
     const engine = new MemoryEngine(
@@ -226,7 +306,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
           model: 'gemini-decision-2',
           apiKey: 'ak-1',
           timeoutMs: 1500,
-          autoSearchThreshold: 0.65,
+          autoSearchThreshold: 0.5,
           autoSearchGate: true,
           backgroundGate: true,
         },
@@ -248,14 +328,13 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         content: 'OpenClaw knowledge plugin vault architecture stores markdown claims with recall-gate.',
         importance: 90,
       }).memory
-      // Borderline memory (~0.44) that misses baseline 0.50 but passes preGateFloor 0.38
+      // Borderline retrieval memory (~0.44) that misses baseline 0.50 but is forwarded in Top-K
       const borderlineMatch = engine.writeMemory({
         projectId: proj.projectId,
         category: 'PROJECT_RULES',
         content: 'OpenClaw knowledge plugin vault entities link claims across meetings cleanly.',
         importance: 85,
       }).memory
-      // Seed unrelated background memories so IDF specificity reflects a realistic project pool
       for (let i = 0; i < 10; i++) {
         engine.writeMemory({
           projectId: proj.projectId,
@@ -265,10 +344,10 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         })
       }
 
-      probById = new Map([
-        [falsePos.id, 0.06],
-        [trueMatch.id, 0.94],
-        [borderlineMatch.id, 0.88],
+      verdictById = new Map([
+        [falsePos.id, { choice: 'unrelated', injectProb: 0.04 }],
+        [trueMatch.id, { choice: 'inject', injectProb: 0.94 }],
+        [borderlineMatch.id, { choice: 'inject', injectProb: 0.88 }],
       ])
 
       const query = 'knowledge plugin vault architecture'
@@ -287,35 +366,28 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       expect(offRes!.hint.qualifiedHits.some(h => h.id === borderlineMatch.id)).toBe(false)
       expect(decisionCalls).toBe(0)
 
-      // 2. mode='shadow' returns exact baseline result AND logs diff JSONL (suppressed falsePos + promoted borderlineMatch)
+      // 2. mode='shadow' returns exact baseline result AND logs diff JSONL
       await engine.updateSettings({ decision: { mode: 'shadow' } })
       const shadowRes = await runAutoSearchRecall(engine, {
         sessionId: 'sess-shadow',
         projectId: proj.projectId,
         sourceHarness: 'agy',
         rawPrompt: query,
-        shadowLogPath,
+        decisionLogPath,
         commitState: false,
       })
       expect(decisionCalls).toBe(1)
       expect(shadowRes?.decisionApplied).toBe(false)
       expect(shadowRes?.hint.qualifiedHits.map(h => h.id)).toEqual(offRes?.hint.qualifiedHits.map(h => h.id))
 
-      const shadowLines = readFileSync(shadowLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
-      expect(shadowLines).toHaveLength(1)
-      expect(shadowLines[0]?.['stage']).toBe('auto-search')
-      expect(shadowLines[0]?.['ok']).toBe(true)
-      expect(shadowLines[0]?.['suppressedKeys']).toContain(`memory:${falsePos.id}`)
-      expect(shadowLines[0]?.['decisionKeys']).toContain(`memory:${trueMatch.id}`)
-      expect(shadowLines[0]?.['promotedKeys']).toContain(`memory:${borderlineMatch.id}`)
-
-      // 3. mode='active' suppresses falsePos (p=0.06), rescues borderlineMatch (p=0.88), ranks trueMatch (0.94) first
+      // 3. mode='active' suppresses falsePos, rescues borderlineMatch, ranks trueMatch first, AND logs active event!
       await engine.updateSettings({ decision: { mode: 'active' } })
       const activeRes = await runAutoSearchRecall(engine, {
         sessionId: 'sess-active',
         projectId: proj.projectId,
         sourceHarness: 'agy',
         rawPrompt: query,
+        decisionLogPath,
         commitState: false,
       })
       expect(decisionCalls).toBe(2)
@@ -324,46 +396,89 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       expect(activeRes?.hint.text).toContain('rel=0.94')
       expect(activeRes?.hint.text).toContain('rel=0.88')
 
-      // 4. mode='active' with ALL candidates low-probability suppresses injection completely (returns null)
-      probById = new Map([
-        [falsePos.id, 0.05],
-        [trueMatch.id, 0.12],
-        [borderlineMatch.id, 0.09],
+      // 4. Cross-project tightening: enforces choice==='inject' AND P(inject) >= max(threshold, 0.60)
+      verdictById = new Map([
+        [falsePos.id, { choice: 'borderline', injectProb: 0.42 }],
+        [trueMatch.id, { choice: 'inject', injectProb: 0.62 }], // passes >= 0.60
+        [borderlineMatch.id, { choice: 'inject', injectProb: 0.55 }], // passes same-project (0.50), blocked cross-project (< 0.60)
+      ])
+      const crossRes = await runAutoSearchRecall(engine, {
+        sessionId: 'sess-cross',
+        projectId: proj.projectId,
+        sourceHarness: 'agy',
+        rawPrompt: query,
+        isGlobalOnly: true,
+        decisionLogPath,
+        commitState: false,
+      })
+      expect(lastRequestInput).toContain('cross-project')
+      expect(crossRes?.decisionApplied).toBe(true)
+      expect(crossRes?.effectiveThreshold).toBe(0.6)
+      expect(crossRes?.hint.qualifiedHits.map(h => h.id)).toEqual([trueMatch.id])
+
+      // 5. mode='active' with ALL candidates non-inject suppresses injection completely (returns null)
+      verdictById = new Map([
+        [falsePos.id, { choice: 'unrelated', injectProb: 0.05 }],
+        [trueMatch.id, { choice: 'borderline', injectProb: 0.31 }],
+        [borderlineMatch.id, { choice: 'unrelated', injectProb: 0.09 }],
       ])
       const suppressedRes = await runAutoSearchRecall(engine, {
         sessionId: 'sess-suppressed',
         projectId: proj.projectId,
         sourceHarness: 'agy',
         rawPrompt: query,
+        decisionLogPath,
         commitState: false,
       })
       expect(suppressedRes).toBeNull()
 
-      // 5. mode='active' fail-open on HTTP 504 returns exact baselineGate result (never leaks expanded hits)
+      // 6. mode='active' fail-open on HTTP 504 returns exact baselineGate result AND records fallbackUsed=true
       failDecision = true
       const fallbackRes = await runAutoSearchRecall(engine, {
         sessionId: 'sess-fallback',
         projectId: proj.projectId,
         sourceHarness: 'agy',
         rawPrompt: query,
+        decisionLogPath,
         commitState: false,
       })
       expect(fallbackRes?.decisionApplied).toBe(false)
       expect(fallbackRes?.hint.qualifiedHits.map(h => h.id)).toEqual(offRes?.hint.qualifiedHits.map(h => h.id))
+
+      // Verify unified JSONL captured shadow + all active + fallback events
+      const lines = readFileSync(decisionLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(lines).toHaveLength(5)
+      expect(lines.map(l => l['mode'])).toEqual(['shadow', 'active', 'active', 'active', 'active'])
+      expect(lines[1]?.['suppressedKeys']).toContain(`memory:${falsePos.id}`)
+      expect(lines[1]?.['promotedKeys']).toContain(`memory:${borderlineMatch.id}`)
+      expect(lines[2]?.['crossProject']).toBe(true)
+      expect(lines[2]?.['decisionThreshold']).toBe(0.6)
+      expect(lines[4]?.['ok']).toBe(false)
+      expect(lines[4]?.['fallbackUsed']).toBe(true)
     } finally {
       engine.dispose()
     }
   })
 
-  it('gates Extractor pre-extract and post-extract facts in active/shadow modes and respects skipDecisionGate', async () => {
+  it('gates Extractor pre-extract and post-extract via native choice in active/shadow modes and logs both', async () => {
     const dir = makeTempDir('mm-decision-extract-')
-    const shadowLogPath = join(dir, 'decision-shadow.jsonl')
-    let nextDecisionProbs: Array<Record<string, number>> = []
+    const decisionLogPath = join(dir, 'decision-events.jsonl')
+    const recordedQuestions: Array<Record<string, unknown>> = []
+    let nextChoiceSpecs: Array<Record<string, { choice: string; probabilities: Record<string, number> }>> = []
 
-    const mockFetch: FetchLike = async () => {
-      const probs = nextDecisionProbs.shift()
-      if (!probs) return jsonResponse('unexpected', 500)
-      return jsonResponse(noulPayload(probs, 220))
+    const mockFetch: FetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        questions: Record<string, { type: string; instructions: string; criteria: Record<string, string> }>
+      }
+      for (const qDef of Object.values(body.questions)) {
+        expect(qDef.type).toBe('choice')
+        expect(typeof qDef.instructions).toBe('string')
+        expect(qDef.instructions.length).toBeGreaterThan(0)
+      }
+      recordedQuestions.push(body.questions)
+      const spec = nextChoiceSpecs.shift()
+      if (!spec) return jsonResponse('unexpected', 500)
+      return jsonResponse(choicePayload(spec, 220))
     }
 
     const engine = new MemoryEngine(
@@ -387,18 +502,21 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         { seq: 2, role: 'assistant' as const, text: 'A B-tree stores sorted keys in fixed-size pages updated in place for fast point reads, whereas an LSM-tree buffers writes sequentially in memory and flushes immutable SSTables compacted in the background.' },
       ]
 
-      // 1. Active Pre-Extract skips pure conceptual Q&A without calling LLM
+      // 1. Active Pre-Extract skips pure conceptual Q&A via native choice verdict='skip_trivial'
       const stub1 = createStubLlmAdapter('<extract><facts></facts></extract>')
       const extractor1 = new SessionExtractor(engine, stub1.adapter)
-      nextDecisionProbs = [{ has_durable_fact: 0.08, has_substantive_episode: 0.12, wrong_project_only: 0.05 }]
+      nextChoiceSpecs = [
+        { action: { choice: 'skip_trivial', probabilities: { extract: 0.06, skip_trivial: 0.91, skip_wrong_project: 0.03 } } },
+      ]
       const skipRes = await extractor1.extractTranscript({
         sessionId: 'sess-qa',
         projectId: proj.projectId,
         entries,
         force: true,
+        decisionLogPath,
       })
       expect(skipRes.status).toBe('skipped')
-      expect(skipRes.reason).toContain('decision-gate')
+      expect(skipRes.reason).toContain('skip_trivial')
       expect(stub1.calls).toBe(0)
       expect(engine.getSessionState('sess-qa')?.lastExtractedSeq).toBe(2)
 
@@ -420,7 +538,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       expect(manualRes.status).toBe('extracted')
       expect(stubManual.calls).toBe(1)
 
-      // 3. Active Post-Extract filters noise + sensitive leak + semantic dup, while preserving durable fact
+      // 3. Active Post-Extract routes directly by native 4-way quality + 2-way conflict choice
       const stubPost = createStubLlmAdapter([
         '<extract>',
         '  <episode type="work" importance="75"><title>Added Decision Gate</title><summary>Integrated Decision 2 client with fail-open timeout.</summary></episode>',
@@ -433,15 +551,17 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         '</extract>',
       ].join('\n'))
       const extractorPost = new SessionExtractor(engine, stubPost.adapter)
-      nextDecisionProbs = [
-        // Pre-Extract: passes
-        { has_durable_fact: 0.92, has_substantive_episode: 0.90, wrong_project_only: 0.02 },
-        // Post-Extract: f0 keep, f1 noise drop, f2 sensitive drop, f3 semantic dup
+      nextChoiceSpecs = [
+        { action: { choice: 'extract', probabilities: { extract: 0.94, skip_trivial: 0.04, skip_wrong_project: 0.02 } } },
         {
-          f0_ephemeral_noise: 0.04, f0_duplicate: 0.08, f0_sensitive: 0.01, f0_conflicts: 0.05,
-          f1_ephemeral_noise: 0.93, f1_duplicate: 0.02, f1_sensitive: 0.01, f1_conflicts: 0.01,
-          f2_ephemeral_noise: 0.10, f2_duplicate: 0.02, f2_sensitive: 0.96, f2_conflicts: 0.01,
-          f3_ephemeral_noise: 0.05, f3_duplicate: 0.88, f3_sensitive: 0.01, f3_conflicts: 0.02,
+          f0_quality: { choice: 'keep', probabilities: { keep: 0.93, duplicate: 0.03, noise: 0.03, sensitive: 0.01 } },
+          f0_conflict: { choice: 'compatible', probabilities: { compatible: 0.95, conflict: 0.05 } },
+          f1_quality: { choice: 'noise', probabilities: { keep: 0.04, duplicate: 0.02, noise: 0.93, sensitive: 0.01 } },
+          f1_conflict: { choice: 'compatible', probabilities: { compatible: 0.99, conflict: 0.01 } },
+          f2_quality: { choice: 'sensitive', probabilities: { keep: 0.02, duplicate: 0.01, noise: 0.02, sensitive: 0.95 } },
+          f2_conflict: { choice: 'compatible', probabilities: { compatible: 0.98, conflict: 0.02 } },
+          f3_quality: { choice: 'duplicate', probabilities: { keep: 0.06, duplicate: 0.90, noise: 0.03, sensitive: 0.01 } },
+          f3_conflict: { choice: 'compatible', probabilities: { compatible: 0.97, conflict: 0.03 } },
         },
       ]
       const postRes = await extractorPost.extractTranscript({
@@ -449,6 +569,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         projectId: proj.projectId,
         entries,
         force: true,
+        decisionLogPath,
       })
       expect(postRes.status).toBe('extracted')
       expect(postRes.factsPromoted).toBe(1)
@@ -466,36 +587,70 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         '</extract>',
       ].join('\n'))
       const extractorShadow = new SessionExtractor(engine, stubShadow.adapter)
-      nextDecisionProbs = [
-        { has_durable_fact: 0.10, has_substantive_episode: 0.10, wrong_project_only: 0.02 },
-        { f0_ephemeral_noise: 0.90, f0_duplicate: 0.05, f0_sensitive: 0.01, f0_conflicts: 0.01 },
+      nextChoiceSpecs = [
+        { action: { choice: 'skip_trivial', probabilities: { extract: 0.10, skip_trivial: 0.88, skip_wrong_project: 0.02 } } },
+        {
+          f0_quality: { choice: 'noise', probabilities: { keep: 0.05, duplicate: 0.03, noise: 0.91, sensitive: 0.01 } },
+          f0_conflict: { choice: 'compatible', probabilities: { compatible: 0.98, conflict: 0.02 } },
+        },
       ]
       const shadowRes = await extractorShadow.extractTranscript({
         sessionId: 'sess-shadow-ext',
         projectId: proj.projectId,
         entries,
         force: true,
-        shadowLogPath,
+        decisionLogPath,
       })
       expect(shadowRes.status).toBe('extracted')
       expect(shadowRes.factsPromoted).toBe(1)
       expect(stubShadow.calls).toBe(1)
-      const logs = readFileSync(shadowLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
-      expect(logs.map(l => l['stage'])).toEqual(['extract-pre', 'extract-post'])
-      expect(logs[0]?.['wouldSkip']).toBe(true)
+
+      const logs = readFileSync(decisionLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(logs.map(l => `${l['mode']}:${l['stage']}`)).toEqual([
+        'active:extract-pre',
+        'active:extract-pre',
+        'active:extract-post',
+        'shadow:extract-pre',
+        'shadow:extract-post',
+      ])
+      expect(logs[0]?.['skipped']).toBe(true)
+      expect(logs[2]?.['keptCount']).toBe(1)
+      expect(logs[2]?.['droppedCount']).toBe(2)
+      expect(logs[2]?.['deduplicatedCount']).toBe(1)
+      expect(logs[3]?.['wouldSkip']).toBe(true)
+      expect(logs[3]?.['skipped']).toBe(false)
+      expect(recordedQuestions.length).toBe(5)
     } finally {
       engine.dispose()
     }
   })
 
-  it('skips scheduled Dreamer curate LLM on clean categories while advancing signature, and bypasses pre-check on manual runs', async () => {
+  it('skips scheduled Dreamer curate LLM on clean categories via native 2-way choice and logs active telemetry', async () => {
     const dir = makeTempDir('mm-decision-dreamer-')
+    const decisionLogPath = join(dir, 'decision-events.jsonl')
     let decisionCalls = 0
-    let probs = { needs_consolidation: 0.12, has_obsolete_or_conflict: 0.08 }
+    let nextVerdict: 'clean' | 'curate' = 'clean'
 
-    const mockFetch: FetchLike = async () => {
+    const mockFetch: FetchLike = async (_input, init) => {
       decisionCalls += 1
-      return jsonResponse(noulPayload(probs, 260))
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        questions: Record<string, { type: string; instructions: string; criteria: Record<string, string> }>
+      }
+      expect(body.questions['action']?.type).toBe('choice')
+      expect(typeof body.questions['action']?.instructions).toBe('string')
+      expect((body.questions['action']?.instructions ?? '').length).toBeGreaterThan(0)
+      expect(Object.keys(body.questions['action']?.criteria ?? {})).toEqual(['clean', 'curate'])
+      return jsonResponse(
+        choicePayload(
+          {
+            action: {
+              choice: nextVerdict,
+              probabilities: nextVerdict === 'clean' ? { clean: 0.96, curate: 0.04 } : { clean: 0.12, curate: 0.88 },
+            },
+          },
+          260,
+        ),
+      )
     }
 
     const engine = new MemoryEngine(
@@ -526,7 +681,6 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       const stub = createStubLlmAdapter('<curate></curate>')
       const lease = engine.leases.acquire(`dream:memory:${proj.projectId}`, 60_000)!
       try {
-        // Scheduled run on clean category skips LLM and stamps modelUsed + [sig=...]
         const outcome = await executeDreamTask({
           engine,
           llmAdapter: stub.adapter,
@@ -534,6 +688,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
           projectId: proj.projectId,
           taskName: 'curate',
           trigger: 'scheduled',
+          decisionLogPath,
           lease,
         })
         expect(outcome.status).toBe('success')
@@ -552,6 +707,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
           projectId: proj.projectId,
           taskName: 'curate',
           trigger: 'manual',
+          decisionLogPath,
           lease,
         })
         expect(manualOutcome.status).toBe('success')
@@ -562,8 +718,16 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         lease.release()
       }
 
+      // Verify active Dreamer telemetry log was written
+      const dreamLogs = readFileSync(decisionLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(dreamLogs).toHaveLength(1)
+      expect(dreamLogs[0]?.['stage']).toBe('dream-curate-pre')
+      expect(dreamLogs[0]?.['mode']).toBe('active')
+      expect(dreamLogs[0]?.['verdict']).toBe('clean')
+      expect(dreamLogs[0]?.['skipped']).toBe(true)
+
       // Verify DreamerScheduler records scheduled clean pre-check and advances watermark
-      probs = { needs_consolidation: 0.05, has_obsolete_or_conflict: 0.05 }
+      nextVerdict = 'clean'
       const stub2 = createStubLlmAdapter('<curate></curate>')
       const scheduler = new DreamerScheduler(engine, stub2.adapter)
       const runs = await scheduler.tick()
@@ -573,6 +737,160 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       expect(stub2.calls).toBe(0)
     } finally {
       engine.dispose()
+    }
+  })
+
+  it('aggregates unified decision-events.jsonl telemetry and exposes decision.stats via RPC', async () => {
+    const dir = makeTempDir('mm-decision-stats-')
+    const logPath = join(dir, 'logs', 'decision-events.jsonl')
+    const now = Date.now()
+    const recentIso = (offsetMs: number) => new Date(now - offsetMs).toISOString()
+
+    // Write events across all 4 stages plus an old event outside window and a fail-open event
+    appendDecisionEventLog(
+      {
+        ts: recentIso(48 * 3_600_000), // outside 24h window
+        stage: 'auto-search',
+        mode: 'active',
+        ok: true,
+        latencyMs: 999,
+        inputTokens: 9999,
+        baselineKeys: ['memory:1'],
+        decisionKeys: [],
+        suppressedKeys: ['memory:1'],
+        promotedKeys: [],
+      },
+      { logPath },
+    )
+    appendDecisionEventLog(
+      {
+        ts: recentIso(60_000),
+        stage: 'auto-search',
+        mode: 'active',
+        ok: true,
+        fallbackUsed: false,
+        crossProject: true,
+        latencyMs: 500,
+        inputTokens: 1200,
+        baselineKeys: ['memory:1', 'episode:2'],
+        decisionKeys: ['memory:1', 'memory:3'],
+        suppressedKeys: ['episode:2'],
+        promotedKeys: ['memory:3'],
+      },
+      { logPath },
+    )
+    appendDecisionEventLog(
+      {
+        ts: recentIso(50_000),
+        stage: 'auto-search',
+        mode: 'active',
+        ok: true,
+        fallbackUsed: false,
+        latencyMs: 700,
+        inputTokens: 900,
+        baselineKeys: ['memory:9'],
+        decisionKeys: [],
+        suppressedKeys: ['memory:9'],
+        promotedKeys: [],
+      },
+      { logPath },
+    )
+    appendDecisionEventLog(
+      {
+        ts: recentIso(40_000),
+        stage: 'auto-search',
+        mode: 'active',
+        ok: false,
+        fallbackUsed: true,
+        latencyMs: 2000,
+        inputTokens: 0,
+        error: 'HTTP 504 timeout',
+      },
+      { logPath },
+    )
+    appendDecisionEventLog(
+      {
+        ts: recentIso(30_000),
+        stage: 'extract-pre',
+        mode: 'active',
+        ok: true,
+        fallbackUsed: false,
+        latencyMs: 420,
+        inputTokens: 1500,
+        verdict: 'skip_trivial',
+        skipped: true,
+      },
+      { logPath },
+    )
+    appendDecisionEventLog(
+      {
+        ts: recentIso(20_000),
+        stage: 'extract-post',
+        mode: 'active',
+        ok: true,
+        fallbackUsed: false,
+        latencyMs: 610,
+        inputTokens: 1100,
+        keptCount: 2,
+        droppedCount: 3,
+        deduplicatedCount: 1,
+      },
+      { logPath },
+    )
+    appendDecisionEventLog(
+      {
+        ts: recentIso(10_000),
+        stage: 'dream-curate-pre',
+        mode: 'active',
+        ok: true,
+        fallbackUsed: false,
+        latencyMs: 520,
+        inputTokens: 800,
+        category: 'NAMING',
+        verdict: 'clean',
+        skipped: true,
+      },
+      { logPath },
+    )
+
+    const summary = summarizeDecisionEventLog({ windowHours: 24, logPath, now, mode: 'active' })
+    expect(summary.mode).toBe('active')
+    expect(summary.totalCalls).toBe(6)
+    expect(summary.okCalls).toBe(5)
+    expect(summary.failedCalls).toBe(1)
+    expect(summary.fallbackCalls).toBe(1)
+    expect(summary.totalInputTokens).toBe(5500)
+    expect(summary.avgLatencyMs).toBe(Math.round((500 + 700 + 2000 + 420 + 610 + 520) / 6))
+    expect(summary.p95LatencyMs).toBe(2000)
+    expect(summary.autoSearchCalls).toBe(3)
+    expect(summary.autoSearchSuppressedHints).toBe(2)
+    expect(summary.autoSearchPromotedHints).toBe(1)
+    expect(summary.autoSearchEmptyAfterGate).toBe(1)
+    expect(summary.extractPreCalls).toBe(1)
+    expect(summary.extractPreSkipped).toBe(1)
+    expect(summary.extractPostCalls).toBe(1)
+    expect(summary.extractPostDropped).toBe(3)
+    expect(summary.extractPostDeduplicated).toBe(1)
+    expect(summary.dreamPreCalls).toBe(1)
+    expect(summary.dreamPreSkipped).toBe(1)
+    expect(summary.recentEvents).toHaveLength(6)
+    expect(summary.recentEvents[0]?.stage).toBe('dream-curate-pre')
+
+    // Verify RPC `decision.stats` uses MAGIC_MEMORY_HOME and attaches live engine decision.mode
+    const prevHome = process.env['MAGIC_MEMORY_HOME']
+    process.env['MAGIC_MEMORY_HOME'] = dir
+    const engine = new MemoryEngine({ dbPath: join(dir, 'memory.db'), decision: { mode: 'active' } })
+    try {
+      const rpc = await dispatchMagicMemoryAction(engine, 'decision.stats', { windowHours: 24 }, new AbortController().signal)
+      expect(rpc.ok).toBe(true)
+      const val = (rpc as { ok: true; value: DecisionTelemetrySummary }).value
+      expect(val.mode).toBe('active')
+      expect(val.totalCalls).toBe(6)
+      expect(val.extractPostDropped).toBe(3)
+    } finally {
+      engine.dispose()
+      if (prevHome === undefined) delete process.env['MAGIC_MEMORY_HOME']
+      else process.env['MAGIC_MEMORY_HOME'] = prevHome
     }
   })
 

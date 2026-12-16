@@ -21,6 +21,7 @@ import {
   type SearchSource,
   type SharedLlmConfig,
 } from '../shared/types.js'
+import { summarizeDecisionEventLog } from '../search/decision.js'
 import type { MemoryEngine } from './memory-engine.js'
 
 const VALID_CATEGORIES = new Set<string>(MEMORY_CATEGORIES)
@@ -215,6 +216,11 @@ export async function dispatchMagicMemoryAction(
         return ok(await engine.triggerProcessQueue(body['force'] === true, signal))
       case 'queue.requeue':
         return ok({ requeued: engine.turnQueue.requeueFailedTurns(nonEmptyStr(body['projectId'])) })
+      case 'decision.stats': {
+        const rawHours = finiteNum(body['windowHours'])
+        const windowHours = rawHours !== undefined ? Math.max(1, Math.min(168, Math.round(rawHours))) : 24
+        return ok(summarizeDecisionEventLog({ windowHours, mode: engine.getConfig().decision.mode }))
+      }
       case 'settings.get':
         return ok(await engine.getSettingsState())
       case 'settings.update':

@@ -12,17 +12,12 @@
 import { INTERNAL_CONFIG, type ResolvedConfig } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
-import { appendDecisionShadowLog } from '../search/decision.js'
+import { appendDecisionEventLog } from '../search/decision.js'
 import type { DreamFailureClass, DreamTaskName, MemoryRecord, ProjectMemoryCategory } from '../shared/types.js'
 import type { LeaseHandle } from '../storage/leases.js'
 import { readAttr, unescapeXml } from './extractor.js'
 
-const HIGHLIGHT_RETENTION_DAYS = 30
-const TURN_QUEUE_RETENTION_DAYS = 14
-const MIN_CATEGORY_CURATE_ITEMS = 4
 const DREAMER_DECISION_MIN_TIMEOUT_MS = 8_000
-const DREAMER_CURATE_CONSOLIDATION_SKIP_BELOW = 0.40
-const DREAMER_CURATE_OBSOLETE_SKIP_BELOW = 0.40
 const CURATE_CATEGORY_ORDER: readonly ProjectMemoryCategory[] = [
   'PROJECT_RULES',
   'CONSTRAINTS',
@@ -57,6 +52,7 @@ export interface DreamTaskParams {
   readonly projectId: string
   readonly taskName: DreamTaskName
   readonly trigger?: 'scheduled' | 'manual'
+  readonly decisionLogPath?: string
   readonly shadowLogPath?: string
   readonly lease: LeaseHandle
   readonly signal?: AbortSignal
@@ -98,10 +94,10 @@ export function runHousekeep(
 ): { readonly ok: true; readonly stats: HousekeepStats } | { readonly ok: false; readonly reason: 'lease_lost' } {
   const guarded = engine.leases.runLeaseGuardedWrite(lease, () => {
     const aged = engine.ageEpisodes(projectId, now)
-    const highlightsPruned = engine.pruneOldHighlights(HIGHLIGHT_RETENTION_DAYS, projectId, now)
-    const turnCutoff = now - TURN_QUEUE_RETENTION_DAYS * 86_400_000
+    const highlightsPruned = engine.pruneOldHighlights(INTERNAL_CONFIG.highlightRetentionDays, projectId, now)
+    const turnCutoff = now - INTERNAL_CONFIG.turnQueueRetentionDays * 86_400_000
     const turnsPruned =
-      engine.turnQueue.pruneProcessedTurns(TURN_QUEUE_RETENTION_DAYS, now)
+      engine.turnQueue.pruneProcessedTurns(INTERNAL_CONFIG.turnQueueRetentionDays, now)
       + Number(engine.storage.db.prepare("DELETE FROM turn_queue WHERE status = 'failed' AND created_at < ?").run(turnCutoff).changes)
     const leasesCleaned = engine.leases.cleanupStaleLeases().cleaned
     const totalMutations = aged.cooled + aged.archivedToHistoric + highlightsPruned + turnsPruned + leasesCleaned
@@ -190,7 +186,7 @@ function selectNextCurateCategory(
       uncuratedCount: last ? items.filter(m => m.updatedAt > last.finishedAt).length : items.length,
       newestUpdatedAt: items.reduce((mx, m) => Math.max(mx, m.updatedAt), 0),
     }
-  }).filter(c => c.items.length >= MIN_CATEGORY_CURATE_ITEMS)
+  }).filter(c => c.items.length >= INTERNAL_CONFIG.minCategoryCurateItems)
 
   if (candidates.length === 0) return null
   candidates.sort((a, b) => {
@@ -250,6 +246,7 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
     && config.decision.backgroundGate
     && engine.decisions.isConfigured(config)
   ) {
+    const eventLogPath = params.decisionLogPath ?? params.shadowLogPath
     const preRes = await engine.decisions.evaluateDreamCuratePreCheck({
       category: targetCategory,
       memories: targetItems,
@@ -258,28 +255,30 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
       signal,
     })
     if (preRes.ok) {
-      const isClean =
-        preRes.needsConsolidation < DREAMER_CURATE_CONSOLIDATION_SKIP_BELOW
-        && preRes.hasObsoleteOrConflict < DREAMER_CURATE_OBSOLETE_SKIP_BELOW
-      if (config.decision.mode === 'shadow') {
-        appendDecisionShadowLog(
-          {
-            stage: 'dream-curate-pre',
-            mode: 'shadow',
-            ok: true,
-            projectId,
-            category: targetCategory,
-            items: targetItems.length,
-            model: preRes.model,
-            latencyMs: preRes.latencyMs,
-            inputTokens: preRes.totalInputTokens,
-            wouldSkipLlm: isClean,
-            needsConsolidation: Number(preRes.needsConsolidation.toFixed(3)),
-            hasObsoleteOrConflict: Number(preRes.hasObsoleteOrConflict.toFixed(3)),
-          },
-          { logPath: params.shadowLogPath },
-        )
-      } else if (isClean) {
+      const isClean = preRes.verdict === 'clean'
+      const appliedSkip = config.decision.mode === 'active' && isClean
+      appendDecisionEventLog(
+        {
+          stage: 'dream-curate-pre',
+          mode: config.decision.mode,
+          ok: true,
+          fallbackUsed: false,
+          projectId,
+          category: targetCategory,
+          items: targetItems.length,
+          model: preRes.model,
+          latencyMs: preRes.latencyMs,
+          inputTokens: preRes.totalInputTokens,
+          verdict: preRes.verdict,
+          confidence: Number(preRes.confidence.toFixed(3)),
+          cleanProb: Number(preRes.cleanProb.toFixed(3)),
+          curateProb: Number(preRes.curateProb.toFixed(3)),
+          wouldSkipLlm: isClean,
+          skipped: appliedSkip,
+        },
+        { logPath: eventLogPath },
+      )
+      if (appliedSkip) {
         const postSig = readActiveMemorySignature(engine, projectId)
         return {
           status: 'success',
@@ -291,18 +290,20 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
           errorMessage: null,
         }
       }
-    } else if (config.decision.mode === 'shadow') {
-      appendDecisionShadowLog(
+    } else {
+      appendDecisionEventLog(
         {
           stage: 'dream-curate-pre',
-          mode: 'shadow',
+          mode: config.decision.mode,
           ok: false,
+          fallbackUsed: true,
           projectId,
           category: targetCategory,
           latencyMs: preRes.latencyMs,
+          inputTokens: 0,
           error: preRes.error,
         },
-        { logPath: params.shadowLogPath },
+        { logPath: eventLogPath },
       )
     }
   }

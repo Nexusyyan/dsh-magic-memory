@@ -59,6 +59,9 @@ export const INTERNAL_CONFIG = {
   dreamerMaxOutputTokens: 4096,
   dreamerTimeoutMs: 90_000,
   dreamerRecencyDays: 30,
+  highlightRetentionDays: 30,
+  turnQueueRetentionDays: 14,
+  minCategoryCurateItems: 4,
 } as const
 
 export interface MagicMemoryConfigInput {
@@ -107,7 +110,7 @@ export const DEFAULT_DECISION: Readonly<DecisionConfig> = {
   apiKey: '',
   apiKeyEnv: 'GEMINI_API_KEY',
   timeoutMs: 2_000,
-  autoSearchThreshold: 0.55,
+  autoSearchThreshold: 0.5,
   autoSearchGate: true,
   backgroundGate: true,
 }

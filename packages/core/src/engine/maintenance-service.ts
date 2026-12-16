@@ -3,7 +3,7 @@
  * WAL snapshot orchestration, and Route-B Dreamer schedule/run helpers (`@magic-memory/core`).
  */
 
-import { getDreamTaskIntervalMinutes } from '../config.js'
+import { INTERNAL_CONFIG, getDreamTaskIntervalMinutes } from '../config.js'
 import type { EmbeddingService } from '../search/embedding.js'
 import { tokenizeForSearch } from '../search/tokenizer.js'
 import {
@@ -29,10 +29,6 @@ import {
   type MemoryStore,
 } from './memory-store.js'
 import type { SettingsService } from './settings-service.js'
-
-const HIGHLIGHT_RETENTION_DAYS = 30
-const TURN_RETENTION_DAYS = 14
-const MIN_CATEGORY_CURATE_ITEMS = 4
 
 export interface MaintenanceServiceDeps {
   readonly storage: MemoryDatabase
@@ -204,7 +200,7 @@ export class MaintenanceService {
   }
 
   /** Prune `session_highlights` (and matching `session_highlights_fts` rows) older than `days` (default 30). */
-  pruneOldHighlights(days = HIGHLIGHT_RETENTION_DAYS, projectId?: string, now: number = Date.now()): number {
+  pruneOldHighlights(days: number = INTERNAL_CONFIG.highlightRetentionDays, projectId?: string, now: number = Date.now()): number {
     const cutoff = now - Math.max(0, days) * 86_400_000
     const where = projectId ? 'project_id = ? AND created_at < ?' : 'created_at < ?'
     const params: (string | number)[] = projectId ? [projectId, cutoff] : [cutoff]
@@ -252,8 +248,8 @@ export class MaintenanceService {
     if (taskName === 'housekeep') {
       const coolingCutoff = now - EPISODE_COOLING_AGE_DAYS * 86_400_000
       const historicCutoff = now - EPISODE_HISTORIC_AGE_DAYS * 86_400_000
-      const highlightCutoff = now - HIGHLIGHT_RETENTION_DAYS * 86_400_000
-      const turnCutoff = now - TURN_RETENTION_DAYS * 86_400_000
+      const highlightCutoff = now - INTERNAL_CONFIG.highlightRetentionDays * 86_400_000
+      const turnCutoff = now - INTERNAL_CONFIG.turnQueueRetentionDays * 86_400_000
 
       const ageableEpisodes = this.countQuery(
         `SELECT COUNT(*) AS cnt FROM session_episodes
@@ -288,7 +284,7 @@ export class MaintenanceService {
          )`,
       )
       .get(projectId) as { max_cat: number; total: number } | undefined
-    return Number(row?.max_cat ?? 0) >= MIN_CATEGORY_CURATE_ITEMS ? Number(row?.total ?? 0) : 0
+    return Number(row?.max_cat ?? 0) >= INTERNAL_CONFIG.minCategoryCurateItems ? Number(row?.total ?? 0) : 0
   }
 
   listRecentDreamRuns(projectId: string, limit = 20): DreamRunRecord[] {

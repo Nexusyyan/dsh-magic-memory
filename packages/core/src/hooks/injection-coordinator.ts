@@ -14,15 +14,14 @@ import {
   type RenderedAutoSearchHint,
   type RenderedBaselinePayload,
 } from '../prompt/builder.js'
-import { appendDecisionShadowLog } from '../search/decision.js'
+import { appendDecisionEventLog } from '../search/decision.js'
 import { applyEpisodeSessionThrottle, evaluateAutoSearchGate } from '../search/unified-search.js'
 import { GLOBAL_PROJECT_ID, type DecisionMode, type HarnessId, type UnifiedSearchHit } from '../shared/types.js'
 
 export const AUTO_SEARCH_EMBEDDING_TIMEOUT_MS = 4_000
 export const AUTO_SEARCH_DECISION_TIMEOUT_MS = 2_000
 export const AUTO_SEARCH_DECISION_MAX_CANDIDATES = 10
-export const AUTO_SEARCH_DECISION_PRE_FLOOR_DELTA = 0.12
-export const AUTO_SEARCH_DECISION_PRE_FLOOR_MIN = 0.35
+export const AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB = 0.6
 export const AUTO_SEARCH_SAME_SESSION_PENALTY = 0.07
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP = 0.04
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP = 0.64
@@ -114,6 +113,7 @@ export interface AutoSearchRecallParams {
   readonly isGlobalOnly?: boolean
   readonly maxEmbeddingTimeoutMs?: number
   readonly maxDecisionTimeoutMs?: number
+  readonly decisionLogPath?: string
   readonly shadowLogPath?: string
   readonly signal?: AbortSignal
   readonly commitState?: boolean
@@ -198,13 +198,10 @@ export async function runAutoSearchRecall(
   let decisionApplied = false
 
   if (decisionEnabled && searchRes.hits.length > 0) {
-    const preGateFloor = Math.max(
-      AUTO_SEARCH_DECISION_PRE_FLOOR_MIN,
-      effectiveThreshold - AUTO_SEARCH_DECISION_PRE_FLOOR_DELTA,
-    )
+    // Forward pure Top-K above-noise candidates directly into native 3-way choice (zero pre-floor magic numbers)
     const candidates = applyEpisodeSessionThrottle(searchRes.hits, 1)
-      .filter(h => h.score >= preGateFloor)
       .slice(0, AUTO_SEARCH_DECISION_MAX_CANDIDATES)
+    const eventLogPath = params.decisionLogPath ?? params.shadowLogPath
 
     if (candidates.length > 0) {
       const projectRecord = params.projectId !== GLOBAL_PROJECT_ID ? engine.getProject(params.projectId) : null
@@ -216,70 +213,87 @@ export async function runAutoSearchRecall(
         query,
         projectLabel,
         candidates,
+        crossProject: useCrossProject,
         config: cfg,
         timeoutMs: Math.min(cfg.decision.timeoutMs, maxDecisionTimeoutMs),
         signal: params.signal,
       })
 
       if (decRes.ok) {
-        const decisionThreshold = cfg.decision.autoSearchThreshold
+        const decisionThreshold = useCrossProject
+          ? Math.max(cfg.decision.autoSearchThreshold, AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB)
+          : cfg.decision.autoSearchThreshold
         const scored: UnifiedSearchHit[] = candidates
+          .filter(hit => {
+            const d = decRes.decisionsByKey.get(`${hit.source}:${hit.id}`)
+            return d !== undefined && d.choice === 'inject' && d.injectProb >= decisionThreshold
+          })
           .map(hit => {
             const prob = decRes.scoresByKey.get(`${hit.source}:${hit.id}`) ?? 0
             return { ...hit, decisionScore: prob }
           })
-          .filter(hit => (hit.decisionScore ?? 0) >= decisionThreshold)
           .sort((a, b) => (b.decisionScore ?? 0) - (a.decisionScore ?? 0) || b.score - a.score)
         const decisionSelected = applyEpisodeSessionThrottle(scored, 1).slice(0, cfg.autoSearch.maxHints)
 
-        if (cfg.decision.mode === 'shadow') {
-          const baselineKeys = baselineGate.qualifiedHits.map(h => `${h.source}:${h.id}`)
-          const decisionKeys = decisionSelected.map(h => `${h.source}:${h.id}`)
-          const baselineSet = new Set(baselineKeys)
-          const decisionSet = new Set(decisionKeys)
-          appendDecisionShadowLog(
-            {
-              stage: 'auto-search',
-              mode: 'shadow',
-              ok: true,
-              projectId: params.projectId,
-              sessionId: params.sessionId,
-              queryPreview: query.slice(0, 120),
-              model: decRes.model,
-              latencyMs: decRes.latencyMs,
-              inputTokens: decRes.totalInputTokens,
-              retrievalThreshold: effectiveThreshold,
-              decisionThreshold,
-              baselineKeys,
-              decisionKeys,
-              suppressedKeys: baselineKeys.filter(k => !decisionSet.has(k)),
-              promotedKeys: decisionKeys.filter(k => !baselineSet.has(k)),
-              candidates: candidates.map(h => ({
-                key: `${h.source}:${h.id}`,
+        const baselineKeys = baselineGate.qualifiedHits.map(h => `${h.source}:${h.id}`)
+        const decisionKeys = decisionSelected.map(h => `${h.source}:${h.id}`)
+        const baselineSet = new Set(baselineKeys)
+        const decisionSet = new Set(decisionKeys)
+
+        appendDecisionEventLog(
+          {
+            stage: 'auto-search',
+            mode: cfg.decision.mode,
+            ok: true,
+            fallbackUsed: false,
+            crossProject: useCrossProject,
+            projectId: params.projectId,
+            sessionId: params.sessionId,
+            queryPreview: query.slice(0, 120),
+            model: decRes.model,
+            latencyMs: decRes.latencyMs,
+            inputTokens: decRes.totalInputTokens,
+            retrievalThreshold: effectiveThreshold,
+            decisionThreshold,
+            baselineKeys,
+            decisionKeys,
+            suppressedKeys: baselineKeys.filter(k => !decisionSet.has(k)),
+            promotedKeys: decisionKeys.filter(k => !baselineSet.has(k)),
+            candidates: candidates.map(h => {
+              const key = `${h.source}:${h.id}`
+              const d = decRes.decisionsByKey.get(key)
+              return {
+                key,
                 score: Number(h.score.toFixed(3)),
-                decisionScore: Number((decRes.scoresByKey.get(`${h.source}:${h.id}`) ?? 0).toFixed(3)),
-              })),
-            },
-            { logPath: params.shadowLogPath },
-          )
-        } else {
+                choice: d?.choice ?? 'unrelated',
+                decisionScore: Number((d?.injectProb ?? 0).toFixed(3)),
+              }
+            }),
+          },
+          { logPath: eventLogPath },
+        )
+
+        if (cfg.decision.mode === 'active') {
           selectedHits = decisionSelected
           renderThreshold = decisionThreshold
           decisionApplied = true
         }
-      } else if (cfg.decision.mode === 'shadow') {
-        appendDecisionShadowLog(
+      } else {
+        appendDecisionEventLog(
           {
             stage: 'auto-search',
-            mode: 'shadow',
+            mode: cfg.decision.mode,
             ok: false,
+            fallbackUsed: true,
+            crossProject: useCrossProject,
             projectId: params.projectId,
             sessionId: params.sessionId,
             queryPreview: query.slice(0, 120),
             latencyMs: decRes.latencyMs,
+            inputTokens: 0,
             error: decRes.error,
           },
-          { logPath: params.shadowLogPath },
+          { logPath: eventLogPath },
         )
       }
     }
