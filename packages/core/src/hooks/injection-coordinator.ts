@@ -19,7 +19,7 @@ import { applyEpisodeSessionThrottle, evaluateAutoSearchGate } from '../search/u
 import { GLOBAL_PROJECT_ID, type DecisionMode, type HarnessId, type UnifiedSearchHit } from '../shared/types.js'
 
 export const AUTO_SEARCH_EMBEDDING_TIMEOUT_MS = 4_000
-export const AUTO_SEARCH_DECISION_TIMEOUT_MS = 2_000
+export const AUTO_SEARCH_DECISION_TIMEOUT_MS = 3_000
 export const AUTO_SEARCH_DECISION_MAX_CANDIDATES = 10
 export const AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB = 0.6
 export const AUTO_SEARCH_SAME_SESSION_PENALTY = 0.07

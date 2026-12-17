@@ -286,7 +286,11 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         expect(qDef.type).toBe('choice')
         expect(typeof qDef.instructions).toBe('string')
         expect(qDef.instructions.length).toBeGreaterThan(0)
+        expect(qDef.instructions.length).toBeLessThanOrEqual(80)
         expect(Object.keys(qDef.criteria)).toEqual(['inject', 'borderline', 'unrelated'])
+        for (const desc of Object.values(qDef.criteria)) {
+          expect(desc.length).toBeLessThanOrEqual(80)
+        }
         const line = lines.find(l => l.startsWith(`[${qKey}]`)) ?? ''
         const idMatch = /#(\d+)/.exec(line)
         const id = idMatch ? Number(idMatch[1]) : -1
@@ -412,6 +416,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         commitState: false,
       })
       expect(lastRequestInput).toContain('cross-project')
+      expect(lastRequestInput).toContain('<rubric>')
       expect(crossRes?.decisionApplied).toBe(true)
       expect(crossRes?.effectiveThreshold).toBe(0.6)
       expect(crossRes?.hint.qualifiedHits.map(h => h.id)).toEqual([trueMatch.id])
