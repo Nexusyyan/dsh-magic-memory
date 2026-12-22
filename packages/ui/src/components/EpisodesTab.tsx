@@ -6,6 +6,7 @@ import {
   HistoryEmptyIcon,
   formatShortTime,
   getEpisodeStatusLabel,
+  getEpisodeTypeLabel,
   useAsyncAction,
   useAsyncData,
 } from './ui-helpers.js'
@@ -34,7 +35,7 @@ export function EpisodesTab({
   const { data, loading } = useAsyncData(
     signal => api.listEpisodes({ projectId, limit: 40 }, signal),
     [api, projectId, refreshToken],
-    onError,
+    { enabled: projectId.length > 0, onError },
   )
   const episodes = data?.episodes ?? []
 
@@ -99,7 +100,7 @@ export function EpisodesTab({
                       {getEpisodeStatusLabel(t, ep.status)}
                     </span>
                   )}
-                  <span className="dmm-badge dmm-badge-accent">{ep.episodeType}</span>
+                  <span className="dmm-badge dmm-badge-accent">{getEpisodeTypeLabel(t, ep.episodeType)}</span>
                   <span className="dmm-badge dmm-badge-mono">
                     {t('episodes.importanceTag', { value: ep.importance })}
                   </span>
@@ -119,7 +120,7 @@ export function EpisodesTab({
               <div className="dmm-meta">
                 <span className="dmm-meta-files">{t('episodes.sessionTag', { id: ep.sessionId.slice(0, 8) })}</span>
                 <span>{t('episodes.seqRange', { start: ep.startSeq, end: ep.endSeq })}</span>
-                <span>{formatShortTime(ep.createdAt)}</span>
+                <span>{formatShortTime(ep.createdAt, t)}</span>
               </div>
             </article>
           ))}

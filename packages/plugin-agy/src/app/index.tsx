@@ -18,6 +18,7 @@ import {
   createMcpAppTransport,
   ensureMagicMemoryStyles,
   type McpAppLike,
+  type PanelTabKey,
 } from '@magic-memory/ui'
 
 type UiTheme = 'light' | 'dark'
@@ -31,6 +32,14 @@ function readStr(obj: Record<string, unknown>, keys: readonly string[]): string 
     const v = obj[k]
     if (typeof v === 'string' && v.trim().length > 0) return v.trim()
   }
+  return undefined
+}
+
+function normalizePanelTab(raw: string | undefined): PanelTabKey | undefined {
+  if (!raw) return undefined
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'memories' || lower === 'episodes' || lower === 'ops' || lower === 'settings') return lower
+  if (lower === 'dreamer' || lower === 'telemetry') return 'ops'
   return undefined
 }
 
@@ -56,6 +65,7 @@ export function MagicMemoryMcpApp(): React.ReactElement {
   const [locale, setLocale] = useState<UiLocale>(detectInitialLocale)
   const [viewportVariant, setViewportVariant] = useState<PanelVariant>(detectViewportVariant)
   const [explicitView, setExplicitView] = useState<PanelVariant | undefined>(undefined)
+  const [initialTab, setInitialTab] = useState<PanelTabKey | undefined>(undefined)
   const [projectId, setProjectId] = useState<string | undefined>(undefined)
   const [sessionId, setSessionId] = useState<string | undefined>(undefined)
   const refreshFnRef = useRef<(() => void) | null>(null)
@@ -96,9 +106,11 @@ export function MagicMemoryMcpApp(): React.ReactElement {
       const nextProj = readStr(obj, ['projectId', 'project_id'])
       const nextSess = readStr(obj, ['sessionId', 'session_id'])
       const nextView = readStr(obj, ['view', 'variant'])
+      const nextTab = normalizePanelTab(readStr(obj, ['tab', 'initialTab', 'initial_tab']))
       if (nextProj) setProjectId(nextProj)
       if (nextSess) setSessionId(nextSess)
       if (nextView === 'sidebar' || nextView === 'page') setExplicitView(nextView)
+      if (nextTab) setInitialTab(nextTab)
     }
 
     const app = new App({ name: 'Magic Memory', version: '0.2.0' }, {})
@@ -147,6 +159,7 @@ export function MagicMemoryMcpApp(): React.ReactElement {
     <MemoryPanel
       api={api}
       initialProjectId={projectId}
+      initialTab={initialTab}
       sessionId={sessionId}
       t={translator}
       variant={explicitView ?? viewportVariant}

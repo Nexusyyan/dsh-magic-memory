@@ -1,10 +1,11 @@
 /**
  * Typed client API caller and pluggable transports for `@magic-memory/ui`:
- * - `createFetchTransport(fetchImpl, route, authToken?)` for DSH Fetch bridge & Daemon Web UI
+ * - `createFetchTransport(fetchImpl, route, authToken?, onUnauthorized?)` for DSH Fetch bridge & Daemon Web UI
  * - `createMcpAppTransport(appLike, toolName)` for AGY MCP App (`callServerTool` with max-3 FIFO queue)
  */
 
 import type {
+  ConflictResolutionAction,
   DecisionTelemetrySummary,
   DoctorCheckResult,
   DreamRunRecord,
@@ -13,11 +14,15 @@ import type {
   MagicMemoryOverview,
   MagicMemorySettingsPatch,
   MemoryCategory,
+  MemoryHistoryResponse,
   MemoryRecord,
+  MemoryRevisionRecord,
   MemoryScope,
   MemoryStatus,
+  MemoryVerificationFilter,
   ProjectRecord,
   QueueProcessResult,
+  ResolveConflictResult,
   SearchSource,
   SessionEpisodeRecord,
   SettingsGetResponse,
@@ -76,16 +81,49 @@ function createAbortError(): Error {
 const isAbortError = (err: unknown): boolean =>
   typeof err === 'object' && err !== null && 'name' in err && (err as { name?: unknown }).name === 'AbortError'
 
+export interface FetchTransportOptions {
+  readonly onUnauthorized?: () => void
+}
+
 export function createFetchTransport(
   fetchImpl: typeof fetch = (input, init) => fetch(input, init),
   route: string = MAGIC_MEMORY_CLIENT_ROUTE,
   authToken?: string,
+  onUnauthorized?: (() => void) | FetchTransportOptions,
 ): MagicMemoryTransport {
+  const handleUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : onUnauthorized?.onUnauthorized
   return async (op, payload, signal) => {
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (authToken && authToken.trim().length > 0) headers['authorization'] = `Bearer ${authToken.trim()}`
     const res = await fetchImpl(route, { method: 'POST', headers, body: JSON.stringify({ op, payload }), signal })
-    if (!res.ok) return fail(`http/${res.status}`, `Magic Memory API request "${op}" failed with HTTP ${res.status}`)
+    if (!res.ok) {
+      if (res.status === 401) {
+        try { handleUnauthorized?.() } catch { /* ignore unauthorized callback error */ }
+      }
+      let code = `http/${res.status}`
+      let message = `Magic Memory API request "${op}" failed with HTTP ${res.status}`
+      try {
+        const errJson = (await res.json()) as unknown
+        if (isEnvelope(errJson) && !errJson.ok) {
+          if (errJson.error.code) code = errJson.error.code
+          if (errJson.error.message) message = errJson.error.message
+        } else if (typeof errJson === 'object' && errJson !== null) {
+          const errObj = (errJson as { error?: unknown }).error
+          if (typeof errObj === 'object' && errObj !== null) {
+            const c = (errObj as { code?: unknown }).code
+            const m = (errObj as { message?: unknown }).message
+            if (typeof c === 'string' && c.trim().length > 0) code = c.trim()
+            if (typeof m === 'string' && m.trim().length > 0) message = m.trim()
+          } else if (typeof (errJson as { message?: unknown }).message === 'string') {
+            const m = (errJson as { message: string }).message.trim()
+            if (m.length > 0) message = m
+          }
+        }
+      } catch {
+        // Non-JSON error response; keep fallback HTTP message
+      }
+      return fail(code, message)
+    }
     const json = (await res.json()) as unknown
     return isEnvelope(json)
       ? json
@@ -190,7 +228,14 @@ export class MagicMemoryApi {
   }
 
   listMemories(
-    params: { projectId?: string; scope?: 'project' | 'global' | 'all'; status?: MemoryStatus | 'all'; category?: MemoryCategory; limit?: number },
+    params: {
+      projectId?: string
+      scope?: 'project' | 'global' | 'all'
+      status?: MemoryStatus | 'all'
+      category?: MemoryCategory
+      verificationState?: MemoryVerificationFilter
+      limit?: number
+    },
     signal?: AbortSignal,
   ) {
     return this.invoke<{ projectId: string; memories: MemoryRecord[] }>('memories.list', params, signal)
@@ -225,6 +270,35 @@ export class MagicMemoryApi {
     return this.invoke<{ memory: MemoryRecord }>('memories.restore', params, signal)
   }
 
+  getMemoryHistory(params: { id: number; limit?: number }, signal?: AbortSignal) {
+    return this.invoke<MemoryHistoryResponse>('memories.history', params, signal)
+  }
+
+  listRecentRevisions(
+    params: { projectId?: string; allProjects?: boolean; limit?: number } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ revisions: MemoryRevisionRecord[] }>('revisions.recent', params, signal)
+  }
+
+  revertMemory(
+    params: { id: number; revisionId: number; target?: 'before' | 'after'; projectId?: string; reason?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<{ memory: MemoryRecord }>('memories.revert', params, signal)
+  }
+
+  unmergeMemory(params: { id: number; projectId?: string; reason?: string }, signal?: AbortSignal) {
+    return this.invoke<{ memory: MemoryRecord }>('memories.unmerge', params, signal)
+  }
+
+  resolveConflict(
+    params: { id: number; resolution: ConflictResolutionAction; projectId?: string; reason?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.invoke<ResolveConflictResult>('memories.resolveConflict', params, signal)
+  }
+
   listEpisodes(params: { projectId?: string; limit?: number }, signal?: AbortSignal) {
     return this.invoke<{ projectId: string; episodes: SessionEpisodeRecord[] }>('episodes.list', params, signal)
   }
@@ -233,7 +307,7 @@ export class MagicMemoryApi {
     return this.invoke<ExtractRunResult>('extract.now', params, signal)
   }
 
-  runDreamer(params: { projectId?: string; taskName?: DreamTaskName }, signal?: AbortSignal) {
+  runDreamer(params: { projectId?: string; allProjects?: boolean; taskName?: DreamTaskName }, signal?: AbortSignal) {
     return this.invoke<{ runs: DreamRunRecord[] }>('dreamer.run', params, signal)
   }
 

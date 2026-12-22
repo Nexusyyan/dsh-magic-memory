@@ -6,7 +6,7 @@
  * - Injects EN/ZH language, Light/Dark theme, and Sign Out controls via `MemoryPanel`'s `headerActions`.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   MagicMemoryApi,
@@ -21,6 +21,11 @@ const TOKEN_KEY = 'magic-memory:daemon-token'
 const THEME_KEY = 'magic-memory:theme'
 const LANG_KEY = 'magic-memory:lang'
 const DAEMON_API_ROUTE = '/api/magic-memory'
+const DAEMON_EVENTS_ROUTE = '/api/magic-memory/events'
+const SSE_CHANGE_DEBOUNCE_MS = 250
+const SSE_INITIAL_RETRY_MS = 2_000
+const SSE_MAX_RETRY_MS = 30_000
+const SSE_MAX_CONSECUTIVE_FAILURES = 6
 
 type ThemeMode = 'light' | 'dark'
 type LangMode = 'en' | 'zh'
@@ -76,8 +81,11 @@ function ThemeIcon({ dark }: { dark: boolean }) {
 export function DaemonWebApp(): React.ReactElement {
   const [token, setToken] = useState<string>(bootstrapTokenFromUrl)
   const [tokenDraft, setTokenDraft] = useState('')
+  const [authExpired, setAuthExpired] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme)
   const [lang, setLang] = useState<LangMode>(readInitialLang)
+  const [externalRefreshToken, setExternalRefreshToken] = useState(0)
+  const lastRevisionRef = useRef<number | null>(null)
 
   useEffect(() => {
     ensureMagicMemoryStyles()
@@ -97,20 +105,155 @@ export function DaemonWebApp(): React.ReactElement {
 
   useEffect(() => { writeStore(LANG_KEY, lang) }, [lang])
 
+  useEffect(() => {
+    if (!token || typeof EventSource === 'undefined') return
+    let disposed = false
+    let source: EventSource | null = null
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null
+    let retryDelayMs = SSE_INITIAL_RETRY_MS
+    let consecutiveFailures = 0
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer)
+        debounceTimer = null
+      }
+    }
+
+    const closeSource = () => {
+      if (source) {
+        source.close()
+        source = null
+      }
+    }
+
+    const scheduleRefresh = (rawData?: string) => {
+      if (disposed) return
+      if (rawData) {
+        try {
+          const parsed = JSON.parse(rawData) as { revision?: unknown }
+          if (typeof parsed.revision === 'number') {
+            if (lastRevisionRef.current !== null && parsed.revision <= lastRevisionRef.current) return
+            lastRevisionRef.current = parsed.revision
+          }
+        } catch {
+          // Non-JSON payload; still trigger refresh
+        }
+      }
+      if (debounceTimer !== null) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null
+        if (!disposed) setExternalRefreshToken(n => n + 1)
+      }, SSE_CHANGE_DEBOUNCE_MS)
+    }
+
+    const connect = () => {
+      if (disposed || source) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const es = new EventSource(DAEMON_EVENTS_ROUTE)
+      source = es
+
+      const onConnectedPayload = (ev: MessageEvent) => {
+        consecutiveFailures = 0
+        retryDelayMs = SSE_INITIAL_RETRY_MS
+        if (typeof ev.data !== 'string') return
+        try {
+          const parsed = JSON.parse(ev.data) as { type?: unknown; revision?: unknown }
+          if (typeof parsed.revision === 'number') {
+            if (parsed.type === 'change') {
+              scheduleRefresh(ev.data)
+            } else if (lastRevisionRef.current !== null && parsed.revision > lastRevisionRef.current) {
+              scheduleRefresh(ev.data)
+            } else {
+              lastRevisionRef.current = parsed.revision
+            }
+          }
+        } catch {
+          // Ignore malformed heartbeat/connected frame
+        }
+      }
+
+      es.addEventListener('open', () => {
+        consecutiveFailures = 0
+        retryDelayMs = SSE_INITIAL_RETRY_MS
+      })
+      es.addEventListener('message', onConnectedPayload)
+      es.addEventListener('change', (ev: Event) => {
+        consecutiveFailures = 0
+        retryDelayMs = SSE_INITIAL_RETRY_MS
+        scheduleRefresh((ev as MessageEvent).data)
+      })
+      es.addEventListener('error', () => {
+        if (disposed) return
+        if (es.readyState !== EventSource.CLOSED) return
+        closeSource()
+        consecutiveFailures += 1
+        if (consecutiveFailures > SSE_MAX_CONSECUTIVE_FAILURES) return
+        const delay = retryDelayMs
+        retryDelayMs = Math.min(SSE_MAX_RETRY_MS, retryDelayMs * 2)
+        if (reconnectTimer !== null) clearTimeout(reconnectTimer)
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          connect()
+        }, delay)
+      })
+    }
+
+    const onVisibilityChange = () => {
+      if (disposed) return
+      if (document.visibilityState === 'visible') {
+        consecutiveFailures = 0
+        retryDelayMs = SSE_INITIAL_RETRY_MS
+        if (!source) connect()
+      }
+    }
+
+    connect()
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    return () => {
+      disposed = true
+      clearTimers()
+      closeSource()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
+  }, [token])
+
   const handleTokenSubmit = useCallback((e: React.FormEvent) => {
     e.preventDefault()
     const cleaned = tokenDraft.trim()
     if (!cleaned) return
     writeStore(TOKEN_KEY, cleaned)
+    setAuthExpired(false)
     setToken(cleaned)
     setTokenDraft('')
   }, [tokenDraft])
 
-  const handleClearToken = useCallback(() => { writeStore(TOKEN_KEY, null); setToken('') }, [])
+  const handleClearToken = useCallback(() => {
+    writeStore(TOKEN_KEY, null)
+    setAuthExpired(false)
+    setToken('')
+  }, [])
+
+  const handleUnauthorized = useCallback(() => {
+    writeStore(TOKEN_KEY, null)
+    setAuthExpired(true)
+    setToken('')
+  }, [])
+
   const t = useMemo(() => createFallbackTranslator(lang), [lang])
   const api = useMemo(
-    () => (token ? new MagicMemoryApi(createFetchTransport(window.fetch.bind(window), DAEMON_API_ROUTE, token)) : null),
-    [token],
+    () => (token ? new MagicMemoryApi(createFetchTransport(window.fetch.bind(window), DAEMON_API_ROUTE, token, handleUnauthorized)) : null),
+    [token, handleUnauthorized],
   )
 
   const shellActions = (
@@ -132,7 +275,18 @@ export function DaemonWebApp(): React.ReactElement {
     </>
   )
 
-  if (api) return <MemoryPanel api={api} variant="page" theme={theme} t={t} headerActions={shellActions} />
+  if (api) {
+    return (
+      <MemoryPanel
+        api={api}
+        variant="page"
+        theme={theme}
+        t={t}
+        externalRefreshToken={externalRefreshToken}
+        headerActions={shellActions}
+      />
+    )
+  }
 
   return (
     <div className="dmm-page" data-dmm-theme={theme}>
@@ -147,6 +301,11 @@ export function DaemonWebApp(): React.ReactElement {
           </div>
           <h1 className="dmm-section-title">{t('daemon.authTitle')}</h1>
           <p className="dmm-section-desc" style={{ margin: 0 }}>{t('daemon.authDesc')}</p>
+          {authExpired && (
+            <div className="dmm-banner dmm-banner-error" role="alert" style={{ margin: 0 }} data-testid="daemon-auth-expired">
+              <span>{t('daemon.authExpired')}</span>
+            </div>
+          )}
           <form className="dmm-stack" onSubmit={handleTokenSubmit}>
             <input type="password" className="dmm-input" value={tokenDraft} onChange={e => setTokenDraft(e.target.value)} placeholder={t('daemon.authPlaceholder')} autoComplete="off" spellCheck={false} />
             <button type="submit" className="dmm-btn dmm-btn-primary">{t('daemon.authSubmit')}</button>

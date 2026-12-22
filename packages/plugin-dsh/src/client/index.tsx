@@ -7,7 +7,7 @@
  * 3. Conversation Top Header quick-open button (`conversation.session.header.actions`)
  */
 
-import React, { useCallback } from 'react'
+import React, { useCallback, useRef } from 'react'
 import {
   EN_DICT,
   MAGIC_MEMORY_NS,
@@ -111,9 +111,16 @@ export function apply(ctx: ClientContextLike): void {
   const RightSidebarTabBody: React.FC<SlotProps> = props => {
     const readTabInfo = props.useTabInfo ?? props.hooks?.tabInfo
     const tabInfo = readTabInfo ? readTabInfo() : undefined
+    const tabActions = tabInfo?.tab?.actions
+    const bindCommands = tabActions?.bindCommands
+    const actionsRef = useRef(tabActions)
+    actionsRef.current = tabActions
     const bindRefreshCommand = useCallback(
-      (refresh: () => void) => tabInfo?.tab?.actions?.bindCommands?.({ refresh }) ?? (() => {}),
-      [tabInfo],
+      (refresh: () => void) => {
+        if (!bindCommands) return () => {}
+        return bindCommands.call(actionsRef.current, { refresh }) ?? (() => {})
+      },
+      [bindCommands],
     )
     return (
       <MemoryPanel

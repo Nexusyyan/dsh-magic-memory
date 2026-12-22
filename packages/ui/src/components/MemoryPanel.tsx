@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { GLOBAL_PROJECT_ID, type MagicMemoryOverview, type ProjectRecord } from '@magic-memory/core/types'
 import type { MagicMemoryApi } from '../api.js'
 import { createFallbackTranslator, type MagicMemoryLocaleKey, type TranslateFn } from '../locales.js'
@@ -15,6 +15,8 @@ export interface MemoryPanelProps {
   api: MagicMemoryApi
   sessionId?: string
   initialProjectId?: string
+  initialTab?: PanelTabKey
+  externalRefreshToken?: number
   t?: TranslateFn
   variant?: 'sidebar' | 'page'
   theme?: 'light' | 'dark'
@@ -22,6 +24,8 @@ export interface MemoryPanelProps {
   headerActions?: React.ReactNode
   bindRefreshCommand?: (refresh: () => void) => () => void
 }
+
+const OPS_POLL_INTERVAL_MS = 25_000
 
 export function MagicMemoryIcon({ size = 16, className }: { size?: number; className?: string }): React.ReactElement {
   return (
@@ -58,6 +62,8 @@ export function MemoryPanel({
   api,
   sessionId,
   initialProjectId,
+  initialTab,
+  externalRefreshToken,
   t = DEFAULT_T,
   variant = 'sidebar',
   theme,
@@ -65,41 +71,132 @@ export function MemoryPanel({
   headerActions,
   bindRefreshCommand,
 }: MemoryPanelProps): React.ReactElement {
-  const [activeTab, setActiveTab] = useState<PanelTabKey>('memories')
+  const [activeTab, setActiveTab] = useState<PanelTabKey>(initialTab ?? 'memories')
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>(initialProjectId)
   const [projects, setProjects] = useState<ProjectRecord[]>([])
   const [overview, setOverview] = useState<MagicMemoryOverview | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [refreshToken, setRefreshToken] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
+  const resolvedProjectIdRef = useRef<string | undefined>(initialProjectId)
+  const prevInitialProjectIdRef = useRef<string | undefined>(initialProjectId)
+  const prevInitialTabRef = useRef<PanelTabKey | undefined>(initialTab)
+  const prevExternalRefreshRef = useRef<number | undefined>(externalRefreshToken)
+  const tabButtonRefs = useRef<Partial<Record<PanelTabKey, HTMLButtonElement | null>>>({})
+
   useEffect(() => { ensureMagicMemoryStyles(styleTarget) }, [styleTarget])
-  useEffect(() => { if (initialProjectId) setSelectedProjectId(initialProjectId) }, [initialProjectId])
+
+  useEffect(() => {
+    if (initialProjectId && initialProjectId !== prevInitialProjectIdRef.current) {
+      prevInitialProjectIdRef.current = initialProjectId
+      resolvedProjectIdRef.current = initialProjectId
+      setSelectedProjectId(initialProjectId)
+    }
+  }, [initialProjectId])
+
+  useEffect(() => {
+    if (initialTab && initialTab !== prevInitialTabRef.current) {
+      prevInitialTabRef.current = initialTab
+      setActiveTab(initialTab)
+      setError(null)
+    }
+  }, [initialTab])
+
+  useEffect(() => {
+    if (externalRefreshToken !== undefined && externalRefreshToken !== prevExternalRefreshRef.current) {
+      prevExternalRefreshRef.current = externalRefreshToken
+      setRefreshToken(n => n + 1)
+    }
+  }, [externalRefreshToken])
 
   const triggerRefresh = useCallback(() => setRefreshToken(n => n + 1), [])
   useEffect(() => (bindRefreshCommand ? bindRefreshCommand(triggerRefresh) : undefined), [bindRefreshCommand, triggerRefresh])
 
   useEffect(() => {
+    if (activeTab !== 'ops') return
+    let timer: ReturnType<typeof setInterval> | null = null
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer)
+        timer = null
+      }
+    }
+    const start = () => {
+      if (timer !== null) return
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      timer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          stop()
+          return
+        }
+        setRefreshToken(n => n + 1)
+      }, OPS_POLL_INTERVAL_MS)
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') start()
+      else stop()
+    }
+    start()
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    return () => {
+      stop()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
+  }, [activeTab])
+
+  useEffect(() => {
     const controller = new AbortController()
+    let settled = false
     setLoading(true)
-    api.getOverview({ projectId: selectedProjectId, sessionId }, controller.signal)
+    const targetProjectId = selectedProjectId ?? resolvedProjectIdRef.current
+    api.getOverview({ projectId: targetProjectId, sessionId }, controller.signal)
       .then(res => {
         if (controller.signal.aborted) return
+        if (res.overview.project?.projectId) {
+          resolvedProjectIdRef.current = res.overview.project.projectId
+        }
         setOverview(res.overview)
         setProjects(res.projects)
         setError(null)
-        if (!selectedProjectId && res.overview.project?.projectId) setSelectedProjectId(res.overview.project.projectId)
       })
-      .catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err)) })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
+      .catch(err => {
+        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err))
+      })
+      .finally(() => {
+        settled = true
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => {
+      if (!settled) controller.abort()
+    }
   }, [api, selectedProjectId, sessionId, refreshToken])
 
   const handleError = useCallback((msg: string) => setError(msg), [])
   const handleNotice = useCallback((msg: string) => { setNotice(msg); setError(null) }, [])
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx: number | null = null
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % TABS.length
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + TABS.length) % TABS.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = TABS.length - 1
+    if (nextIdx === null) return
+    e.preventDefault()
+    const nextTab = TABS[nextIdx]!.key
+    setActiveTab(nextTab)
+    setError(null)
+    tabButtonRefs.current[nextTab]?.focus()
+  }
+
   const activeProjectId = selectedProjectId ?? overview?.project?.projectId ?? ''
   const shared = { api, projectId: activeProjectId, t, refreshToken, onMutated: triggerRefresh, onError: handleError, onNotice: handleNotice }
+  const isInitialBootLoading = !overview && !error
 
   const panel = (
     <div className="dmm-root" data-testid="magic-memory-panel" data-variant={variant} data-dmm-theme={theme}>
@@ -119,7 +216,11 @@ export function MemoryPanel({
               className="dmm-select dmm-select-compact"
               aria-label={t('header.project')}
               value={activeProjectId}
-              onChange={e => setSelectedProjectId(e.target.value)}
+              onChange={e => {
+                const nextId = e.target.value
+                resolvedProjectIdRef.current = nextId
+                setSelectedProjectId(nextId)
+              }}
             >
               {projects.map(p => (
                 <option
@@ -141,16 +242,22 @@ export function MemoryPanel({
       </header>
 
       <nav className="dmm-tabs" role="tablist" aria-label={t('nav.ariaLabel')}>
-        {TABS.map(tab => {
+        {TABS.map((tab, idx) => {
           const badge = overview && tab.count ? tab.count(overview) : undefined
+          const selected = activeTab === tab.key
           return (
             <button
               key={tab.key}
+              ref={el => { tabButtonRefs.current[tab.key] = el }}
+              id={`dmm-tab-${tab.key}`}
               type="button"
               role="tab"
               className="dmm-tab"
-              aria-selected={activeTab === tab.key}
-              onClick={() => setActiveTab(tab.key)}
+              aria-selected={selected}
+              aria-controls={`dmm-tabpanel-${tab.key}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => { setActiveTab(tab.key); setError(null) }}
+              onKeyDown={e => handleTabKeyDown(e, idx)}
             >
               {tab.icon}
               <span>{t(tab.labelKey)}</span>
@@ -178,8 +285,13 @@ export function MemoryPanel({
         </div>
       )}
 
-      <main className="dmm-body">
-        {!overview && loading ? (
+      <main
+        className="dmm-body"
+        role="tabpanel"
+        id={`dmm-tabpanel-${activeTab}`}
+        aria-labelledby={`dmm-tab-${activeTab}`}
+      >
+        {isInitialBootLoading ? (
           <div className="dmm-empty"><p className="dmm-empty-desc">{t('header.loading')}</p></div>
         ) : activeTab === 'memories' ? (
           <MemoriesTab {...shared} sessionId={sessionId} />
@@ -188,7 +300,7 @@ export function MemoryPanel({
         ) : activeTab === 'settings' ? (
           <SettingsTab {...shared} />
         ) : overview ? (
-          <OpsTab {...shared} overview={overview} />
+          <OpsTab {...shared} overview={overview} projects={projects} />
         ) : (
           <div className="dmm-empty"><p className="dmm-empty-desc">{t('header.loading')}</p></div>
         )}

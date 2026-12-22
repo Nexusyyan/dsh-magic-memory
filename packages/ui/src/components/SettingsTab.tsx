@@ -1,19 +1,35 @@
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import type {
   AvailableModelInfo,
-  DecisionMode,
-  EmbeddingProviderMode,
-  MagicMemorySettingsPatch,
-  MagicMemorySettingsPayload,
   SettingsGetResponse,
   SettingsListHttpModelsResponse,
   SettingsTestDecisionResponse,
   SettingsTestEmbeddingResponse,
   SettingsTestLlmResponse,
-  SharedLlmMode,
 } from '@magic-memory/core/types'
 import type { MagicMemoryApi } from '../api.js'
 import type { TranslateFn } from '../locales.js'
+import {
+  AUTO_ROUTE_VALUE,
+  CUSTOM_ROUTE_VALUE,
+  EMBEDDING_PRESETS,
+  HTTP_LLM_PRESETS,
+  buildDecisionDraft,
+  buildEmbeddingDraft,
+  buildLlmDraft,
+  buildSettingsDraft,
+  buildSettingsPatch,
+  computeDecisionInheritsEmbedding,
+  decodeModelKey,
+  encodeModelKey,
+  getAuditCatalogForMode,
+  groupModelsByProvider,
+  isRouteInCatalog,
+  isSettingsDraftDirty,
+  resolveCatalogProvider,
+  validateSettingsDraft,
+  type SettingsDraftState,
+} from './settings-form.js'
 import { CheckMiniIcon, Segmented, useAsyncAction, useAsyncData } from './ui-helpers.js'
 
 export interface SettingsTabProps {
@@ -26,149 +42,30 @@ export interface SettingsTabProps {
   onNotice: (msg: string) => void
 }
 
-interface DraftState {
-  enabled: boolean
-  extractorEnabled: boolean
-  dreamerEnabled: boolean
-  autoSearchEnabled: boolean
-  autoSearchScoreThreshold: string
-  autoSearchMaxHints: string
-  routeProvider: string
-  routeModel: string
-  routeCustomMode: boolean
-  llmMode: SharedLlmMode
-  llmEndpoint: string
-  llmModel: string
-  llmApiKeyInput: string
-  llmClearApiKey: boolean
-  llmApiKeyEnv: string
-  acpModel: string
-  embeddingProvider: EmbeddingProviderMode
-  embeddingEndpoint: string
-  embeddingModel: string
-  embeddingApiKeyInput: string
-  embeddingClearApiKey: boolean
-  embeddingApiKeyEnv: string
-  decisionMode: DecisionMode
-  decisionEndpoint: string
-  decisionModel: string
-  decisionApiKeyInput: string
-  decisionClearApiKey: boolean
-  decisionApiKeyEnv: string
-  decisionTimeoutMs: string
-  decisionAutoSearchThreshold: string
-  decisionAutoSearchGate: boolean
-  decisionBackgroundGate: boolean
-}
-
-const AUTO_VALUE = '__auto__'
-const CUSTOM_VALUE = '__custom__'
-
-const HTTP_LLM_PRESETS = [
-  { label: 'Gemini API', endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash', env: 'GEMINI_API_KEY' },
-  { label: 'DeepSeek', endpoint: 'https://api.deepseek.com/v1', model: 'deepseek-chat', env: 'DEEPSEEK_API_KEY' },
-  { label: 'OpenAI', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini', env: 'OPENAI_API_KEY' },
-  { label: 'Ollama (Local)', endpoint: 'http://localhost:11434/v1', model: 'qwen2.5:7b', env: '' },
-] as const
-
-const EMBEDDING_PRESETS: readonly { readonly label: string; readonly provider: EmbeddingProviderMode; readonly endpoint: string; readonly model: string; readonly env: string }[] = [
-  { label: 'Gemini Native', provider: 'gemini', endpoint: 'https://generativelanguage.googleapis.com', model: 'gemini-embedding-2', env: 'GEMINI_API_KEY' },
-  { label: 'OpenAI', provider: 'openai-compatible', endpoint: 'https://api.openai.com/v1', model: 'text-embedding-3-small', env: 'OPENAI_API_KEY' },
-  { label: 'SiliconFlow', provider: 'openai-compatible', endpoint: 'https://api.siliconflow.cn/v1', model: 'BAAI/bge-m3', env: 'SILICONFLOW_API_KEY' },
-  { label: 'Ollama (Local)', provider: 'openai-compatible', endpoint: 'http://localhost:11434/v1', model: 'nomic-embed-text', env: '' },
-]
-
-const encodeModelKey = (provider: string, model: string): string => `${provider}::${model}`
-const decodeModelKey = (val: string) => {
-  const idx = val.indexOf('::')
-  return idx < 0 ? { provider: '', model: '' } : { provider: val.slice(0, idx), model: val.slice(idx + 2) }
-}
-const isRouteInCatalog = (p: string, m: string, catalog: readonly AvailableModelInfo[]): boolean =>
-  (p.length > 0 || m.length > 0) && catalog.some(item => item.provider === p && item.id === m)
-
-function buildDraft(s: MagicMemorySettingsPayload, catalog: readonly AvailableModelInfo[]): DraftState {
-  const p = s.extractor.provider.trim()
-  const m = s.extractor.model.trim()
-  return {
-    enabled: s.enabled,
-    extractorEnabled: s.extractor.enabled,
-    dreamerEnabled: s.dreamer.enabled,
-    autoSearchEnabled: s.autoSearch.enabled,
-    autoSearchScoreThreshold: String(s.autoSearch.scoreThreshold),
-    autoSearchMaxHints: String(s.autoSearch.maxHints),
-    routeProvider: p,
-    routeModel: m,
-    routeCustomMode: (p.length > 0 || m.length > 0) && !isRouteInCatalog(p, m, catalog),
-    llmMode: s.llm?.mode ?? 'host-or-http',
-    llmEndpoint: s.llm?.endpoint ?? '',
-    llmModel: s.llm?.model ?? '',
-    llmApiKeyInput: '',
-    llmClearApiKey: false,
-    llmApiKeyEnv: s.llm?.apiKeyEnv ?? 'OPENAI_API_KEY',
-    acpModel: s.llm?.acpModel ?? 'gemini-4-hydrogen-low',
-    embeddingProvider: s.embedding.provider,
-    embeddingEndpoint: s.embedding.endpoint,
-    embeddingModel: s.embedding.model,
-    embeddingApiKeyInput: '',
-    embeddingClearApiKey: false,
-    embeddingApiKeyEnv: s.embedding.apiKeyEnv,
-    decisionMode: s.decision?.mode ?? 'off',
-    decisionEndpoint: s.decision?.endpoint ?? '',
-    decisionModel: s.decision?.model ?? 'gemini-decision-2',
-    decisionApiKeyInput: '',
-    decisionClearApiKey: false,
-    decisionApiKeyEnv: s.decision?.apiKeyEnv ?? 'GEMINI_API_KEY',
-    decisionTimeoutMs: String(s.decision?.timeoutMs ?? 2000),
-    decisionAutoSearchThreshold: String(s.decision?.autoSearchThreshold ?? 0.5),
-    decisionAutoSearchGate: s.decision?.autoSearchGate ?? true,
-    decisionBackgroundGate: s.decision?.backgroundGate ?? true,
-  }
-}
-
-const buildSecretPatch = (input: string, clear: boolean) =>
-  clear ? { clearApiKey: true } : input.trim().length > 0 ? { apiKey: input.trim() } : {}
-
-const buildDecisionDraft = (d: DraftState): NonNullable<MagicMemorySettingsPatch['decision']> => {
-  const timeoutMs = Number.parseInt(d.decisionTimeoutMs, 10)
-  const autoSearchThreshold = Number.parseFloat(d.decisionAutoSearchThreshold)
-  return {
-    mode: d.decisionMode,
-    endpoint: d.decisionEndpoint.trim(),
-    model: d.decisionModel.trim() || 'gemini-decision-2',
-    apiKeyEnv: d.decisionApiKeyEnv.trim(),
-    ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
-    ...(Number.isFinite(autoSearchThreshold) ? { autoSearchThreshold } : {}),
-    autoSearchGate: d.decisionAutoSearchGate,
-    backgroundGate: d.decisionBackgroundGate,
-    ...buildSecretPatch(d.decisionApiKeyInput, d.decisionClearApiKey),
-  }
-}
-
-const buildLlmDraft = (d: DraftState): NonNullable<MagicMemorySettingsPatch['llm']> => ({
-  mode: d.llmMode,
-  endpoint: d.llmEndpoint.trim(),
-  model: d.llmModel.trim(),
-  apiKeyEnv: d.llmApiKeyEnv.trim(),
-  acpModel: d.acpModel.trim(),
-  ...buildSecretPatch(d.llmApiKeyInput, d.llmClearApiKey),
-})
-
-const hasLlmDraftChanged = (d: DraftState, b: DraftState | null): boolean =>
-  Boolean(b && (d.llmMode !== b.llmMode || d.llmEndpoint !== b.llmEndpoint || d.llmModel !== b.llmModel ||
-    d.llmApiKeyInput !== b.llmApiKeyInput || d.llmClearApiKey !== b.llmClearApiKey ||
-    d.llmApiKeyEnv !== b.llmApiKeyEnv || d.acpModel !== b.acpModel))
-
 function ActionResultBanner({ ok, message }: { ok: boolean; message: string }) {
   return <div className={`dmm-test-result ${ok ? 'dmm-badge-ok' : 'dmm-badge-danger'}`}>{ok && <CheckMiniIcon size={13} />}<span>{message}</span></div>
 }
 
-function TextField({ id, label, type = 'text', value, placeholder, list, min, max, step, onChange }: {
-  id: string; label: string; type?: string; value: string; placeholder?: string; list?: string; min?: number; max?: number; step?: number; onChange: (val: string) => void
+function TextField({ id, label, type = 'text', value, placeholder, list, min, max, step, disabled = false, onChange }: {
+  id: string; label: string; type?: string; value: string; placeholder?: string; list?: string
+  min?: number; max?: number; step?: number; disabled?: boolean; onChange: (val: string) => void
 }) {
   return (
     <div className="dmm-field">
       <label className="dmm-label" htmlFor={id}>{label}</label>
-      <input id={id} type={type} list={list} min={min} max={max} step={step} className="dmm-input" placeholder={placeholder} value={value} onChange={e => onChange(e.target.value)} />
+      <input
+        id={id}
+        type={type}
+        list={list}
+        min={min}
+        max={max}
+        step={step}
+        disabled={disabled}
+        className="dmm-input"
+        placeholder={placeholder}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+      />
     </div>
   )
 }
@@ -206,16 +103,62 @@ function SecretAndEnvFields({ idPrefix, apiKeyLabel, envLabel, hasSaved, preview
   )
 }
 
+function SwitchRow({
+  title,
+  hint,
+  checked,
+  disabled = false,
+  nested = false,
+  onToggle,
+}: {
+  title: string
+  hint?: string
+  checked: boolean
+  disabled?: boolean
+  nested?: boolean
+  onToggle: () => void
+}) {
+  return (
+    <div
+      className={`dmm-settings-row${nested ? ' dmm-settings-row-nested' : ''}`}
+      data-disabled={disabled || undefined}
+    >
+      <div className="dmm-settings-row-info">
+        <span className="dmm-settings-row-title">{title}</span>
+        {hint && <span className="dmm-settings-row-hint">{hint}</span>}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={title}
+        disabled={disabled}
+        className="dmm-switch"
+        onClick={onToggle}
+      />
+    </div>
+  )
+}
+
 export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onError, onNotice }: SettingsTabProps): React.ReactElement {
   const [serverState, setServerState] = useState<SettingsGetResponse | null>(null)
-  const [draft, setDraft] = useState<DraftState | null>(null)
-  const [baseline, setBaseline] = useState<DraftState | null>(null)
+  const [pendingServerState, setPendingServerState] = useState<SettingsGetResponse | null>(null)
+  const [draft, setDraft] = useState<SettingsDraftState | null>(null)
+  const [baseline, setBaseline] = useState<SettingsDraftState | null>(null)
   const [fetchedModels, setFetchedModels] = useState<readonly AvailableModelInfo[] | null>(null)
+  const [validationError, setValidationError] = useState<string | null>(null)
+
+  const isDirty = useMemo(() => isSettingsDraftDirty(draft, baseline), [draft, baseline])
+  const dirtyStateRef = useRef({ hasDraft: false, isDirty: false })
+  dirtyStateRef.current = { hasDraft: draft !== null, isDirty }
 
   const applyServerState = (res: SettingsGetResponse) => {
     setServerState(res)
+    setPendingServerState(null)
     setFetchedModels(null)
-    const next = buildDraft(res.settings, res.availableModels)
+    setValidationError(null)
+    const next = buildSettingsDraft(res.settings, res.availableModels)
+    dirtyStateRef.current = { hasDraft: true, isDirty: false }
     setDraft(next)
     setBaseline(next)
   }
@@ -223,15 +166,23 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
   const { loading } = useAsyncData(
     async signal => {
       const res = await api.getSettings(signal)
-      if (!signal.aborted) applyServerState(res)
+      if (!signal.aborted) {
+        if (!dirtyStateRef.current.hasDraft || !dirtyStateRef.current.isDirty) {
+          applyServerState(res)
+        } else {
+          setPendingServerState(res)
+        }
+      }
       return res
     },
     [api, refreshToken],
     onError,
   )
 
-  const patchDraft = (partial: Partial<DraftState>) => setDraft(d => (d ? { ...d, ...partial } : d))
-  const isDirty = useMemo(() => Boolean(draft && baseline && JSON.stringify(draft) !== JSON.stringify(baseline)), [draft, baseline])
+  const patchDraft = (partial: Partial<SettingsDraftState>) => {
+    setValidationError(null)
+    setDraft(d => (d ? { ...d, ...partial } : d))
+  }
 
   const catalog = useMemo<readonly AvailableModelInfo[]>(() => {
     const base = serverState?.availableModels ?? []
@@ -240,47 +191,36 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
     return [...base.filter(m => !fetchedProviders.has(m.provider)), ...fetchedModels]
   }, [serverState?.availableModels, fetchedModels])
 
-  const groupedCatalog = useMemo(() => {
-    const groups = new Map<string, AvailableModelInfo[]>()
-    for (const m of catalog) {
-      const key = m.providerName || m.provider
-      groups.set(key, [...(groups.get(key) ?? []), m])
-    }
-    return Array.from(groups.entries())
-  }, [catalog])
+  const groupedCatalog = useMemo(() => groupModelsByProvider(catalog), [catalog])
+  const auditModelOptions = useMemo(
+    () => (draft ? getAuditCatalogForMode(draft.llmMode, catalog) : catalog),
+    [draft, catalog],
+  )
+  const groupedAuditCatalog = useMemo(() => groupModelsByProvider(auditModelOptions), [auditModelOptions])
 
   const saveAction = useAsyncAction(async () => {
     if (!draft || !serverState) return
-    const threshold = Number.parseFloat(draft.autoSearchScoreThreshold)
-    const maxHints = Number.parseInt(draft.autoSearchMaxHints, 10)
-    const routeP = draft.routeProvider.trim()
-    const routeM = draft.routeModel.trim()
-    const patch: MagicMemorySettingsPatch = {
-      enabled: draft.enabled,
-      autoSearch: {
-        enabled: draft.autoSearchEnabled,
-        ...(Number.isFinite(threshold) ? { scoreThreshold: threshold } : {}),
-        ...(Number.isFinite(maxHints) ? { maxHints } : {}),
-      },
-      extractor: { enabled: draft.extractorEnabled, provider: routeP, model: routeM },
-      dreamer: { enabled: draft.dreamerEnabled, provider: routeP, model: routeM },
-      ...(serverState.settings.llm !== undefined || hasLlmDraftChanged(draft, baseline) ? { llm: buildLlmDraft(draft) } : {}),
-      embedding: {
-        provider: draft.embeddingProvider,
-        endpoint: draft.embeddingEndpoint.trim(),
-        model: draft.embeddingModel.trim(),
-        apiKeyEnv: draft.embeddingApiKeyEnv.trim(),
-        ...buildSecretPatch(draft.embeddingApiKeyInput, draft.embeddingClearApiKey),
-      },
-      decision: buildDecisionDraft(draft),
+    const validation = validateSettingsDraft(draft, baseline)
+    if (!validation.ok) {
+      const { fieldKey, min, max, integer } = validation.error
+      setValidationError(
+        t(integer ? 'settings.validationIntegerRange' : 'settings.validationNumberRange', {
+          field: t(fieldKey),
+          min,
+          max,
+        }),
+      )
+      return
     }
+    setValidationError(null)
+    const patch = buildSettingsPatch(draft, baseline, serverState, validation.values, auditModelOptions, catalog)
     applyServerState(await api.updateSettings(patch))
     onNotice(t('settings.savedNotice'))
     onMutated()
   }, { onError })
 
   const llmTest = useAsyncAction<[], SettingsTestLlmResponse>(async () => {
-    if (!draft) throw new Error('Settings not loaded')
+    if (!draft) throw new Error(t('settings.notLoaded'))
     const llm = buildLlmDraft(draft)
     if (draft.llmMode === 'agy-acp') return api.testLlm({ provider: 'agy-acp', model: draft.acpModel.trim(), llm })
     if (draft.llmMode === 'host-or-http' && (draft.routeProvider.trim() || draft.routeModel.trim())) {
@@ -290,7 +230,7 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
   }, { fallback: message => ({ ok: false, latencyMs: 0, route: null, message }) })
 
   const fetchModelsAction = useAsyncAction<[], SettingsListHttpModelsResponse>(async () => {
-    if (!draft || !serverState) throw new Error('Settings not loaded')
+    if (!draft || !serverState) throw new Error(t('settings.notLoaded'))
     const res = await api.listHttpModels({ llm: buildLlmDraft(draft) })
     if (res.ok && res.models.length > 0) {
       setFetchedModels(res.models)
@@ -301,30 +241,24 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
         routeCustomMode: (d.routeProvider.length > 0 || d.routeModel.length > 0) &&
           !isRouteInCatalog(d.routeProvider, d.routeModel, res.models) &&
           !isRouteInCatalog(d.routeProvider, d.routeModel, serverState.availableModels),
+        auditCustomMode: (d.auditProvider.length > 0 || d.auditModel.length > 0) &&
+          !isRouteInCatalog(d.auditProvider, d.auditModel, getAuditCatalogForMode(d.llmMode, res.models)) &&
+          !isRouteInCatalog(d.auditProvider, d.auditModel, getAuditCatalogForMode(d.llmMode, serverState.availableModels)),
       } : d)
     }
     return res
   }, { fallback: message => ({ ok: false, latencyMs: 0, endpoint: draft?.llmEndpoint ?? '', models: [], message }) })
 
   const embTest = useAsyncAction<[], SettingsTestEmbeddingResponse>(async () => {
-    if (!draft) throw new Error('Settings not loaded')
-    return api.testEmbedding({
-      provider: draft.embeddingProvider, endpoint: draft.embeddingEndpoint.trim(), model: draft.embeddingModel.trim(),
-      apiKey: draft.embeddingApiKeyInput.trim() || undefined, clearApiKey: draft.embeddingClearApiKey, apiKeyEnv: draft.embeddingApiKeyEnv.trim(),
-    })
+    if (!draft) throw new Error(t('settings.notLoaded'))
+    return api.testEmbedding(buildEmbeddingDraft(draft))
   }, { fallback: message => ({ ok: false, latencyMs: 0, message }) })
 
   const decTest = useAsyncAction<[], SettingsTestDecisionResponse>(async () => {
-    if (!draft) throw new Error('Settings not loaded')
+    if (!draft) throw new Error(t('settings.notLoaded'))
     return api.testDecision({
       decision: buildDecisionDraft(draft),
-      embedding: {
-        provider: draft.embeddingProvider,
-        endpoint: draft.embeddingEndpoint.trim(),
-        model: draft.embeddingModel.trim(),
-        apiKeyEnv: draft.embeddingApiKeyEnv.trim(),
-        ...buildSecretPatch(draft.embeddingApiKeyInput, draft.embeddingClearApiKey),
-      },
+      embedding: buildEmbeddingDraft(draft),
     })
   }, { fallback: message => ({ ok: false, latencyMs: 0, message }) })
 
@@ -341,20 +275,52 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
   const activeRouteLabel = serverState.resolvedExtractorRoute
     ? `${serverState.resolvedExtractorRoute.provider} / ${serverState.resolvedExtractorRoute.model}`
     : t('settings.routeUnresolved')
-  const routeSelectValue = draft.routeCustomMode ? CUSTOM_VALUE : draft.routeProvider && draft.routeModel ? encodeModelKey(draft.routeProvider, draft.routeModel) : AUTO_VALUE
+  const auditRouteLabel = serverState.resolvedAuditRoute
+    ? `${serverState.resolvedAuditRoute.provider} / ${serverState.resolvedAuditRoute.model}`
+    : activeRouteLabel
+  const routeSelectValue = draft.routeCustomMode
+    ? CUSTOM_ROUTE_VALUE
+    : draft.routeProvider && draft.routeModel
+      ? encodeModelKey(draft.routeProvider, draft.routeModel)
+      : AUTO_ROUTE_VALUE
   const httpModelOptions = catalog.filter(m => m.provider === 'http')
   const acpModelOptions = catalog.filter(m => m.provider === 'agy-acp')
-  const decisionInheritsEmbedding =
-    draft.decisionEndpoint.trim().length === 0
-    && draft.embeddingProvider === 'gemini'
-    && draft.embeddingEndpoint.trim().length > 0
+  const auditSelectValue = draft.auditCustomMode
+    ? CUSTOM_ROUTE_VALUE
+    : draft.auditProvider && draft.auditModel && isRouteInCatalog(draft.auditProvider, draft.auditModel, auditModelOptions)
+      ? encodeModelKey(draft.auditProvider, draft.auditModel)
+      : !draft.auditModel && !draft.auditProvider
+        ? AUTO_ROUTE_VALUE
+        : CUSTOM_ROUTE_VALUE
+  const decisionInheritsEmbedding = computeDecisionInheritsEmbedding(draft, baseline, serverState)
+  const inheritedEmbeddingLabel = draft.embeddingEndpoint.trim() || serverState.settings.embedding.endpoint || t('settings.embModeGemini')
   const showDecisionSecrets =
     !decisionInheritsEmbedding
     || Boolean(serverState.settings.decision?.hasApiKey)
     || draft.decisionApiKeyInput.length > 0
 
+  const masterDisabled = !draft.enabled
+  const auditSwitchDisabled = masterDisabled || !draft.dreamerEnabled
+  const budgetsDisabled = masterDisabled || !draft.injectOnStart
+  const autoSearchTuningDisabled = masterDisabled || !draft.autoSearchEnabled
+
   return (
     <div className="dmm-stack" data-testid="magic-memory-settings">
+      {pendingServerState && isDirty && (
+        <div className="dmm-confirm-bar" role="status" data-testid="settings-server-changed-banner">
+          <span>{t('settings.serverChangedNotice')}</span>
+          <div className="dmm-row">
+            <button
+              type="button"
+              className="dmm-btn dmm-btn-sm"
+              onClick={() => applyServerState(pendingServerState)}
+            >
+              {t('settings.reloadServer')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Background LLM */}
       <section className="dmm-card dmm-settings-card" data-testid="magic-memory-http-llm-settings">
         <div className="dmm-settings-head">
@@ -373,7 +339,17 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
               { value: 'agy-acp', label: t('settings.llmModeAgyAcp') },
               { value: 'http-only', label: t('settings.llmModeHttpOnly') },
             ]}
-            onChange={mode => { fetchModelsAction.setResult(null); llmTest.setResult(null); patchDraft({ llmMode: mode }) }}
+            onChange={mode => {
+              fetchModelsAction.setResult(null)
+              llmTest.setResult(null)
+              const nextAuditCatalog = getAuditCatalogForMode(mode, catalog)
+              patchDraft({
+                llmMode: mode,
+                auditCustomMode:
+                  (draft.auditProvider.length > 0 || draft.auditModel.length > 0)
+                  && !isRouteInCatalog(draft.auditProvider, draft.auditModel, nextAuditCatalog),
+              })
+            }}
           />
         </div>
 
@@ -388,12 +364,12 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
                 value={routeSelectValue}
                 onChange={e => {
                   const v = e.target.value
-                  if (v === AUTO_VALUE) patchDraft({ routeProvider: '', routeModel: '', routeCustomMode: false })
-                  else if (v === CUSTOM_VALUE) patchDraft({ routeCustomMode: true })
+                  if (v === AUTO_ROUTE_VALUE) patchDraft({ routeProvider: '', routeModel: '', routeCustomMode: false })
+                  else if (v === CUSTOM_ROUTE_VALUE) patchDraft({ routeCustomMode: true })
                   else { const p = decodeModelKey(v); patchDraft({ routeProvider: p.provider, routeModel: p.model, routeCustomMode: false }) }
                 }}
               >
-                <option value={AUTO_VALUE}>{t('settings.routeAuto')}</option>
+                <option value={AUTO_ROUTE_VALUE}>{t('settings.routeAuto')}</option>
                 {groupedCatalog.map(([group, models]) => (
                   <optgroup key={group} label={group}>
                     {models.map(m => (
@@ -403,7 +379,7 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
                     ))}
                   </optgroup>
                 ))}
-                <option value={CUSTOM_VALUE}>{t('settings.routeCustom')}</option>
+                <option value={CUSTOM_ROUTE_VALUE}>{t('settings.routeCustom')}</option>
               </select>
               {draft.routeCustomMode && (
                 <div className="dmm-field-row" style={{ marginTop: 4 }}>
@@ -433,7 +409,14 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
               <div className="dmm-row">
                 <span className="dmm-label">{t('settings.presets')}:</span>
                 {HTTP_LLM_PRESETS.map(p => (
-                  <button key={p.label} type="button" className="dmm-preset-btn" onClick={() => patchDraft({ llmEndpoint: p.endpoint, llmModel: p.model, llmApiKeyEnv: p.env })}>{p.label}</button>
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="dmm-preset-btn"
+                    onClick={() => patchDraft({ llmEndpoint: p.endpoint, llmModel: p.model, llmApiKeyEnv: p.env })}
+                  >
+                    {p.labelKey ? t(p.labelKey) : p.label}
+                  </button>
                 ))}
               </div>
               <div className="dmm-field-row">
@@ -460,35 +443,247 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
 
           {fetchModelsAction.result && <ActionResultBanner ok={fetchModelsAction.result.ok} message={fetchModelsAction.result.message} />}
           {llmTest.result && <ActionResultBanner ok={llmTest.result.ok} message={llmTest.result.message} />}
+
+          <div className="dmm-settings-subblock" data-testid="magic-memory-audit-model-settings">
+            <div className="dmm-row-between">
+              <span className="dmm-label">{t('settings.auditTitle')}</span>
+              <span className="dmm-badge dmm-badge-mono">{t('settings.auditActiveRoute', { route: auditRouteLabel })}</span>
+            </div>
+            <div className="dmm-field-row">
+              {auditModelOptions.length > 0 ? (
+                <div className="dmm-field">
+                  <label className="dmm-label" htmlFor="dmm-audit-model">{t('settings.auditModelLabel')}</label>
+                  <select
+                    id="dmm-audit-model"
+                    name="auditModel"
+                    className="dmm-select"
+                    value={auditSelectValue}
+                    onChange={e => {
+                      const v = e.target.value
+                      if (v === AUTO_ROUTE_VALUE) patchDraft({ auditProvider: '', auditModel: '', auditCustomMode: false })
+                      else if (v === CUSTOM_ROUTE_VALUE) patchDraft({ auditCustomMode: true })
+                      else {
+                        const parsed = decodeModelKey(v)
+                        patchDraft({ auditProvider: parsed.provider, auditModel: parsed.model, auditCustomMode: false })
+                      }
+                    }}
+                  >
+                    <option value={AUTO_ROUTE_VALUE}>{t('settings.auditRouteAuto')}</option>
+                    {groupedAuditCatalog.map(([group, models]) => (
+                      <optgroup key={group} label={group}>
+                        {models.map(m => (
+                          <option key={encodeModelKey(m.provider, m.id)} value={encodeModelKey(m.provider, m.id)}>
+                            {m.name === m.id ? m.id : `${m.name} (${m.id})`}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    <option value={CUSTOM_ROUTE_VALUE}>{t('settings.routeCustom')}</option>
+                  </select>
+                  {draft.auditCustomMode && (
+                    <div className="dmm-field-row" style={{ marginTop: 4 }}>
+                      <input
+                        type="text"
+                        className="dmm-input"
+                        placeholder={t('settings.providerPlaceholder')}
+                        value={draft.auditProvider}
+                        onChange={e => patchDraft({ auditProvider: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        className="dmm-input"
+                        placeholder={t('settings.auditModelPlaceholder')}
+                        value={draft.auditModel}
+                        onChange={e => patchDraft({ auditModel: e.target.value })}
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <TextField
+                  id="dmm-audit-model"
+                  label={t('settings.auditModelLabel')}
+                  placeholder={t('settings.auditModelPlaceholder')}
+                  value={draft.auditModel}
+                  onChange={rawVal => {
+                    const trimmed = rawVal.trim()
+                    if (trimmed.includes('::')) {
+                      const parsed = decodeModelKey(trimmed)
+                      patchDraft({ auditProvider: parsed.provider, auditModel: parsed.model, auditCustomMode: false })
+                    } else {
+                      const matchedProvider = resolveCatalogProvider(trimmed, '', catalog)
+                      patchDraft({
+                        auditModel: rawVal,
+                        auditProvider: trimmed
+                          ? (matchedProvider || (draft.llmMode === 'agy-acp' ? 'agy-acp' : draft.llmMode === 'http-only' ? 'http' : draft.auditProvider))
+                          : '',
+                      })
+                    }
+                  }}
+                />
+              )}
+              <div className="dmm-field">
+                <span className="dmm-label">{t('settings.auditEffortLabel')}</span>
+                <Segmented
+                  ariaLabel={t('settings.auditEffortLabel')}
+                  value={draft.auditEffort}
+                  options={[
+                    { value: 'low', label: t('settings.effort.low') },
+                    { value: 'medium', label: t('settings.effort.medium') },
+                    { value: 'high', label: t('settings.effort.high') },
+                    { value: 'xhigh', label: t('settings.effort.xhigh') },
+                  ]}
+                  onChange={auditEffort => patchDraft({ auditEffort })}
+                />
+              </div>
+            </div>
+            <p className="dmm-section-desc" style={{ margin: 0 }}>{t('settings.auditHint')}</p>
+          </div>
         </div>
       </section>
 
-      {/* Automation & Auto-Search */}
-      <section className="dmm-card dmm-settings-card">
+      {/* Context Injection, Automation & Auto-Search */}
+      <section className="dmm-card dmm-settings-card" data-testid="magic-memory-automation-settings">
         <div className="dmm-settings-head"><h3 className="dmm-section-title">{t('settings.automationSection')}</h3></div>
         <div className="dmm-settings-body">
           <div>
-            {([
-              ['enabled', 'settings.enabledLabel', 'settings.enabledHint'],
-              ['extractorEnabled', 'settings.extractorEnabledLabel', 'settings.extractorEnabledHint'],
-              ['dreamerEnabled', 'settings.dreamerEnabledLabel', 'settings.dreamerEnabledHint'],
-              ['autoSearchEnabled', 'settings.autoSearchLabel', undefined],
-            ] as const).map(([field, titleKey, hintKey]) => (
-              <div key={field} className="dmm-settings-row">
-                <div className="dmm-settings-row-info">
-                  <span className="dmm-settings-row-title">{t(titleKey)}</span>
-                  {hintKey && <span className="dmm-settings-row-hint">{t(hintKey)}</span>}
-                </div>
-                <button type="button" role="switch" aria-checked={draft[field]} aria-label={t(titleKey)} className="dmm-switch" onClick={() => patchDraft({ [field]: !draft[field] } as Partial<DraftState>)} />
+            <SwitchRow
+              title={t('settings.enabledLabel')}
+              hint={t('settings.enabledHint')}
+              checked={draft.enabled}
+              onToggle={() => patchDraft({ enabled: !draft.enabled })}
+            />
+            <SwitchRow
+              title={t('settings.injectOnStartLabel')}
+              hint={t('settings.injectOnStartHint')}
+              checked={draft.injectOnStart}
+              disabled={masterDisabled}
+              nested
+              onToggle={() => patchDraft({ injectOnStart: !draft.injectOnStart })}
+            />
+            <SwitchRow
+              title={t('settings.reanchorAfterCompactionLabel')}
+              hint={t('settings.reanchorAfterCompactionHint')}
+              checked={draft.reanchorAfterCompaction}
+              disabled={masterDisabled}
+              nested
+              onToggle={() => patchDraft({ reanchorAfterCompaction: !draft.reanchorAfterCompaction })}
+            />
+            <div className="dmm-settings-row dmm-settings-row-nested" data-disabled={masterDisabled || undefined}>
+              <div className="dmm-settings-row-info">
+                <span className="dmm-settings-row-title">{t('settings.subagentPolicyLabel')}</span>
+                <span className="dmm-settings-row-hint">{t('settings.subagentPolicyHint')}</span>
               </div>
-            ))}
-          </div>
-          {draft.autoSearchEnabled && (
-            <div className="dmm-field-row">
-              <TextField id="dmm-autosearch-threshold" label={t('settings.autoSearchThresholdLabel')} type="number" min={0.05} max={1} step={0.05} value={draft.autoSearchScoreThreshold} onChange={autoSearchScoreThreshold => patchDraft({ autoSearchScoreThreshold })} />
-              <TextField id="dmm-autosearch-max-hints" label={t('settings.autoSearchMaxHintsLabel')} type="number" min={1} max={10} step={1} value={draft.autoSearchMaxHints} onChange={autoSearchMaxHints => patchDraft({ autoSearchMaxHints })} />
+              <Segmented
+                ariaLabel={t('settings.subagentPolicyLabel')}
+                testId="subagent-policy-segmented"
+                value={draft.subagentPolicy}
+                disabled={masterDisabled}
+                options={[
+                  { value: 'search-only', label: t('settings.subagentPolicy.search-only') },
+                  { value: 'full', label: t('settings.subagentPolicy.full') },
+                  { value: 'off', label: t('settings.subagentPolicy.off') },
+                ]}
+                onChange={subagentPolicy => patchDraft({ subagentPolicy })}
+              />
             </div>
-          )}
+            <div className="dmm-field-row dmm-settings-budgets" data-testid="settings-core-budgets" data-disabled={budgetsDisabled || undefined}>
+              <TextField
+                id="dmm-baseline-budget"
+                label={t('settings.baselineBudgetLabel')}
+                type="number"
+                min={200}
+                max={32000}
+                step={100}
+                disabled={budgetsDisabled}
+                value={draft.baselineBudgetTokens}
+                onChange={baselineBudgetTokens => patchDraft({ baselineBudgetTokens })}
+              />
+              <TextField
+                id="dmm-user-profile-budget"
+                label={t('settings.userProfileBudgetLabel')}
+                type="number"
+                min={100}
+                max={8000}
+                step={100}
+                disabled={budgetsDisabled}
+                value={draft.userProfileBudgetTokens}
+                onChange={userProfileBudgetTokens => patchDraft({ userProfileBudgetTokens })}
+              />
+            </div>
+            <SwitchRow
+              title={t('settings.extractorEnabledLabel')}
+              hint={t('settings.extractorEnabledHint')}
+              checked={draft.extractorEnabled}
+              disabled={masterDisabled}
+              nested
+              onToggle={() => patchDraft({ extractorEnabled: !draft.extractorEnabled })}
+            />
+            <SwitchRow
+              title={t('settings.dreamerEnabledLabel')}
+              hint={t('settings.dreamerEnabledHint')}
+              checked={draft.dreamerEnabled}
+              disabled={masterDisabled}
+              nested
+              onToggle={() => patchDraft({ dreamerEnabled: !draft.dreamerEnabled })}
+            />
+            <SwitchRow
+              title={t('settings.auditEnabledLabel')}
+              hint={t('settings.auditEnabledHint')}
+              checked={draft.auditEnabled}
+              disabled={auditSwitchDisabled}
+              nested
+              onToggle={() => patchDraft({ auditEnabled: !draft.auditEnabled })}
+            />
+            <SwitchRow
+              title={t('settings.autoSearchLabel')}
+              checked={draft.autoSearchEnabled}
+              disabled={masterDisabled}
+              nested
+              onToggle={() => patchDraft({ autoSearchEnabled: !draft.autoSearchEnabled })}
+            />
+          </div>
+
+          <details className="dmm-advanced-details" data-testid="settings-advanced-automation">
+            <summary className="dmm-advanced-summary">{t('settings.advancedSection')}</summary>
+            <div className="dmm-advanced-body">
+              <div className="dmm-field-row">
+                <TextField
+                  id="dmm-autosearch-threshold"
+                  label={t('settings.autoSearchThresholdLabel')}
+                  type="number"
+                  min={0.05}
+                  max={1}
+                  step={0.05}
+                  disabled={autoSearchTuningDisabled}
+                  value={draft.autoSearchScoreThreshold}
+                  onChange={autoSearchScoreThreshold => patchDraft({ autoSearchScoreThreshold })}
+                />
+                <TextField
+                  id="dmm-autosearch-max-hints"
+                  label={t('settings.autoSearchMaxHintsLabel')}
+                  type="number"
+                  min={1}
+                  max={10}
+                  step={1}
+                  disabled={autoSearchTuningDisabled}
+                  value={draft.autoSearchMaxHints}
+                  onChange={autoSearchMaxHints => patchDraft({ autoSearchMaxHints })}
+                />
+              </div>
+              <TextField
+                id="dmm-autosearch-min-chars"
+                label={t('settings.autoSearchMinPromptCharsLabel')}
+                type="number"
+                min={4}
+                max={200}
+                step={1}
+                disabled={autoSearchTuningDisabled}
+                value={draft.autoSearchMinPromptChars}
+                onChange={autoSearchMinPromptChars => patchDraft({ autoSearchMinPromptChars })}
+              />
+            </div>
+          </details>
         </div>
       </section>
 
@@ -516,7 +711,14 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
             <div className="dmm-row">
               <span className="dmm-label">{t('settings.presets')}:</span>
               {EMBEDDING_PRESETS.map(p => (
-                <button key={p.label} type="button" className="dmm-preset-btn" onClick={() => patchDraft({ embeddingProvider: p.provider, embeddingEndpoint: p.endpoint, embeddingModel: p.model, embeddingApiKeyEnv: p.env })}>{p.label}</button>
+                <button
+                  key={p.id}
+                  type="button"
+                  className="dmm-preset-btn"
+                  onClick={() => patchDraft({ embeddingProvider: p.provider, embeddingEndpoint: p.endpoint, embeddingModel: p.model, embeddingApiKeyEnv: p.env })}
+                >
+                  {p.labelKey ? t(p.labelKey) : p.label}
+                </button>
               ))}
             </div>
             <div className="dmm-field-row">
@@ -571,7 +773,7 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
               <div className="dmm-row">
                 <span className="dmm-status-inline">
                   <CheckMiniIcon size={11} />
-                  <span>{t('settings.decisionInheritingHint', { endpoint: draft.embeddingEndpoint.trim() })}</span>
+                  <span>{t('settings.decisionInheritingHint', { endpoint: inheritedEmbeddingLabel })}</span>
                 </span>
               </div>
             )}
@@ -595,46 +797,19 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
               </button>
             </div>
             <div>
-              {([
-                ['decisionAutoSearchGate', 'settings.decisionAutoSearchGateLabel', 'settings.decisionAutoSearchGateHint'],
-                ['decisionBackgroundGate', 'settings.decisionBackgroundGateLabel', 'settings.decisionBackgroundGateHint'],
-              ] as const).map(([field, titleKey, hintKey]) => (
-                <div key={field} className="dmm-settings-row">
-                  <div className="dmm-settings-row-info">
-                    <span className="dmm-settings-row-title">{t(titleKey)}</span>
-                    <span className="dmm-settings-row-hint">{t(hintKey)}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={draft[field]}
-                    aria-label={t(titleKey)}
-                    className="dmm-switch"
-                    onClick={() => patchDraft({ [field]: !draft[field] } as Partial<DraftState>)}
-                  />
-                </div>
-              ))}
-            </div>
-            <div className="dmm-field-row">
-              <TextField
-                id="dmm-decision-threshold"
-                label={t('settings.decisionThresholdLabel')}
-                type="number"
-                min={0.05}
-                max={0.99}
-                step={0.05}
-                value={draft.decisionAutoSearchThreshold}
-                onChange={decisionAutoSearchThreshold => patchDraft({ decisionAutoSearchThreshold })}
+              <SwitchRow
+                title={t('settings.decisionAutoSearchGateLabel')}
+                hint={t('settings.decisionAutoSearchGateHint')}
+                checked={draft.decisionAutoSearchGate}
+                disabled={masterDisabled}
+                onToggle={() => patchDraft({ decisionAutoSearchGate: !draft.decisionAutoSearchGate })}
               />
-              <TextField
-                id="dmm-decision-timeout"
-                label={t('settings.decisionTimeoutLabel')}
-                type="number"
-                min={300}
-                max={15000}
-                step={100}
-                value={draft.decisionTimeoutMs}
-                onChange={decisionTimeoutMs => patchDraft({ decisionTimeoutMs })}
+              <SwitchRow
+                title={t('settings.decisionBackgroundGateLabel')}
+                hint={t('settings.decisionBackgroundGateHint')}
+                checked={draft.decisionBackgroundGate}
+                disabled={masterDisabled}
+                onToggle={() => patchDraft({ decisionBackgroundGate: !draft.decisionBackgroundGate })}
               />
             </div>
             <div className="dmm-field-row">
@@ -644,7 +819,7 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
                 type="url"
                 placeholder={
                   decisionInheritsEmbedding
-                    ? t('settings.decisionEndpointPlaceholderInherit', { endpoint: draft.embeddingEndpoint.trim() })
+                    ? t('settings.decisionEndpointPlaceholderInherit', { endpoint: inheritedEmbeddingLabel })
                     : t('settings.decisionEndpointPlaceholder')
                 }
                 value={draft.decisionEndpoint}
@@ -675,6 +850,35 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
                 onEnv={decisionApiKeyEnv => patchDraft({ decisionApiKeyEnv })}
               />
             )}
+            <details className="dmm-advanced-details" data-testid="settings-advanced-decision">
+              <summary className="dmm-advanced-summary">{t('settings.advancedSection')}</summary>
+              <div className="dmm-advanced-body">
+                <div className="dmm-field-row">
+                  <TextField
+                    id="dmm-decision-threshold"
+                    label={t('settings.decisionThresholdLabel')}
+                    type="number"
+                    min={0.05}
+                    max={0.99}
+                    step={0.05}
+                    disabled={masterDisabled}
+                    value={draft.decisionAutoSearchThreshold}
+                    onChange={decisionAutoSearchThreshold => patchDraft({ decisionAutoSearchThreshold })}
+                  />
+                  <TextField
+                    id="dmm-decision-timeout"
+                    label={t('settings.decisionTimeoutLabel')}
+                    type="number"
+                    min={300}
+                    max={15000}
+                    step={100}
+                    disabled={masterDisabled}
+                    value={draft.decisionTimeoutMs}
+                    onChange={decisionTimeoutMs => patchDraft({ decisionTimeoutMs })}
+                  />
+                </div>
+              </div>
+            </details>
             <div className="dmm-row">
               <button type="button" className="dmm-btn dmm-btn-sm" disabled={decTest.busy} onClick={() => void decTest.run()}>
                 {decTest.busy ? t('settings.testing') : t('settings.decisionTest')}
@@ -685,10 +889,42 @@ export function SettingsTab({ api, projectId, t, refreshToken, onMutated, onErro
         )}
       </section>
 
+      {validationError && (
+        <div className="dmm-banner dmm-banner-error" role="alert" style={{ margin: 0 }} data-testid="settings-validation-error">
+          <span>{validationError}</span>
+        </div>
+      )}
+
       <div className="dmm-save-bar" data-dirty={isDirty}>
-        <span className="dmm-meta">{isDirty ? t('settings.unsaved') : serverState.dbPath}</span>
+        <span className="dmm-meta">
+          {pendingServerState && isDirty
+            ? t('settings.serverChangedNotice')
+            : isDirty
+              ? t('settings.unsaved')
+              : serverState.dbPath}
+        </span>
         <div className="dmm-row">
-          <button type="button" className="dmm-btn" disabled={!isDirty || saveAction.busy} onClick={() => baseline && setDraft({ ...baseline })}>{t('settings.reset')}</button>
+          {pendingServerState && isDirty && (
+            <button
+              type="button"
+              className="dmm-btn"
+              disabled={saveAction.busy}
+              onClick={() => applyServerState(pendingServerState)}
+            >
+              {t('settings.reloadServer')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="dmm-btn"
+            disabled={!isDirty || saveAction.busy}
+            onClick={() => {
+              setValidationError(null)
+              if (baseline) setDraft({ ...baseline })
+            }}
+          >
+            {t('settings.reset')}
+          </button>
           <button type="button" className="dmm-btn dmm-btn-primary" disabled={!isDirty || saveAction.busy} onClick={() => void saveAction.run()}>
             {saveAction.busy ? t('settings.saving') : t('settings.save')}
           </button>
