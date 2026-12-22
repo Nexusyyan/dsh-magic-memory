@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -722,5 +722,47 @@ describe('Project ownership & cross-project mutation boundaries', () => {
     )
     expect(crossOriginMerge.ok).toBe(false)
     expect(crossOriginMerge.text).toMatch(/owned by another project/i)
+  })
+
+  it('reuses a registered git project by canonicalRoot when git probe fails (e.g. macOS TCC-isolated daemon)', async () => {
+    const dir = makeTempDir('mm-tcc-canonical-root-')
+    const fakeRepoDir = join(dir, 'desktop-repo')
+    const nestedSubdir = join(fakeRepoDir, 'packages', 'core')
+    mkdirSync(nestedSubdir, { recursive: true })
+    // Deliberately create no `.git` marker so ProjectIdentityResolver degrades to `dir:*`,
+    // simulating a headless launchd daemon blocked by macOS TCC from reading `.git`.
+    const engine = makeEngine(join(dir, 'memory.db'))
+    engine.upsertProject('git:783e3c87ee47e0b1', 'magic-memory', fakeRepoDir)
+    const mem = engine.writeMemory({
+      projectId: 'git:783e3c87ee47e0b1',
+      category: 'ARCHITECTURE',
+      content: 'Initial architecture note on schema v4.',
+      importance: 85,
+    }).memory
+
+    // 1. Exact canonical root lookup reuses registered git:* identity
+    const resolvedExact = await engine.resolveAndRegisterProject(fakeRepoDir)
+    expect(resolvedExact.projectId).toBe('git:783e3c87ee47e0b1')
+    expect(resolvedExact.isGitRepo).toBe(true)
+
+    // 2. Subdirectory under registered canonical root also reuses registered git:* identity
+    const resolvedNested = await engine.resolveAndRegisterProject(nestedSubdir)
+    expect(resolvedNested.projectId).toBe('git:783e3c87ee47e0b1')
+
+    // 3. Updating memory via cwd succeeds without false cross-project refusal or creating a duplicate dir:* project
+    const updated = await executeCtxMemory(
+      engine,
+      {
+        action: 'update',
+        id: mem.id,
+        cwd: fakeRepoDir,
+        content: 'Upgraded architecture note on schema v6.',
+        reason: 'TCC canonical_root resolution test',
+      },
+      { sourceHarness: 'agy' },
+    )
+    expect(updated.ok).toBe(true)
+    expect(engine.getMemory(mem.id)?.content).toBe('Upgraded architecture note on schema v6.')
+    expect(engine.listProjects().map(p => p.projectId)).toEqual(['git:783e3c87ee47e0b1'])
   })
 })

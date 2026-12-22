@@ -162,6 +162,7 @@ export class MemoryEngine {
   // --- Store Facade ---------------------------------------------------------
 
   resolveAndRegisterProject(...args: Parameters<MemoryStore['resolveAndRegisterProject']>) { return this.store.resolveAndRegisterProject(...args) }
+  findRegisteredGitProjectByPath(...args: Parameters<MemoryStore['findRegisteredGitProjectByPath']>) { return this.store.findRegisteredGitProjectByPath(...args) }
   upsertProject(...args: Parameters<MemoryStore['upsertProject']>) { return this.store.upsertProject(...args) }
   getProject(...args: Parameters<MemoryStore['getProject']>) { return this.store.getProject(...args) }
   listProjects(...args: Parameters<MemoryStore['listProjects']>) { return this.store.listProjects(...args) }

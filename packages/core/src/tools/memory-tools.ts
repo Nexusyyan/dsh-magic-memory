@@ -143,7 +143,18 @@ function matchProjectByDisplayName(engine: MemoryEngine, queryName: string): { p
 }
 
 async function resolveDir(engine: MemoryEngine, dirPath: string, create: boolean, sessionId?: string): Promise<ResolvedToolProjectContext> {
-  const resolved = create ? await engine.resolveAndRegisterProject(dirPath) : await engine.projectResolver.resolve(dirPath)
+  if (create) {
+    const resolved = await engine.resolveAndRegisterProject(dirPath)
+    const registered = engine.getProject(resolved.projectId)
+    return { projectId: resolved.projectId, displayName: registered?.displayName ?? resolved.displayName, sessionId }
+  }
+  const resolved = await engine.projectResolver.resolve(dirPath)
+  if (!resolved.isGitRepo && resolved.canonicalRoot.length > 0) {
+    const registeredGit = engine.findRegisteredGitProjectByPath(resolved.canonicalRoot)
+    if (registeredGit) {
+      return { projectId: registeredGit.projectId, displayName: registeredGit.displayName, sessionId }
+    }
+  }
   const registered = engine.getProject(resolved.projectId)
   return { projectId: resolved.projectId, displayName: registered?.displayName ?? resolved.displayName, sessionId }
 }

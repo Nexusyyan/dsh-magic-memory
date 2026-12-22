@@ -1014,13 +1014,28 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
     ...(res.isError ? { isError: true } : {}),
   })
 
-  const sanitizeArgsForDaemon = (rawArgs: Record<string, unknown>): Record<string, unknown> => {
+  const prepareArgsForDaemon = async (rawArgs: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const cwd = typeof rawArgs['cwd'] === 'string' ? rawArgs['cwd'].trim() : ''
     if (cwd && isIgnoredDir(cwd)) {
       const copy = { ...rawArgs }
       delete copy['cwd']
       if (!copy['project_id']) copy['project_id'] = GLOBAL_PROJECT_ID
       return copy
+    }
+    const existingPid = typeof rawArgs['project_id'] === 'string' ? rawArgs['project_id'].trim() : ''
+    const effectiveCwd = cwd || daemonDefaultCwd || ''
+    if (!existingPid && effectiveCwd) {
+      try {
+        const localResolved = await engine.projectResolver.resolve(effectiveCwd)
+        if (localResolved.isGitRepo && localResolved.projectId.startsWith('git:')) {
+          const registered = engine.getProject(localResolved.projectId)
+          if (registered) {
+            return { ...rawArgs, project_id: registered.projectId }
+          }
+        }
+      } catch {
+        // Non-fatal: let Daemon resolve using cwd/canonicalRoot fallback
+      }
     }
     return rawArgs
   }
@@ -1053,7 +1068,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
             if (shouldProxyToolCall(name, argObj)) {
               const res = await daemonProxy.callTool(
                 name,
-                sanitizeArgsForDaemon(argObj),
+                await prepareArgsForDaemon(argObj),
                 {
                   sourceHarness: 'agy',
                   isSubagent: false,

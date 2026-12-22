@@ -48,7 +48,11 @@ import {
   type WriteMemoryResult,
 } from '../shared/types.js'
 import type { MemoryDatabase } from '../storage/database.js'
-import type { ProjectIdentityResolver, ResolvedProjectIdentity } from '../storage/project-identity.js'
+import {
+  normalizeCanonicalPath,
+  type ProjectIdentityResolver,
+  type ResolvedProjectIdentity,
+} from '../storage/project-identity.js'
 import {
   applySessionStatePatchInTx,
   clampImportance,
@@ -112,8 +116,48 @@ export class MemoryStore {
 
   // --- Projects -------------------------------------------------------------
 
+  /**
+   * Look up a registered `git:*` project whose `canonicalRoot` matches or contains `dirPath`.
+   * Protects headless TCC-restricted daemons (e.g. macOS LaunchAgent without ~/Desktop access)
+   * from degrading an already-registered Git repository into a duplicate `dir:*` identity.
+   */
+  findRegisteredGitProjectByPath(dirPath: string): ProjectRecord | null {
+    const trimmed = dirPath.trim()
+    if (!trimmed) return null
+    const norm = normalizeCanonicalPath(trimmed)
+    if (!norm) return null
+    const isWin = /^[a-z]:\//i.test(norm)
+    const target = isWin ? norm.toLowerCase() : norm
+
+    let best: { readonly project: ProjectRecord; readonly rootLen: number } | null = null
+    for (const proj of this.listProjects({ includeGlobal: false })) {
+      if (!proj.projectId.startsWith('git:') || !proj.canonicalRoot) continue
+      const rawRoot = normalizeCanonicalPath(proj.canonicalRoot)
+      if (!rawRoot) continue
+      const root = isWin ? rawRoot.toLowerCase() : rawRoot
+      const matches = target === root || (root !== '/' && target.startsWith(`${root}/`))
+      if (!matches) continue
+      if (!best || root.length > best.rootLen) {
+        best = { project: proj, rootLen: root.length }
+      }
+    }
+    return best?.project ?? null
+  }
+
   async resolveAndRegisterProject(cwd: string): Promise<ResolvedProjectIdentity> {
-    const resolved = await this.deps.projectResolver.resolve(cwd)
+    let resolved = await this.deps.projectResolver.resolve(cwd)
+    if (!resolved.isGitRepo && resolved.canonicalRoot.length > 0) {
+      const registeredGit = this.findRegisteredGitProjectByPath(resolved.canonicalRoot)
+      if (registeredGit) {
+        resolved = {
+          projectId: registeredGit.projectId,
+          displayName: registeredGit.displayName,
+          canonicalRoot: registeredGit.canonicalRoot,
+          isGitRepo: true,
+          isContainerDir: false,
+        }
+      }
+    }
     if (!this.storage.readOnly) {
       const existedBefore = this.getProject(resolved.projectId) !== null
       // Only auto-upgrade a prior non-git `dir:*` identity at the same canonical root when a
