@@ -11,10 +11,13 @@ import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { SnapshotInfo, SnapshotRestoreResult } from '../shared/types.js'
 import type { MemoryDatabase } from './database.js'
+import { LeaseManager } from './leases.js'
 import { LATEST_SUPPORTED_VERSION, readSchemaVersion } from './migrations.js'
 
 const DEFAULT_MAX_SNAPSHOTS = 20
 const SAFE_FILENAME_RE = /^[A-Za-z0-9._-]+\.db$/
+export const MAINTENANCE_RESTORE_LEASE_KEY = 'maintenance:restore'
+const MAINTENANCE_RESTORE_LEASE_TTL_MS = 120_000
 
 function sanitizeTag(raw: string): string {
   return raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'manual'
@@ -48,11 +51,13 @@ function inspectSnapshotFile(filePath: string): { ok: boolean; schemaVersion: nu
 
 export class SnapshotManager {
   readonly snapshotsDir: string | null
+  private readonly leases: LeaseManager
 
-  constructor(private readonly storage: MemoryDatabase, snapshotsDir?: string) {
+  constructor(private readonly storage: MemoryDatabase, snapshotsDir?: string, leases?: LeaseManager) {
     this.snapshotsDir = snapshotsDir?.trim()
       ? snapshotsDir.trim()
       : storage.path !== ':memory:' ? join(dirname(storage.path), 'snapshots') : null
+    this.leases = leases ?? new LeaseManager(storage)
   }
 
   createSnapshot(tag = 'manual', maxKeep: number = DEFAULT_MAX_SNAPSHOTS): SnapshotInfo {
@@ -127,26 +132,49 @@ export class SnapshotManager {
       throw new Error(`Refused to restore snapshot "${safeName}" (schema v${inspected.schemaVersion} > supported v${LATEST_SUPPORTED_VERSION})`)
     }
 
-    const safetyBackup = this.createSnapshot('pre_restore')
+    const maintenanceLease = this.leases.acquire(MAINTENANCE_RESTORE_LEASE_KEY, MAINTENANCE_RESTORE_LEASE_TTL_MS)
+    if (!maintenanceLease) {
+      throw new Error(
+        `Refused to restore snapshot "${safeName}": exclusive maintenance lease "${MAINTENANCE_RESTORE_LEASE_KEY}" is currently held by another process`,
+      )
+    }
+
     const dbPath = this.storage.path
     const stagedPath = `${dbPath}.restore.${process.pid}.${Date.now()}.tmp`
 
-    this.storage.close()
     try {
-      copyFileSync(sourcePath, stagedPath)
-      renameSync(stagedPath, dbPath)
-      rmSync(`${dbPath}-wal`, { force: true })
-      rmSync(`${dbPath}-shm`, { force: true })
-      this.storage.reopen()
-    } catch (err) {
-      try { rmSync(stagedPath, { force: true }) } catch { /* ignore */ }
-      if (this.storage.isClosed() && existsSync(dbPath)) {
-        try { this.storage.reopen() } catch { /* ignore */ }
-      }
-      throw err
-    }
+      const safetyBackup = this.createSnapshot('pre_restore')
 
-    return { restoredFrom: safeName, safetyBackup }
+      this.storage.close()
+      try {
+        copyFileSync(sourcePath, stagedPath)
+        renameSync(stagedPath, dbPath)
+        rmSync(`${dbPath}-wal`, { force: true })
+        rmSync(`${dbPath}-shm`, { force: true })
+        this.storage.reopen()
+      } catch (err) {
+        try { rmSync(stagedPath, { force: true }) } catch { /* ignore */ }
+        if (this.storage.isClosed() && existsSync(dbPath)) {
+          try { this.storage.reopen() } catch { /* ignore */ }
+        }
+        throw err
+      }
+
+      // Clear any snapshot-captured restore lease row and bump db_epoch so external handles reopen safely.
+      try {
+        this.storage.transaction(() => {
+          this.storage.db.prepare('DELETE FROM leases WHERE lease_key = ?').run(MAINTENANCE_RESTORE_LEASE_KEY)
+        })
+      } catch {
+        // Best-effort cleanup
+      }
+      const dbEpoch = this.storage.bumpDbEpoch()
+      return { restoredFrom: safeName, safetyBackup, dbEpoch }
+    } finally {
+      if (!this.storage.isClosed()) {
+        maintenanceLease.release()
+      }
+    }
   }
 
   private pruneSnapshots(maxKeep: number): void {

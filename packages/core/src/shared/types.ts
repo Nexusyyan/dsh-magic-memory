@@ -45,7 +45,31 @@ export type MemoryScope = 'project' | 'global'
 export type MemoryStatus = 'active' | 'archived' | 'superseded'
 export type MemorySourceKind = 'agent' | 'extractor' | 'dreamer' | 'user'
 export type VerificationState = 'unverified' | 'verified' | 'stale' | 'conflict'
+export type MemoryVerificationFilter = VerificationState | 'needs_review'
 export type MappingOrigin = 'unmapped' | 'dreamer' | 'file_independent' | 'host_rejected_fallback'
+export type MemoryRevisionOp =
+  | 'create'
+  | 'update'
+  | 'merge'
+  | 'archive'
+  | 'restore'
+  | 'revert'
+  | 'unmerge'
+  | 'resolve_conflict'
+export type ConflictResolutionAction =
+  | 'keep_current'
+  | 'archive_current'
+  | 'keep_counterpart'
+  | 'mark_verified'
+
+export interface MutationActor {
+  readonly actorKind?: MemorySourceKind
+  readonly actorHarness?: HarnessId
+  readonly actorModel?: string | null
+  readonly sessionId?: string | null
+  readonly dreamRunId?: number | null
+  readonly reason?: string | null
+}
 
 export interface MemoryRecord {
   readonly id: number
@@ -66,8 +90,54 @@ export interface MemoryRecord {
   readonly retrievalCount: number
   readonly pinned: boolean
   readonly supersededById: number | null
+  readonly conflictWithId?: number | null
+  readonly conflictReason?: string | null
   readonly createdAt: number
   readonly updatedAt: number
+}
+
+export interface MemoryRevisionRecord {
+  readonly id: number
+  readonly memoryId: number
+  readonly projectId: string
+  readonly version: number
+  readonly op: MemoryRevisionOp
+  readonly prevContent: string | null
+  readonly nextContent: string | null
+  readonly prevCategory: MemoryCategory | null
+  readonly nextCategory: MemoryCategory | null
+  readonly prevImportance: number | null
+  readonly nextImportance: number | null
+  readonly prevPinned: boolean | null
+  readonly nextPinned: boolean | null
+  readonly prevStatus: MemoryStatus | null
+  readonly nextStatus: MemoryStatus | null
+  readonly actorKind: MemorySourceKind
+  readonly actorHarness: HarnessId
+  readonly actorModel: string | null
+  readonly sessionId: string | null
+  readonly dreamRunId: number | null
+  readonly sourceIds: readonly number[]
+  readonly reason: string | null
+  readonly createdAt: number
+}
+
+export interface MemoryTombstoneRecord {
+  readonly id: number
+  readonly projectId: string
+  readonly category: MemoryCategory
+  readonly contentHash: string
+  readonly contentPreview: string
+  readonly reason: string | null
+  readonly createdAt: number
+}
+
+export interface MemoryHistoryResponse {
+  readonly memory: MemoryRecord
+  readonly revisions: readonly MemoryRevisionRecord[]
+  readonly supersededSources: readonly MemoryRecord[]
+  readonly supersededBy: MemoryRecord | null
+  readonly conflictCounterpart: MemoryRecord | null
 }
 
 export interface SessionEpisodeRecord {
@@ -94,8 +164,11 @@ export interface ProjectRecord {
   readonly createdAt: number
 }
 
-export const DREAM_TASK_NAMES = ['housekeep', 'curate'] as const
+export const DREAM_TASK_NAMES = ['housekeep', 'curate', 'audit'] as const
 export type DreamTaskName = (typeof DREAM_TASK_NAMES)[number]
+
+export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 export type DreamFailureClass =
   | 'provider_timeout'
@@ -293,6 +366,7 @@ export interface SnapshotInfo {
 export interface SnapshotRestoreResult {
   readonly restoredFrom: string
   readonly safetyBackup: SnapshotInfo
+  readonly dbEpoch?: string
 }
 
 // -- Transcript, CRUD Inputs, Overview & Diagnostics --------------------------
@@ -302,6 +376,7 @@ export interface TranscriptEntry {
   readonly role: 'user' | 'assistant' | 'tool_result'
   readonly text: string
   readonly label?: string
+  readonly turnId?: number
 }
 
 export interface MagicMemoryOverview {
@@ -334,12 +409,14 @@ export interface WriteMemoryInput {
   readonly sourceHarness?: HarnessId
   readonly backingFiles?: readonly string[]
   readonly pinned?: boolean
+  readonly actor?: MutationActor
 }
 
 export interface WriteMemoryResult {
   readonly action: 'created' | 'deduplicated'
   readonly memory: MemoryRecord
   readonly nearDuplicates: readonly { id: number; similarity: number; preview: string }[]
+  readonly blockedByTombstone?: boolean
 }
 
 export interface UpdateMemoryInput {
@@ -351,6 +428,7 @@ export interface UpdateMemoryInput {
   readonly pinned?: boolean
   readonly allowGlobalMutation?: boolean
   readonly consolidation?: boolean
+  readonly actor?: MutationActor
 }
 
 export interface MergeMemoriesInput {
@@ -360,6 +438,36 @@ export interface MergeMemoriesInput {
   readonly mergedContent: string
   readonly importance?: number
   readonly allowGlobalMutation?: boolean
+  readonly actor?: MutationActor
+}
+
+export interface RevertMemoryInput {
+  readonly id: number
+  readonly revisionId: number
+  readonly target?: 'before' | 'after'
+  readonly projectId: string
+  readonly allowGlobalMutation?: boolean
+  readonly actor?: MutationActor
+}
+
+export interface UnmergeMemoryInput {
+  readonly sourceId: number
+  readonly projectId: string
+  readonly allowGlobalMutation?: boolean
+  readonly actor?: MutationActor
+}
+
+export interface ResolveConflictInput {
+  readonly id: number
+  readonly resolution: ConflictResolutionAction
+  readonly projectId: string
+  readonly allowGlobalMutation?: boolean
+  readonly actor?: MutationActor
+}
+
+export interface ResolveConflictResult {
+  readonly memory: MemoryRecord
+  readonly counterpart: MemoryRecord | null
 }
 
 export interface ExtractRunResult {
@@ -369,6 +477,7 @@ export interface ExtractRunResult {
   readonly factsPromoted: number
   readonly factsDeduplicated: number
   readonly range?: { startSeq: number; endSeq: number }
+  readonly includedTurnIds?: readonly number[]
 }
 
 export interface DoctorCheckResult {
@@ -447,6 +556,10 @@ export interface DreamerConfig {
   enabled: boolean
   provider: string
   model: string
+  auditEnabled: boolean
+  auditProvider: string
+  auditModel: string
+  auditEffort: ReasoningEffort
 }
 
 export interface SharedRuntimeConfig {
@@ -501,6 +614,7 @@ export interface SettingsGetResponse {
   readonly availableModels: readonly AvailableModelInfo[]
   readonly resolvedExtractorRoute: AuxiliaryRoute | null
   readonly resolvedDreamerRoute: AuxiliaryRoute | null
+  readonly resolvedAuditRoute?: AuxiliaryRoute | null
   readonly hasEnvEmbeddingKey: boolean
   readonly hasEnvDecisionKey?: boolean
   readonly decisionInheritsEmbedding?: boolean
@@ -547,6 +661,8 @@ export type DecisionTelemetryStage =
   | 'extract-pre'
   | 'extract-post'
   | 'dream-curate-pre'
+  | 'memory-write'
+  | 'conflict-check'
 
 export interface DecisionTelemetryEventPreview {
   readonly ts: string
@@ -581,6 +697,12 @@ export interface DecisionTelemetrySummary {
   readonly extractPostDeduplicated: number
   readonly dreamPreCalls: number
   readonly dreamPreSkipped: number
+  readonly memoryWriteCalls?: number
+  readonly memoryWriteDropped?: number
+  readonly memoryWriteDeduplicated?: number
+  readonly memoryWriteConflicts?: number
+  readonly conflictCheckCalls?: number
+  readonly conflictMarkedCount?: number
   readonly recentEvents: readonly DecisionTelemetryEventPreview[]
 }
 

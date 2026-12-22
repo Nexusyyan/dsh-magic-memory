@@ -5,12 +5,22 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  CONFIG_BOUNDS,
+  DEDUP_THRESHOLDS,
+  DEFAULT_AUTO_SEARCH,
+  DEFAULT_DECISION,
+  DEFAULT_EMBEDDING,
+  DEFAULT_LLM,
+  normalizeSharedLlmConfig,
+  readConfigSnapshot,
   readSharedConfigFile,
   resolveSharedDbPath,
   resolveSharedHomeDir,
   writeSharedConfigFile,
 } from '../src/config.js'
 import { MemoryEngine } from '../src/engine/memory-engine.js'
+import { dispatchMagicMemoryAction } from '../src/engine/rpc-dispatcher.js'
+import { DREAMER_LEXICAL_DEDUP_THRESHOLD, DREAMER_SEMANTIC_DEDUP_THRESHOLD } from '../src/engine/store-helpers.js'
 import { selectBaselineProjectMemories } from '../src/prompt/builder.js'
 import type { FetchLike } from '../src/search/embedding.js'
 import { GLOBAL_PROJECT_ID } from '../src/shared/types.js'
@@ -18,6 +28,7 @@ import { MemoryDatabase } from '../src/storage/database.js'
 import { LeaseManager, isPidDefinitelyDead } from '../src/storage/leases.js'
 import { LATEST_SUPPORTED_VERSION, SchemaFenceError } from '../src/storage/migrations.js'
 import { ProjectIdentityResolver, normalizeCanonicalPath } from '../src/storage/project-identity.js'
+import { executeCtxStatus } from '../src/tools/memory-tools.js'
 
 const tempDirs: string[] = []
 
@@ -34,17 +45,19 @@ afterEach(() => {
   }
 })
 
-describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readOnly, schema fence)', () => {
-  it('opens file-backed SQLite in WAL mode with canonical v4 schema and ONLY live tables', () => {
+describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v6 lossless migration, readOnly, schema fence)', () => {
+  it('opens file-backed SQLite in WAL mode with canonical v6 schema and ONLY live tables', () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'nested', 'memory.db')
     const storage = new MemoryDatabase(dbPath)
     try {
-      expect(LATEST_SUPPORTED_VERSION).toBe(4)
-      expect(storage.schemaVersion).toBe(4)
-      expect(storage.getCurrentSchemaVersion()).toBe(4)
+      expect(LATEST_SUPPORTED_VERSION).toBe(6)
+      expect(storage.schemaVersion).toBe(6)
+      expect(storage.getCurrentSchemaVersion()).toBe(6)
       expect(storage.getJournalMode().toLowerCase()).toBe('wal')
       expect(storage.getFileSizeBytes()).toBeGreaterThan(0)
+      expect(storage.getDataRevision()).toBe(1)
+      expect(storage.getDbEpoch().length).toBeGreaterThan(0)
 
       const tables = storage.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -53,8 +66,11 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readO
       expect(tables).toEqual(
         expect.arrayContaining([
           'schema_meta',
+          'db_runtime_meta',
           'projects',
           'memories',
+          'memory_revisions',
+          'memory_tombstones',
           'memory_fts',
           'memory_embeddings',
           'session_episodes',
@@ -88,7 +104,7 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readO
     }
   })
 
-  it('migrates an existing v2 database losslessly to v4 preserving all live data and dropping dead tables', () => {
+  it('migrates an existing v2 database losslessly to v6 preserving all live data and dropping dead tables', () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'legacy-v2.db')
     const now = Date.now()
@@ -160,13 +176,17 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readO
 
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(4)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(4)
+      expect(engine.storage.schemaVersion).toBe(6)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(6)
+      expect(engine.storage.getDataRevision()).toBeGreaterThanOrEqual(1)
+      expect(engine.storage.getDbEpoch().length).toBeGreaterThan(0)
 
       const mems = engine.listMemories({ projectId: 'git:legacy1234567890' })
       expect(mems).toHaveLength(1)
       expect(mems[0]!.content).toBe('Legacy DSH rule must survive upgrade')
       expect(mems[0]!.sourceHarness).toBe('dsh')
+      expect(mems[0]!.conflictWithId).toBeNull()
+      expect(mems[0]!.conflictReason).toBeNull()
 
       const episodes = engine.listEpisodes('git:legacy1234567890')
       expect(episodes).toHaveLength(1)
@@ -194,7 +214,7 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readO
     }
   })
 
-  it('migrates a populated production v3 database losslessly to v4, drops all 8 dead tables, and ignores legacy settings keys', async () => {
+  it('migrates a populated production v3 database losslessly to v6, drops all 8 dead tables, and ignores legacy settings keys', async () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'prod-v3.db')
     const now = Date.now()
@@ -341,14 +361,17 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readO
 
     const engine = new MemoryEngine({ dbPath })
     try {
-      expect(engine.storage.schemaVersion).toBe(4)
-      expect(engine.storage.getCurrentSchemaVersion()).toBe(4)
+      expect(engine.storage.schemaVersion).toBe(6)
+      expect(engine.storage.getCurrentSchemaVersion()).toBe(6)
 
-      // All 8 retired tables + idx_turn_queue_event are dropped
+      // All 8 retired tables + idx_turn_queue_event are dropped, and v5/v6 tables exist
       const tables = engine.storage.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all()
         .map(r => String(r['name']))
+      expect(tables).toContain('memory_revisions')
+      expect(tables).toContain('db_runtime_meta')
+      expect(tables).toContain('memory_tombstones')
       for (const dead of [
         'workspaces',
         'workspace_members',
@@ -404,7 +427,15 @@ describe('MemoryDatabase (node:sqlite WAL, v2/v3 -> v4 lossless migration, readO
       const cfg = engine.getConfig()
       expect(cfg.subagentPolicy).toBe('full')
       expect(cfg.extractor).toEqual({ enabled: true, provider: 'http', model: 'legacy-ext' })
-      expect(cfg.dreamer).toEqual({ enabled: true, provider: 'http', model: 'legacy-dream' })
+      expect(cfg.dreamer).toEqual({
+        enabled: true,
+        provider: 'http',
+        model: 'legacy-dream',
+        auditEnabled: true,
+        auditProvider: '',
+        auditModel: '',
+        auditEffort: 'high',
+      })
       expect('deltaBudgetTokens' in cfg).toBe(false)
       expect('separateModel' in cfg.dreamer).toBe(false)
     } finally {
@@ -541,32 +572,27 @@ describe('ProjectIdentityResolver (cross-platform paths & Git worktrees)', () =>
     expect(realpathSync(idMain.canonicalRoot)).toBe(realpathSync(repoDir))
   })
 
-  it('auto-reconciles split git project IDs after root-commit history rewrite and supports atomic mergeProject()', async () => {
+  it('auto-upgrades dir:* to git:* on git init, refuses auto-merging distinct git:* repos at same path, and supports explicit mergeProject()', async () => {
     const root = makeTempDir('dmm-git-rewrite-')
     const repoDir = join(root, 'demo-app')
     const dbPath = join(root, 'memory.db')
     mkdirSync(repoDir, { recursive: true })
 
-    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
-    execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: repoDir, stdio: 'ignore' })
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
-    writeFileSync(join(repoDir, 'README.md'), '# v1\n')
-    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
-    execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: repoDir, stdio: 'ignore' })
-
     const engine = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
     try {
-      const firstProj = await engine.resolveAndRegisterProject(repoDir)
+      // 1. Register plain directory (dir:*) before git init and store a memory + episode
+      const dirProj = await engine.resolveAndRegisterProject(repoDir)
+      expect(dirProj.projectId.startsWith('dir:')).toBe(true)
       const memA = engine.writeMemory({
-        projectId: firstProj.projectId,
+        projectId: dirProj.projectId,
         category: 'PROJECT_RULES',
         content: 'Preserve zero-downtime hot reload for demo-app router.',
         importance: 90,
         pinned: true,
       }).memory
       engine.recordEpisode({
-        sessionId: 'sess-before-rewrite',
-        projectId: firstProj.projectId,
+        sessionId: 'sess-before-git-init',
+        projectId: dirProj.projectId,
         startSeq: 0,
         endSeq: 2,
         importance: 80,
@@ -574,25 +600,51 @@ describe('ProjectIdentityResolver (cross-platform paths & Git worktrees)', () =>
         summary: 'Verified atomic reload of demo-app router rules.',
       })
 
-      // Simulate history rewrite creating a brand-new orphan root commit at the same canonicalRoot
+      // 2. Initialize git repository in the same directory -> dir:* auto-merges into git:*
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test-user@users.noreply.github.com'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
+      writeFileSync(join(repoDir, 'README.md'), '# v1\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: repoDir, stdio: 'ignore' })
+
+      const engineGit = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+      let firstProjId = ''
+      try {
+        const firstProj = await engineGit.resolveAndRegisterProject(repoDir)
+        firstProjId = firstProj.projectId
+        expect(firstProj.projectId.startsWith('git:')).toBe(true)
+        expect(engineGit.getProject(dirProj.projectId)).toBeNull()
+        expect(engineGit.listMemories({ projectId: firstProj.projectId }).map(m => m.id)).toContain(memA.id)
+        expect(engineGit.listEpisodes(firstProj.projectId)).toHaveLength(1)
+      } finally {
+        engineGit.dispose()
+      }
+
+      // 3. Simulate distinct git root commit at the same canonicalRoot (e.g. directory reused for a new repo)
       execFileSync('git', ['checkout', '--orphan', 'clean-main'], { cwd: repoDir, stdio: 'ignore' })
       writeFileSync(join(repoDir, 'README.md'), '# v1 clean\n')
       execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['commit', '-m', 'rewritten clean root'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['branch', '-M', 'clean-main', 'main'], { cwd: repoDir, stdio: 'ignore' })
 
-      // Fresh engine resolves the rewritten repo and auto-migrates old project into the new git:<hash>
+      // Fresh engine MUST keep distinct git:* projects separate (no silent auto-merge/delete)
       const engine2 = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
       try {
         const rewrittenProj = await engine2.resolveAndRegisterProject(repoDir)
-        expect(rewrittenProj.projectId).not.toBe(firstProj.projectId)
-        expect(engine2.getProject(firstProj.projectId)).toBeNull()
+        expect(rewrittenProj.projectId).not.toBe(firstProjId)
+        expect(engine2.getProject(firstProjId)).not.toBeNull()
+        expect(engine2.listMemories({ projectId: firstProjId }).map(m => m.id)).toContain(memA.id)
+        expect(engine2.listMemories({ projectId: rewrittenProj.projectId })).toHaveLength(0)
 
-        const migratedMems = engine2.listMemories({ projectId: rewrittenProj.projectId })
-        expect(migratedMems.map(m => m.id)).toContain(memA.id)
+        // Explicit mergeProject migrates memories/episodes and passes search + runDoctor()
+        const manualMerge = engine2.mergeProject(firstProjId, rewrittenProj.projectId)
+        expect(manualMerge.merged).toBe(true)
+        expect(engine2.getProject(firstProjId)).toBeNull()
+        expect(engine2.listMemories({ projectId: rewrittenProj.projectId }).map(m => m.id)).toContain(memA.id)
         expect(engine2.listEpisodes(rewrittenProj.projectId)).toHaveLength(1)
 
-        // FTS5 search works immediately under the new project ID
+        // FTS5 search works immediately under the merged project ID
         const searchRes = await engine2.search({
           query: 'zero-downtime hot reload',
           projectId: rewrittenProj.projectId,
@@ -908,6 +960,152 @@ describe('MemoryEngine category-aware write importance defaults & Dreamer dedup 
         consolidation: true,
       })
       expect(consolidated.content).toBe('Bump all 3 Bypax manifests together.')
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('exports unified DEDUP_THRESHOLDS and clamps invalid/out-of-range numeric config values safely', () => {
+    expect(DREAMER_LEXICAL_DEDUP_THRESHOLD).toBe(DEDUP_THRESHOLDS.nearDuplicateLexical)
+    expect(DREAMER_SEMANTIC_DEDUP_THRESHOLD).toBe(DEDUP_THRESHOLDS.nearDuplicateSemantic)
+    expect(DEDUP_THRESHOLDS).toEqual({
+      nearDuplicateLexical: 0.58,
+      nearDuplicateSemantic: 0.85,
+      writeWarningNgram: 0.78,
+      writeGuardLexical: 0.85,
+      writeGuardSemantic: 0.92,
+      baselinePromptLexical: 0.65,
+      baselineRecallCosine: 0.88,
+      episodeTitleJaccard: 0.72,
+    })
+
+    // Zero / negative values clamp to lower bounds instead of breaking runtime budgets or timeouts
+    const lowCfg = readConfigSnapshot({
+      baselineBudgetTokens: 0,
+      userProfileBudgetTokens: -50,
+      autoSearch: { scoreThreshold: -1, maxHints: 0, minPromptChars: 0 },
+      embedding: { timeoutMs: 0 },
+      decision: { timeoutMs: -100, autoSearchThreshold: 0 },
+      llm: { timeoutMs: 0 },
+    })
+    expect(lowCfg.baselineBudgetTokens).toBe(CONFIG_BOUNDS.baselineBudgetTokens.min)
+    expect(lowCfg.userProfileBudgetTokens).toBe(CONFIG_BOUNDS.userProfileBudgetTokens.min)
+    expect(lowCfg.autoSearch.scoreThreshold).toBe(CONFIG_BOUNDS.autoSearchScoreThreshold.min)
+    expect(lowCfg.autoSearch.maxHints).toBe(CONFIG_BOUNDS.autoSearchMaxHints.min)
+    expect(lowCfg.autoSearch.minPromptChars).toBe(CONFIG_BOUNDS.autoSearchMinPromptChars.min)
+    expect(lowCfg.embedding.timeoutMs).toBe(CONFIG_BOUNDS.embeddingTimeoutMs.min)
+    expect(lowCfg.decision.timeoutMs).toBe(CONFIG_BOUNDS.decisionTimeoutMs.min)
+    expect(lowCfg.decision.autoSearchThreshold).toBe(CONFIG_BOUNDS.decisionAutoSearchThreshold.min)
+    expect(lowCfg.llm.timeoutMs).toBe(CONFIG_BOUNDS.llmTimeoutMs.min)
+
+    // Oversized values clamp to upper bounds
+    const highCfg = readConfigSnapshot({
+      baselineBudgetTokens: 999_999,
+      userProfileBudgetTokens: 999_999,
+      autoSearch: { scoreThreshold: 2.5, maxHints: 99, minPromptChars: 999 },
+      embedding: { timeoutMs: 999_999 },
+      decision: { timeoutMs: 999_999, autoSearchThreshold: 5 },
+      llm: { timeoutMs: 999_999 },
+    })
+    expect(highCfg.baselineBudgetTokens).toBe(CONFIG_BOUNDS.baselineBudgetTokens.max)
+    expect(highCfg.userProfileBudgetTokens).toBe(CONFIG_BOUNDS.userProfileBudgetTokens.max)
+    expect(highCfg.autoSearch.scoreThreshold).toBe(CONFIG_BOUNDS.autoSearchScoreThreshold.max)
+    expect(highCfg.autoSearch.maxHints).toBe(CONFIG_BOUNDS.autoSearchMaxHints.max)
+    expect(highCfg.autoSearch.minPromptChars).toBe(CONFIG_BOUNDS.autoSearchMinPromptChars.max)
+    expect(highCfg.embedding.timeoutMs).toBe(CONFIG_BOUNDS.embeddingTimeoutMs.max)
+    expect(highCfg.decision.timeoutMs).toBe(CONFIG_BOUNDS.decisionTimeoutMs.max)
+    expect(highCfg.decision.autoSearchThreshold).toBe(CONFIG_BOUNDS.decisionAutoSearchThreshold.max)
+    expect(highCfg.llm.timeoutMs).toBe(CONFIG_BOUNDS.llmTimeoutMs.max)
+
+    // NaN and Infinity fall back to safe defaults
+    const nanCfg = readConfigSnapshot({
+      baselineBudgetTokens: Number.NaN,
+      userProfileBudgetTokens: Number.POSITIVE_INFINITY,
+      autoSearch: { scoreThreshold: Number.NaN, maxHints: Number.NEGATIVE_INFINITY, minPromptChars: Number.NaN },
+      embedding: { timeoutMs: Number.NaN },
+      decision: { timeoutMs: Number.NaN, autoSearchThreshold: Number.POSITIVE_INFINITY },
+      llm: { timeoutMs: Number.NaN },
+    })
+    expect(nanCfg.baselineBudgetTokens).toBe(1000)
+    expect(nanCfg.userProfileBudgetTokens).toBe(600)
+    expect(nanCfg.autoSearch.scoreThreshold).toBe(DEFAULT_AUTO_SEARCH.scoreThreshold)
+    expect(nanCfg.autoSearch.maxHints).toBe(DEFAULT_AUTO_SEARCH.maxHints)
+    expect(nanCfg.autoSearch.minPromptChars).toBe(DEFAULT_AUTO_SEARCH.minPromptChars)
+    expect(nanCfg.embedding.timeoutMs).toBe(DEFAULT_EMBEDDING.timeoutMs)
+    expect(nanCfg.decision.timeoutMs).toBe(DEFAULT_DECISION.timeoutMs)
+    expect(nanCfg.decision.autoSearchThreshold).toBe(DEFAULT_DECISION.autoSearchThreshold)
+    expect(nanCfg.llm.timeoutMs).toBe(DEFAULT_LLM.timeoutMs)
+
+    expect(normalizeSharedLlmConfig({ timeoutMs: -5 }).timeoutMs).toBe(CONFIG_BOUNDS.llmTimeoutMs.min)
+    expect(normalizeSharedLlmConfig({ timeoutMs: Number.NaN }).timeoutMs).toBe(DEFAULT_LLM.timeoutMs)
+  })
+
+  it('keeps runDoctor() and ctx_status strictly read-only by default and repairs FTS/leases only when repair=true', async () => {
+    const dir = makeTempDir('dmm-doctor-ro-')
+    const dbPath = join(dir, 'memory.db')
+    const engine = new MemoryEngine({ dbPath })
+    try {
+      const pid = 'proj-doc-ro'
+      engine.upsertProject(pid, 'DocRo', dir)
+      const mem = engine.writeMemory({
+        projectId: pid,
+        category: 'PROJECT_RULES',
+        content: 'Read-only doctor diagnostics must never trigger writes.',
+        importance: 80,
+      }).memory
+
+      // Introduce an FTS inconsistency and an expired lease directly
+      engine.storage.db.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(mem.id)
+      const past = Date.now() - 10_000
+      engine.storage.db
+        .prepare('INSERT INTO leases (lease_key, owner_id, owner_pid, expires_at, heartbeat_at) VALUES (?, ?, ?, ?, ?)')
+        .run('dream:stale-ro-test', 'stale-owner', process.pid, past, past)
+
+      const revBefore = engine.storage.getDataRevision()
+
+      // 1. Default runDoctor() and ctx_status detect mismatch without mutating DB
+      const roDoc = engine.runDoctor()
+      expect(roDoc.ok).toBe(false)
+      expect(roDoc.ftsConsistent).toBe(false)
+      expect(roDoc.staleLeasesCleaned).toBe(0)
+      expect(roDoc.warnings.some(w => w.includes('memory_fts index mismatch'))).toBe(true)
+      expect(roDoc.warnings.some(w => w.includes('stale lease'))).toBe(true)
+      expect(engine.storage.getDataRevision()).toBe(revBefore)
+      expect(
+        (engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM memory_fts').get() as { cnt: number }).cnt,
+      ).toBe(0)
+
+      const statusRes = await executeCtxStatus(engine, { project_id: pid }, { defaultCwd: dir })
+      expect(statusRes.ok).toBe(true)
+      expect((statusRes.data['doctor'] as { ftsConsistent: boolean }).ftsConsistent).toBe(false)
+      expect(engine.storage.getDataRevision()).toBe(revBefore)
+
+      // 2. Read-only SQLite connection can run runDoctor() without throwing SQLITE_READONLY
+      const roEngine = new MemoryEngine({ dbPath }, { readOnly: true })
+      try {
+        const roConnDoc = roEngine.maintenance.runDoctor({ repair: true })
+        expect(roConnDoc.ok).toBe(false)
+        expect(roConnDoc.ftsConsistent).toBe(false)
+      } finally {
+        roEngine.dispose()
+      }
+
+      // 3. Explicit repair=true (via MaintenanceService or RPC doctor) repairs FTS and cleans stale leases
+      const sig = new AbortController().signal
+      const rpcRepaired = await dispatchMagicMemoryAction(engine, 'doctor', { repair: true }, sig)
+      expect(rpcRepaired.ok).toBe(true)
+      if (rpcRepaired.ok) {
+        const repairedDoc = rpcRepaired.value as { ok: boolean; ftsConsistent: boolean; staleLeasesCleaned: number; warnings: string[] }
+        expect(repairedDoc.ftsConsistent).toBe(true)
+        expect(repairedDoc.staleLeasesCleaned).toBe(1)
+        expect(repairedDoc.warnings.some(w => w.includes('Rebuilt memory_fts index'))).toBe(true)
+      }
+
+      // 4. Subsequent read-only doctor check is completely clean
+      const cleanDoc = engine.runDoctor()
+      expect(cleanDoc.ok).toBe(true)
+      expect(cleanDoc.ftsConsistent).toBe(true)
+      expect(cleanDoc.warnings).toEqual([])
     } finally {
       engine.dispose()
     }

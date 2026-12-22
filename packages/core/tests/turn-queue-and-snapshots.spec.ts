@@ -293,7 +293,7 @@ describe('SnapshotManager (online WAL VACUUM INTO, metadata-only listSnapshots, 
     const snap1 = engine.snapshots.createSnapshot('before-migration')
     expect(snap1.tag).toBe('before-migration')
     expect(snap1.sizeBytes).toBeGreaterThan(0)
-    expect(snap1.schemaVersion).toBe(4)
+    expect(snap1.schemaVersion).toBe(6)
 
     // Mutate DB after snapshot
     const m2 = engine.writeMemory({

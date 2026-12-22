@@ -9,6 +9,7 @@ import {
   MemoryEngine,
   createDefaultLlmAdapter,
   normalizeSharedLlmConfig,
+  resolveAuditLlmRoute,
   type AcpSpawnLike,
   type SharedLlmConfig,
 } from '../src/index.js'
@@ -588,6 +589,104 @@ describe('AgyAcpLlmAdapter', () => {
       }
     } finally {
       adapter.dispose?.()
+    }
+  })
+
+  it('resolves dedicated audit route with automatic ACP effort upgrade and forwards reasoningEffort to thought_level', async () => {
+    expect(DEFAULT_AGY_ACP_MODEL).toBe('gemini-helium-low')
+    const recordedSetConfigs: Array<{ configId?: string; value?: string }> = []
+    const fake = createFakeAcpSpawner((msg, emit) => {
+      if (msg.method === 'initialize') {
+        emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+      } else if (msg.method === 'session/new') {
+        emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: 'sess-effort',
+            models: {
+              currentModelId: 'gemini-helium-low',
+              availableModels: [
+                { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
+                { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+                { modelId: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)' },
+                { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+              ],
+            },
+            configOptions: [
+              { id: 'model', options: [{ value: 'custom-config-model', name: 'Custom' }] },
+              { id: 'thought_level', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+            ],
+          },
+        })
+      } else if (msg.method === 'session/set_config_option') {
+        recordedSetConfigs.push({
+          configId: String(msg.params?.['configId'] ?? ''),
+          value: String(msg.params?.['value'] ?? ''),
+        })
+        emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else if (msg.method === 'session/set_model' || msg.method === 'session/close') {
+        emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else if (msg.method === 'session/prompt') {
+        const sid = String(msg.params?.['sessionId'] ?? '')
+        emit({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<audit></audit>' } } },
+        })
+        emit({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      }
+    })
+
+    const adapter = new AgyAcpLlmAdapter(() => baseCfg({ acpModel: DEFAULT_AGY_ACP_MODEL }), {
+      spawnImpl: fake.spawnImpl,
+      resolveBinaryImpl: () => '/usr/local/bin/agy',
+    })
+
+    try {
+      // 1. Auto-upgrade effort suffix when auditModel is blank (helium-low -> helium-high / helium-xhigh)
+      const autoHigh = await resolveAuditLlmRoute(adapter, {
+        provider: '',
+        model: '',
+        auditProvider: '',
+        auditModel: '',
+        auditEffort: 'high',
+      })
+      expect(autoHigh).toEqual({ provider: AGY_ACP_PROVIDER_ID, model: 'gemini-helium-high' })
+
+      const autoXHigh = await resolveAuditLlmRoute(adapter, {
+        provider: '',
+        model: '',
+        auditProvider: '',
+        auditModel: '',
+        auditEffort: 'xhigh',
+      })
+      expect(autoXHigh).toEqual({ provider: AGY_ACP_PROVIDER_ID, model: 'gemini-helium-xhigh' })
+
+      // 2. Explicit auditModel override takes priority
+      const explicitNeon = await resolveAuditLlmRoute(adapter, {
+        provider: '',
+        model: '',
+        auditProvider: 'agy-acp',
+        auditModel: 'gemini-4-neon-high',
+        auditEffort: 'high',
+      })
+      expect(explicitNeon).toEqual({ provider: AGY_ACP_PROVIDER_ID, model: 'gemini-4-neon-high' })
+
+      // 3. Config-option fallback honors reasoningEffort instead of hardcoding low
+      const res = await adapter.complete({
+        route: { provider: AGY_ACP_PROVIDER_ID, model: 'custom-config-model' },
+        systemPrompt: 'audit',
+        userPrompt: 'items',
+        maxTokens: 256,
+        timeoutMs: 5_000,
+        purpose: 'magic-memory-dream-audit',
+        reasoningEffort: 'xhigh',
+      })
+      expect(res.ok).toBe(true)
+      expect(recordedSetConfigs).toContainEqual({ configId: 'thought_level', value: 'high' })
+    } finally {
+      adapter.dispose()
     }
   })
 })

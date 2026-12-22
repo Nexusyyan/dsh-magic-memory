@@ -10,6 +10,7 @@ import {
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
+  type ConflictResolutionAction,
   type DecisionConfig,
   type DreamTaskName,
   type EmbeddingConfig,
@@ -17,22 +18,63 @@ import {
   type MagicMemorySettingsPatch,
   type MemoryCategory,
   type MemoryStatus,
+  type MemoryVerificationFilter,
+  type MutationActor,
   type RpcResponseEnvelope,
   type SearchSource,
   type SharedLlmConfig,
 } from '../shared/types.js'
 import { summarizeDecisionEventLog } from '../search/decision.js'
 import type { MemoryEngine } from './memory-engine.js'
+import { SettingsSecurityError } from './settings-service.js'
 
 const VALID_CATEGORIES = new Set<string>(MEMORY_CATEGORIES)
 const VALID_DREAM_TASKS = new Set<string>(DREAM_TASK_NAMES)
 const VALID_SEARCH_SOURCES = new Set<string>(['memory', 'episode', 'session'])
+const VALID_VERIFICATION_FILTERS = new Set<string>(['unverified', 'verified', 'stale', 'conflict', 'needs_review'])
+const VALID_CONFLICT_RESOLUTIONS = new Set<string>(['keep_current', 'archive_current', 'keep_counterpart', 'mark_verified'])
+
+/** Privileged administrative RPC actions gated by `RpcDispatchResolvers.allowAdminRpc`. */
+export const ADMIN_RPC_OPS: ReadonlySet<string> = new Set<string>([
+  'settings.update',
+  'settings.testLlm',
+  'settings.listHttpModels',
+  'settings.testEmbedding',
+  'settings.testDecision',
+  'snapshots.restore',
+])
 
 export interface RpcDispatchResolvers {
   readonly resolveProjectCwdForSession?: (sessionId: string) => Promise<string | null> | string | null
   readonly fallbackProjectId?: string
   readonly isIgnoredProjectDir?: (dirPath: string) => boolean
   readonly defaultHarness?: HarnessId
+  /** Allow privileged administrative actions (`settings.update`, `settings.test*`, `settings.listHttpModels`, `snapshots.restore`). Defaults to `true`. */
+  readonly allowAdminRpc?: boolean
+  /** Optional per-endpoint denylist of specific RPC action names. */
+  readonly disallowedRpcOps?: ReadonlySet<string>
+}
+
+export function normalizeRpcOp(endpoint: string): string {
+  return endpoint.startsWith('magic-memory/') ? endpoint.slice('magic-memory/'.length) : endpoint
+}
+
+export function isAdminRpcAction(endpoint: string): boolean {
+  return ADMIN_RPC_OPS.has(normalizeRpcOp(endpoint))
+}
+
+export function checkAdminRpcAccess(
+  endpoint: string,
+  resolvers?: RpcDispatchResolvers,
+): RpcResponseEnvelope | null {
+  const op = normalizeRpcOp(endpoint)
+  if (resolvers?.disallowedRpcOps?.has(op)) {
+    return fail('magic-memory/forbidden', `RPC action "${op}" is disabled on this endpoint`)
+  }
+  if (resolvers?.allowAdminRpc === false && ADMIN_RPC_OPS.has(op)) {
+    return fail('magic-memory/forbidden', `Administrative RPC action "${op}" is not permitted in this context`)
+  }
+  return null
 }
 
 const ok = (value: unknown): RpcResponseEnvelope => ({ ok: true, value })
@@ -43,6 +85,33 @@ const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && 
 const parsePositiveIntId = (v: unknown): number | null => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : null)
 const asLlmDraft = (v: unknown) =>
   typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Partial<SharedLlmConfig> & { clearApiKey?: boolean }) : undefined
+
+function buildUserActor(
+  body: Record<string, unknown>,
+  sessionId: string | undefined,
+  resolvers?: RpcDispatchResolvers,
+  fallbackReason?: string,
+): MutationActor {
+  return {
+    actorKind: 'user',
+    actorHarness: resolvers?.defaultHarness ?? 'unknown',
+    sessionId: sessionId ?? null,
+    reason: nonEmptyStr(body['reason']) ?? fallbackReason ?? null,
+  }
+}
+
+function resolveRpcMutationProjectId(
+  engine: MemoryEngine,
+  id: number,
+  body: Record<string, unknown>,
+  resolvedProjectId: string,
+): string {
+  const hasExplicit = Boolean(nonEmptyStr(body['projectId']) || nonEmptyStr(body['cwd']))
+  if (hasExplicit) return resolvedProjectId
+  const existing = engine.getMemory(id)
+  if (!existing || existing.scope === 'global') return resolvedProjectId
+  return existing.projectId
+}
 
 async function resolveProjectFromPayload(
   engine: MemoryEngine,
@@ -90,7 +159,9 @@ export async function dispatchMagicMemoryAction(
   extraResolvers?: RpcDispatchResolvers,
 ): Promise<RpcResponseEnvelope> {
   const body = asRecord(payload)
-  const op = endpoint.startsWith('magic-memory/') ? endpoint.slice('magic-memory/'.length) : endpoint
+  const op = normalizeRpcOp(endpoint)
+  const accessError = checkAdminRpcAccess(op, extraResolvers)
+  if (accessError) return accessError
 
   try {
     switch (op) {
@@ -102,6 +173,8 @@ export async function dispatchMagicMemoryAction(
         const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         const category = typeof body['category'] === 'string' && VALID_CATEGORIES.has(body['category'])
           ? (body['category'] as MemoryCategory) : undefined
+        const verificationState = typeof body['verificationState'] === 'string' && VALID_VERIFICATION_FILTERS.has(body['verificationState'])
+          ? (body['verificationState'] as MemoryVerificationFilter) : undefined
         return ok({
           projectId,
           memories: engine.listMemories({
@@ -109,6 +182,7 @@ export async function dispatchMagicMemoryAction(
             scope: (body['scope'] as 'project' | 'global' | 'all' | undefined) ?? 'all',
             status: (body['status'] as MemoryStatus | 'all' | undefined) ?? 'active',
             category,
+            verificationState,
             limit: typeof body['limit'] === 'number' ? body['limit'] : 200,
           }),
         })
@@ -148,33 +222,122 @@ export async function dispatchMagicMemoryAction(
           importance: typeof body['importance'] === 'number' ? body['importance'] : 60,
           scope, pinned: body['pinned'] === true, sourceKind: 'user',
           sourceSessionId: sessionId ?? null, sourceHarness: extraResolvers?.defaultHarness,
+          actor: buildUserActor(body, sessionId, extraResolvers),
         }))
       }
       case 'memories.update': {
-        const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         const id = parsePositiveIntId(body['id'])
         if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
         return ok({
           memory: engine.updateMemory({
-            id, projectId, allowGlobalMutation: true,
+            id, projectId: resolveRpcMutationProjectId(engine, id, body, projectId), allowGlobalMutation: true,
             content: typeof body['content'] === 'string' ? body['content'] : undefined,
             category: typeof body['category'] === 'string' && VALID_CATEGORIES.has(body['category']) ? (body['category'] as MemoryCategory) : undefined,
             importance: typeof body['importance'] === 'number' ? body['importance'] : undefined,
             pinned: typeof body['pinned'] === 'boolean' ? body['pinned'] : undefined,
+            actor: buildUserActor(body, sessionId, extraResolvers),
           }),
         })
       }
       case 'memories.archive': {
-        const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         const id = parsePositiveIntId(body['id'])
         if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
-        return ok({ memory: engine.archiveMemory(id, projectId, typeof body['reason'] === 'string' ? body['reason'] : 'archived from UI', true) })
+        const reason = nonEmptyStr(body['reason']) ?? 'archived from UI'
+        return ok({
+          memory: engine.archiveMemory(
+            id,
+            resolveRpcMutationProjectId(engine, id, body, projectId),
+            reason,
+            true,
+            buildUserActor(body, sessionId, extraResolvers, reason),
+          ),
+        })
       }
       case 'memories.restore': {
-        const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         const id = parsePositiveIntId(body['id'])
         if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
-        return ok({ memory: engine.restoreMemory(id, projectId, true) })
+        return ok({
+          memory: engine.restoreMemory(
+            id,
+            resolveRpcMutationProjectId(engine, id, body, projectId),
+            true,
+            buildUserActor(body, sessionId, extraResolvers, 'restored from UI'),
+          ),
+        })
+      }
+      case 'memories.history': {
+        const id = parsePositiveIntId(body['id'])
+        if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
+        const limit = typeof body['limit'] === 'number' ? body['limit'] : 50
+        const history = engine.getMemoryHistory(id, limit)
+        if (!history) return fail('magic-memory/not-found', `Memory #${id} not found`)
+        return ok(history)
+      }
+      case 'memories.revert': {
+        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const id = parsePositiveIntId(body['id'])
+        const revisionId = parsePositiveIntId(body['revisionId'] ?? body['revision_id'])
+        if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
+        if (revisionId === null) return fail('magic-memory/invalid-revision-id', 'Valid revisionId is required')
+        const rawTarget = body['target'] ?? body['revert_target']
+        if (rawTarget !== undefined && rawTarget !== 'before' && rawTarget !== 'after') {
+          return fail('magic-memory/invalid-target', `Invalid revert target: ${String(rawTarget)}`)
+        }
+        return ok({
+          memory: engine.revertMemory({
+            id,
+            revisionId,
+            target: rawTarget,
+            projectId: resolveRpcMutationProjectId(engine, id, body, projectId),
+            allowGlobalMutation: true,
+            actor: buildUserActor(body, sessionId, extraResolvers),
+          }),
+        })
+      }
+      case 'memories.unmerge': {
+        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const sourceId = parsePositiveIntId(body['id'] ?? body['sourceId'] ?? body['source_id'])
+        if (sourceId === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
+        return ok({
+          memory: engine.unmergeMemory({
+            sourceId,
+            projectId: resolveRpcMutationProjectId(engine, sourceId, body, projectId),
+            allowGlobalMutation: true,
+            actor: buildUserActor(body, sessionId, extraResolvers),
+          }),
+        })
+      }
+      case 'memories.resolveConflict': {
+        const { projectId, sessionId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const id = parsePositiveIntId(body['id'])
+        if (id === null) return fail('magic-memory/invalid-id', 'Valid memory id is required')
+        const resolution = typeof body['resolution'] === 'string' && VALID_CONFLICT_RESOLUTIONS.has(body['resolution'])
+          ? (body['resolution'] as ConflictResolutionAction)
+          : null
+        if (!resolution) {
+          return fail(
+            'magic-memory/invalid-resolution',
+            `Valid conflict resolution is required (${Array.from(VALID_CONFLICT_RESOLUTIONS).join(', ')})`,
+          )
+        }
+        return ok(engine.resolveConflict({
+          id,
+          resolution,
+          projectId: resolveRpcMutationProjectId(engine, id, body, projectId),
+          allowGlobalMutation: true,
+          actor: buildUserActor(body, sessionId, extraResolvers),
+        }))
+      }
+      case 'revisions.recent': {
+        const rawProjectId = nonEmptyStr(body['projectId'])
+        const allProjects = body['allProjects'] === true || rawProjectId === ALL_PROJECTS_SCOPE
+        const rawLimit = finiteNum(body['limit'])
+        const limit = rawLimit !== undefined ? Math.max(1, Math.min(100, Math.round(rawLimit))) : 30
+        const scopedProjectId = allProjects ? undefined : rawProjectId
+        return ok({ revisions: engine.listRecentRevisions(scopedProjectId, limit) })
       }
       case 'episodes.list': {
         const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
@@ -186,13 +349,16 @@ export async function dispatchMagicMemoryAction(
         return ok(await engine.triggerExtract(sessionId, signal))
       }
       case 'dreamer.run': {
-        const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
+        const allProjects = body['allProjects'] === true || nonEmptyStr(body['projectId']) === ALL_PROJECTS_SCOPE
+        const { projectId } = allProjects
+          ? { projectId: ALL_PROJECTS_SCOPE }
+          : await resolveProjectFromPayload(engine, body, extraResolvers)
         const rawTask = nonEmptyStr(body['taskName'])
         if (rawTask && !VALID_DREAM_TASKS.has(rawTask)) return fail('magic-memory/invalid-task', `Unknown dreamer task: ${rawTask}`)
         return ok({ runs: await engine.triggerDream(projectId, rawTask as DreamTaskName | undefined, signal) })
       }
       case 'doctor':
-        return ok(engine.runDoctor())
+        return ok(engine.maintenance.runDoctor({ repair: body['repair'] === true }))
       case 'export': {
         const { projectId } = await resolveProjectFromPayload(engine, body, extraResolvers)
         const format = body['format'] === 'json' ? 'json' : 'markdown'
@@ -251,6 +417,9 @@ export async function dispatchMagicMemoryAction(
         return fail('magic-memory/unknown-endpoint', `Unknown Magic Memory RPC endpoint: ${endpoint}`)
     }
   } catch (err: unknown) {
+    if (err instanceof SettingsSecurityError) {
+      return fail(err.code, err.message)
+    }
     return fail('magic-memory/error', err instanceof Error ? err.message : String(err))
   }
 }

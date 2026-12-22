@@ -17,6 +17,7 @@ import type {
   EmbeddingConfig,
   EmbeddingProviderMode,
   ExtractorConfig,
+  ReasoningEffort,
   SharedLlmConfig,
   SharedRuntimeConfig,
   SubagentMemoryMode,
@@ -30,6 +31,7 @@ export type {
   EmbeddingConfig,
   EmbeddingProviderMode,
   ExtractorConfig,
+  ReasoningEffort,
   SharedLlmConfig,
   SharedRuntimeConfig,
   SubagentMemoryMode,
@@ -47,6 +49,43 @@ export function isSubagentMemoryMode(value: unknown): value is SubagentMemoryMod
   return value === 'search-only' || value === 'full' || value === 'off'
 }
 
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh'
+}
+
+/** Unified near-duplicate & suppression thresholds shared across storage, search, prompt builder, and write tools. */
+export const DEDUP_THRESHOLDS = {
+  /** Minimum lexical similarity for `findNearDuplicate()` (Dreamer / Extractor / tool pre-check). */
+  nearDuplicateLexical: 0.58,
+  /** Minimum semantic cosine similarity for `findNearDuplicate()`. */
+  nearDuplicateSemantic: 0.85,
+  /** Minimum character n-gram Jaccard similarity reported as `nearDuplicates` warning on `writeMemory()`. */
+  writeWarningNgram: 0.78,
+  /** Hard lexical similarity fallback block in `ctx_memory(action="write")` when Decision gate is inactive. */
+  writeGuardLexical: 0.85,
+  /** Hard semantic cosine fallback block in `ctx_memory(action="write")` when Decision gate is inactive. */
+  writeGuardSemantic: 0.92,
+  /** Within-category lexical similarity suppression threshold in SessionStart baseline prompt rendering. */
+  baselinePromptLexical: 0.65,
+  /** Semantic cosine similarity suppression threshold against already-injected baseline memories in search. */
+  baselineRecallCosine: 0.88,
+  /** Title n-gram Jaccard similarity threshold for consecutive/same-session episode deduplication. */
+  episodeTitleJaccard: 0.72,
+} as const
+
+/** Safe numeric bounds enforced by `readConfigSnapshot()` and `normalizeSharedLlmConfig()`. */
+export const CONFIG_BOUNDS = {
+  baselineBudgetTokens: { min: 200, max: 32_000, integer: true },
+  userProfileBudgetTokens: { min: 100, max: 8_000, integer: true },
+  autoSearchScoreThreshold: { min: 0.05, max: 1, integer: false },
+  autoSearchMaxHints: { min: 1, max: 10, integer: true },
+  autoSearchMinPromptChars: { min: 4, max: 200, integer: true },
+  embeddingTimeoutMs: { min: 1_000, max: 120_000, integer: true },
+  decisionTimeoutMs: { min: 300, max: 15_000, integer: true },
+  decisionAutoSearchThreshold: { min: 0.05, max: 0.99, integer: false },
+  llmTimeoutMs: { min: 5_000, max: 300_000, integer: true },
+} as const
+
 /** Internal tuning constants removed from user-facing config surface in Route-B. */
 export const INTERNAL_CONFIG = {
   maxMemoryChars: 4000,
@@ -56,12 +95,19 @@ export const INTERNAL_CONFIG = {
   dreamerTickIntervalMinutes: 15,
   dreamerCurateIntervalMinutes: 720,
   dreamerHousekeepIntervalMinutes: 360,
+  dreamerAuditIntervalMinutes: 1440,
+  dreamerAuditReverifyDays: 14,
   dreamerMaxOutputTokens: 4096,
+  dreamerAuditMaxOutputTokens: 8192,
   dreamerTimeoutMs: 90_000,
+  dreamerAuditTimeoutMs: 180_000,
+  dreamerCurateChunkSize: 50,
+  dreamerAuditBatchSize: 20,
+  dreamerMaxLlmTasksPerTick: 4,
   dreamerRecencyDays: 30,
   highlightRetentionDays: 30,
   turnQueueRetentionDays: 14,
-  minCategoryCurateItems: 4,
+  minCategoryCurateItems: 2,
 } as const
 
 export interface MagicMemoryConfigInput {
@@ -123,7 +169,7 @@ export const DEFAULT_LLM: Readonly<SharedLlmConfig> = {
   apiKeyEnv: 'OPENAI_API_KEY',
   timeoutMs: 90_000,
   acpBinaryPath: '',
-  acpModel: 'gemini-4-hydrogen-low',
+  acpModel: 'gemini-helium-low',
 }
 
 export const DEFAULT_EXTRACTOR: Readonly<ExtractorConfig> = {
@@ -136,6 +182,10 @@ export const DEFAULT_DREAMER: Readonly<DreamerConfig> = {
   enabled: true,
   provider: '',
   model: '',
+  auditEnabled: true,
+  auditProvider: '',
+  auditModel: '',
+  auditEffort: 'high',
 }
 
 function asObj(value: unknown): Record<string, unknown> {
@@ -152,9 +202,17 @@ function pickStr(src: Record<string, unknown>, key: string, fallback: string): s
   return typeof src[key] === 'string' ? (src[key] as string) : fallback
 }
 
-function pickNum(src: Record<string, unknown>, key: string, fallback: number): number {
+interface NumericBound {
+  readonly min: number
+  readonly max: number
+  readonly integer?: boolean
+}
+
+function clampNum(src: Record<string, unknown>, key: string, fallback: number, bound: NumericBound): number {
   const val = src[key]
-  return typeof val === 'number' && Number.isFinite(val) ? val : fallback
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback
+  const normalized = bound.integer ? Math.round(val) : val
+  return Math.max(bound.min, Math.min(bound.max, normalized))
 }
 
 /** Normalize raw/persisted LLM config, upgrading legacy modes (`cli-fallback` -> `host-or-http`) and ignoring unknown keys. */
@@ -167,9 +225,9 @@ export function normalizeSharedLlmConfig(raw?: Partial<SharedLlmConfig> | Record
     model: pickStr(src, 'model', DEFAULT_LLM.model),
     apiKey: pickStr(src, 'apiKey', DEFAULT_LLM.apiKey ?? ''),
     apiKeyEnv: pickStr(src, 'apiKeyEnv', DEFAULT_LLM.apiKeyEnv),
-    timeoutMs: pickNum(src, 'timeoutMs', DEFAULT_LLM.timeoutMs),
+    timeoutMs: clampNum(src, 'timeoutMs', DEFAULT_LLM.timeoutMs, CONFIG_BOUNDS.llmTimeoutMs),
     acpBinaryPath: pickStr(src, 'acpBinaryPath', DEFAULT_LLM.acpBinaryPath ?? ''),
-    acpModel: pickStr(src, 'acpModel', DEFAULT_LLM.acpModel ?? 'gemini-4-hydrogen-low'),
+    acpModel: pickStr(src, 'acpModel', DEFAULT_LLM.acpModel ?? 'gemini-helium-low'),
   }
 }
 
@@ -197,13 +255,23 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
     injectOnStart: pickBool(src, 'injectOnStart', true),
     reanchorAfterCompaction: pickBool(src, 'reanchorAfterCompaction', true),
     subagentPolicy,
-    baselineBudgetTokens: pickNum(src, 'baselineBudgetTokens', 1000),
-    userProfileBudgetTokens: pickNum(src, 'userProfileBudgetTokens', 600),
+    baselineBudgetTokens: clampNum(src, 'baselineBudgetTokens', 1000, CONFIG_BOUNDS.baselineBudgetTokens),
+    userProfileBudgetTokens: clampNum(src, 'userProfileBudgetTokens', 600, CONFIG_BOUNDS.userProfileBudgetTokens),
     autoSearch: {
       enabled: pickBool(autoSrc, 'enabled', DEFAULT_AUTO_SEARCH.enabled),
-      scoreThreshold: pickNum(autoSrc, 'scoreThreshold', DEFAULT_AUTO_SEARCH.scoreThreshold),
-      maxHints: pickNum(autoSrc, 'maxHints', DEFAULT_AUTO_SEARCH.maxHints),
-      minPromptChars: pickNum(autoSrc, 'minPromptChars', DEFAULT_AUTO_SEARCH.minPromptChars),
+      scoreThreshold: clampNum(
+        autoSrc,
+        'scoreThreshold',
+        DEFAULT_AUTO_SEARCH.scoreThreshold,
+        CONFIG_BOUNDS.autoSearchScoreThreshold,
+      ),
+      maxHints: clampNum(autoSrc, 'maxHints', DEFAULT_AUTO_SEARCH.maxHints, CONFIG_BOUNDS.autoSearchMaxHints),
+      minPromptChars: clampNum(
+        autoSrc,
+        'minPromptChars',
+        DEFAULT_AUTO_SEARCH.minPromptChars,
+        CONFIG_BOUNDS.autoSearchMinPromptChars,
+      ),
     },
     embedding: {
       provider: isEmbeddingProviderMode(embSrc['provider']) ? embSrc['provider'] : DEFAULT_EMBEDDING.provider,
@@ -211,7 +279,7 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
       model: pickStr(embSrc, 'model', DEFAULT_EMBEDDING.model),
       apiKey: pickStr(embSrc, 'apiKey', DEFAULT_EMBEDDING.apiKey ?? ''),
       apiKeyEnv: pickStr(embSrc, 'apiKeyEnv', DEFAULT_EMBEDDING.apiKeyEnv),
-      timeoutMs: pickNum(embSrc, 'timeoutMs', DEFAULT_EMBEDDING.timeoutMs),
+      timeoutMs: clampNum(embSrc, 'timeoutMs', DEFAULT_EMBEDDING.timeoutMs, CONFIG_BOUNDS.embeddingTimeoutMs),
     },
     decision: {
       mode: isDecisionMode(decSrc['mode']) ? decSrc['mode'] : DEFAULT_DECISION.mode,
@@ -219,8 +287,13 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
       model: pickStr(decSrc, 'model', DEFAULT_DECISION.model),
       apiKey: pickStr(decSrc, 'apiKey', DEFAULT_DECISION.apiKey ?? ''),
       apiKeyEnv: pickStr(decSrc, 'apiKeyEnv', DEFAULT_DECISION.apiKeyEnv),
-      timeoutMs: pickNum(decSrc, 'timeoutMs', DEFAULT_DECISION.timeoutMs),
-      autoSearchThreshold: pickNum(decSrc, 'autoSearchThreshold', DEFAULT_DECISION.autoSearchThreshold),
+      timeoutMs: clampNum(decSrc, 'timeoutMs', DEFAULT_DECISION.timeoutMs, CONFIG_BOUNDS.decisionTimeoutMs),
+      autoSearchThreshold: clampNum(
+        decSrc,
+        'autoSearchThreshold',
+        DEFAULT_DECISION.autoSearchThreshold,
+        CONFIG_BOUNDS.decisionAutoSearchThreshold,
+      ),
       autoSearchGate: pickBool(decSrc, 'autoSearchGate', DEFAULT_DECISION.autoSearchGate),
       backgroundGate: pickBool(decSrc, 'backgroundGate', DEFAULT_DECISION.backgroundGate),
     },
@@ -233,15 +306,19 @@ export function readConfigSnapshot(raw: Partial<MagicMemoryConfigInput> | Record
       enabled: pickBool(drmSrc, 'enabled', DEFAULT_DREAMER.enabled),
       provider: pickStr(drmSrc, 'provider', DEFAULT_DREAMER.provider),
       model: pickStr(drmSrc, 'model', DEFAULT_DREAMER.model),
+      auditEnabled: pickBool(drmSrc, 'auditEnabled', DEFAULT_DREAMER.auditEnabled),
+      auditProvider: pickStr(drmSrc, 'auditProvider', DEFAULT_DREAMER.auditProvider),
+      auditModel: pickStr(drmSrc, 'auditModel', DEFAULT_DREAMER.auditModel),
+      auditEffort: isReasoningEffort(drmSrc['auditEffort']) ? drmSrc['auditEffort'] : DEFAULT_DREAMER.auditEffort,
     },
     llm: normalizeSharedLlmConfig(asObj(src['llm'])),
   }
 }
 
 export function getDreamTaskIntervalMinutes(task: DreamTaskName): number {
-  return task === 'housekeep'
-    ? INTERNAL_CONFIG.dreamerHousekeepIntervalMinutes
-    : INTERNAL_CONFIG.dreamerCurateIntervalMinutes
+  if (task === 'housekeep') return INTERNAL_CONFIG.dreamerHousekeepIntervalMinutes
+  if (task === 'audit') return INTERNAL_CONFIG.dreamerAuditIntervalMinutes
+  return INTERNAL_CONFIG.dreamerCurateIntervalMinutes
 }
 
 /** Resolve the neutral shared home directory (`MAGIC_MEMORY_HOME` -> `~/.magic-memory`). */

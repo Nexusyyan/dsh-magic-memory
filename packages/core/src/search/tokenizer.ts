@@ -52,21 +52,26 @@ const LATIN_STOPWORDS = new Set([
   'make', 'made', 'use', 'used', 'using', 'get', 'got', 'set', 'see', 'look',
   'check', 'help', 'please', 'want', 'need', 'plan', 'quote', 'or', 'of', 'to',
   'in', 'on', 'at', 'by', 'as', 'is', 'be', 'it', 'we', 'my', 'me', 'no', 'so',
-  'if', 'up', 'an',
+  'if', 'up', 'an', 'do', 'during', 'through', 'against', 'because', 'since',
+  'until', 'within', 'without', 'these', 'those', 'there', 'here', 'each',
+  'every', 'both', 'other', 'another',
 ])
 
 const MAX_FTS_QUERY_TERMS = 24
 const MAX_LATIN_RESERVED_TERMS = 12
+
+const NON_ASCII_RE = /[^\x00-\x7f]/
+const MULTI_WS_RE = /\s+/g
 
 /**
  * Normalize text for exact-deduplication hashing (collapses whitespace, trims,
  * lowercases ASCII while keeping CJK verbatim).
  */
 export function normalizeForHash(text: string): string {
-  return text
-    .normalize('NFKC')
+  const base = NON_ASCII_RE.test(text) ? text.normalize('NFKC') : text
+  return base
     .replace(/\r\n/g, '\n')
-    .replace(/\s+/g, ' ')
+    .replace(MULTI_WS_RE, ' ')
     .trim()
     .toLowerCase()
 }
@@ -240,6 +245,11 @@ export function ngramJaccardSimilarity(a: string, b: string): number {
   return setJaccard(extractCharNgrams(a), extractCharNgrams(b))
 }
 
+/** Jaccard similarity reusing a precomputed n-gram set for the left-hand string. */
+export function ngramJaccardWithPrecomputed(precomputedA: ReadonlySet<string>, b: string): number {
+  return setJaccard(precomputedA, extractCharNgrams(b))
+}
+
 /**
  * Language-agnostic near-duplicate similarity in [0, 1], combining normalized
  * character bigram/trigram Jaccard with stopword-filtered search-term Jaccard
@@ -255,9 +265,113 @@ export function computeNearDuplicateSimilarity(a: string, b: string): number {
   return Math.max(ngramSim, setJaccard(termsA, termsB))
 }
 
+export type CompiledQueryNgramScorer = (normalizedCandidate: string) => number
+
+/**
+ * Compile a zero-allocation, single-pass Bloom-accelerated scorer equivalent to
+ * `queryLexicalOverlap(query, candidate, qGrams)` when given pre-normalized candidate text.
+ */
+export function compileQueryNgramMatcher(qGrams: ReadonlySet<string>): CompiledQueryNgramScorer {
+  const total = qGrams.size
+  if (total === 0) return () => 0
+
+  const bloom = new Uint32Array(32)
+  const biId = new Map<number, number>()
+  const triByBi = new Map<number, number[]>()
+  const astral: string[] = []
+  let idx = 0
+
+  for (const g of qGrams) {
+    if (g.length === 1 || (g.length === 2 && (g.codePointAt(0) ?? 0) > 0xffff)) {
+      astral.push(g)
+      continue
+    }
+    const c0 = g.charCodeAt(0)
+    const c1 = g.charCodeAt(1)
+    const isSurrogate = (c0 >= 0xd800 && c0 <= 0xdfff) || (c1 >= 0xd800 && c1 <= 0xdfff)
+    if (g.length === 2 && !isSurrogate) {
+      const key = (c0 << 16) | c1
+      const h = ((c0 * 31) ^ c1) & 1023
+      bloom[h >>> 5] = (bloom[h >>> 5] ?? 0) | (1 << (h & 31))
+      biId.set(key, idx++)
+    } else if (
+      g.length === 3
+      && !isSurrogate
+      && !(g.charCodeAt(2) >= 0xd800 && g.charCodeAt(2) <= 0xdfff)
+    ) {
+      const c2 = g.charCodeAt(2)
+      const key = (c0 << 16) | c1
+      const h = ((c0 * 31) ^ c1) & 1023
+      bloom[h >>> 5] = (bloom[h >>> 5] ?? 0) | (1 << (h & 31))
+      let list = triByBi.get(key)
+      if (!list) {
+        list = []
+        triByBi.set(key, list)
+      }
+      list.push(c2, idx++)
+    } else {
+      astral.push(g)
+    }
+  }
+
+  const seen = new Uint32Array(idx)
+  let gen = 0
+
+  return (normCand: string): number => {
+    const len = normCand.length
+    if (len === 0) return 0
+    const candSingleCp = len === 1 || (len === 2 && (normCand.codePointAt(0) ?? 0) > 0xffff)
+    if (candSingleCp) return qGrams.has(normCand) ? 1 / total : 0
+
+    gen += 1
+    if (gen === 0xffffffff) {
+      seen.fill(0)
+      gen = 1
+    }
+    let hits = 0
+    const limit = len - 1
+    let c0 = normCand.charCodeAt(0)
+    for (let i = 0; i < limit; i++) {
+      const c1 = normCand.charCodeAt(i + 1)
+      const h = ((c0 * 31) ^ c1) & 1023
+      if (((bloom[h >>> 5] ?? 0) & (1 << (h & 31))) !== 0) {
+        const key = (c0 << 16) | c1
+        const bIdx = biId.get(key)
+        if (bIdx !== undefined && seen[bIdx] !== gen) {
+          seen[bIdx] = gen
+          hits += 1
+        }
+        const tList = triByBi.get(key)
+        if (tList !== undefined && i + 2 < len) {
+          const c2 = normCand.charCodeAt(i + 2)
+          for (let j = 0; j < tList.length; j += 2) {
+            if (tList[j] === c2) {
+              const tIdx = tList[j + 1]!
+              if (seen[tIdx] !== gen) {
+                seen[tIdx] = gen
+                hits += 1
+              }
+            }
+          }
+        }
+      }
+      c0 = c1
+    }
+    if (astral.length > 0) {
+      for (let a = 0; a < astral.length; a++) {
+        const g = astral[a]!
+        if (g.length === 1 || (g.length === 2 && (g.codePointAt(0) ?? 0) > 0xffff)) continue
+        if (normCand.includes(g)) hits += 1
+      }
+    }
+    return hits / total
+  }
+}
+
 /**
  * Overlap ratio of query n-grams found in candidate text, in [0, 1].
  * Better than symmetric Jaccard for short queries against longer memories.
+ * Uses zero-allocation substring scanning on normalized candidate text.
  */
 export function queryLexicalOverlap(
   query: string,
@@ -266,11 +380,19 @@ export function queryLexicalOverlap(
 ): number {
   const qGrams = precomputedQueryNgrams ?? extractCharNgrams(query)
   if (qGrams.size === 0) return 0
-  const cGrams = extractCharNgrams(candidate)
-  if (cGrams.size === 0) return 0
+  const normCand = normalizeForHash(candidate)
+  if (normCand.length === 0) return 0
+  // Single-codepoint candidate emits only a 1-codepoint gram; >=2 codepoints emit only 2/3-codepoint grams.
+  const candSingleCp =
+    normCand.length === 1 || (normCand.length === 2 && (normCand.codePointAt(0) ?? 0) > 0xffff)
+  if (candSingleCp) {
+    return qGrams.has(normCand) ? 1 / qGrams.size : 0
+  }
   let hits = 0
   for (const g of qGrams) {
-    if (cGrams.has(g)) hits += 1
+    // Skip 1-codepoint grams against multi-codepoint candidates (matches extractCharNgrams semantics)
+    if (g.length === 1 || (g.length === 2 && (g.codePointAt(0) ?? 0) > 0xffff)) continue
+    if (normCand.includes(g)) hits += 1
   }
   return hits / qGrams.size
 }
@@ -290,19 +412,86 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjkChars * 1.5 + nonCjkChars / 4)
 }
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{16,}\b/,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bAIza[0-9A-Za-z_-]{30,}\b/,
-  /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/,
-  /\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd|bearer)\s*[:=]\s*['"]?[A-Za-z0-9_./+=-]{12,}['"]?/i,
+export const REDACTED_SECRET_PLACEHOLDER = '[REDACTED]'
+
+interface SecretPatternSpec {
+  readonly pattern: RegExp
+  readonly replacement: string
+}
+
+const SECRET_PATTERN_SPECS: readonly SecretPatternSpec[] = [
+  // 1. PEM private key blocks (complete multi-line block first, then truncated/header-only fallback)
+  {
+    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+    replacement: REDACTED_SECRET_PLACEHOLDER,
+  },
+  {
+    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:(?:[\r\n]|\\r|\\n)+[A-Za-z0-9+/=]{16,}(?=$|[\r\n]|\\r|\\n|['"]))*(?:(?:[\r\n]|\\r|\\n)+[A-Za-z0-9+/=]{1,63}=+(?=$|[\r\n]|\\r|\\n|['"]))?/,
+    replacement: REDACTED_SECRET_PLACEHOLDER,
+  },
+  // 2. Database and HTTP/FTP URLs carrying embedded user:password credentials
+  {
+    pattern: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|clickhouse|ftp|ftps|https?):\/\/)([^/\s:@'"<>]*:[^/\s@'"<>]+)@/i,
+    replacement: `$1${REDACTED_SECRET_PLACEHOLDER}@`,
+  },
+  // 3. JSON Web Tokens (three base64url segments starting with JSON header `eyJ`)
+  {
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+    replacement: REDACTED_SECRET_PLACEHOLDER,
+  },
+  // 4. Provider API keys and personal access tokens
+  { pattern: /\bsk-[A-Za-z0-9_-]{16,}/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bglpat-[A-Za-z0-9_-]{16,}/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bAIza[0-9A-Za-z_-]{30,}/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bhf_[A-Za-z0-9]{20,}\b/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  { pattern: /\bnpm_[A-Za-z0-9]{20,}\b/, replacement: REDACTED_SECRET_PLACEHOLDER },
+  // 5. Authorization headers and standalone Bearer tokens
+  {
+    pattern: /\b(authorization['"]?\s*[:=]\s*['"]?(?:bearer|basic|token)\s+)([A-Za-z0-9._~+/=-]{8,})(['"]?)/i,
+    replacement: `$1${REDACTED_SECRET_PLACEHOLDER}$3`,
+  },
+  {
+    pattern: /\b(bearer\s+)(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{12,}|[A-Za-z0-9._~+/=-]{20,})/i,
+    replacement: `$1${REDACTED_SECRET_PLACEHOLDER}`,
+  },
+  // 6. Key-value credential assignments (including JSON/env/YAML key-value pairs)
+  {
+    pattern: /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|bearer)['"]?\s*[:=]\s*['"]?)([^\s'"`,;()[\]{}<>]{12,})(['"]?)/i,
+    replacement: `$1${REDACTED_SECRET_PLACEHOLDER}$3`,
+  },
 ]
 
-/** Fail-closed check for credential-like substrings (used by shareability classifier). */
+const SECRET_PATTERNS: readonly RegExp[] = SECRET_PATTERN_SPECS.map(spec => spec.pattern)
+
+const SECRET_REDACTION_RULES: readonly SecretPatternSpec[] = SECRET_PATTERN_SPECS.map(spec => ({
+  pattern: new RegExp(
+    spec.pattern.source,
+    spec.pattern.flags.includes('g') ? spec.pattern.flags : `${spec.pattern.flags}g`,
+  ),
+  replacement: spec.replacement,
+}))
+
+/** Fail-closed check for credential-like substrings (used by write guards and shareability checks). */
 export function containsSecretPattern(text: string): boolean {
+  if (!text) return false
   return SECRET_PATTERNS.some(re => re.test(text))
+}
+
+/**
+ * Redact credential-like substrings with `[REDACTED]`, sharing the exact pattern
+ * definitions of `containsSecretPattern()` while keeping non-sensitive text intact.
+ */
+export function redactSecrets(text: string): string {
+  if (!text || !containsSecretPattern(text)) return text
+  let redacted = text
+  for (const rule of SECRET_REDACTION_RULES) {
+    redacted = redacted.replace(rule.pattern, rule.replacement)
+  }
+  return redacted
 }
 
 /** Extract plain text from ContentBlock arrays or strings without coupling to host internals. */

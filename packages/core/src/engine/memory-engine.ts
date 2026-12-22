@@ -42,6 +42,7 @@ export interface MemoryEngineDeps {
   readonly llmAdapter?: AuxiliaryLlmAdapter
   readonly snapshotsDir?: string
   readonly readOnly?: boolean
+  readonly busyTimeoutMs?: number
   readonly defaultHarness?: HarnessId
 }
 
@@ -73,14 +74,17 @@ export class MemoryEngine {
   constructor(config: Partial<MagicMemoryConfigInput> = {}, deps: MemoryEngineDeps = {}) {
     this.defaultHarness = deps.defaultHarness ?? 'unknown'
     const snap = readConfigSnapshot(config)
-    this.storage = new MemoryDatabase(snap.dbPath, { readOnly: deps.readOnly })
+    this.storage = new MemoryDatabase(snap.dbPath, {
+      readOnly: deps.readOnly,
+      busyTimeoutMs: deps.busyTimeoutMs,
+    })
     this.leases = new LeaseManager(this.storage)
     this.embeddings = new EmbeddingService(this.storage, deps.fetchImpl)
     this.decisions = new DecisionClient(deps.fetchImpl)
     this.searchEngine = new UnifiedSearchEngine(this.storage, this.embeddings)
     this.projectResolver = new ProjectIdentityResolver()
     this.turnQueue = new TurnQueueManager(this.storage)
-    this.snapshots = new SnapshotManager(this.storage, deps.snapshotsDir)
+    this.snapshots = new SnapshotManager(this.storage, deps.snapshotsDir, this.leases)
 
     this.settings = new SettingsService({
       storage: this.storage,
@@ -166,11 +170,18 @@ export class MemoryEngine {
   findNearDuplicate(...args: Parameters<MemoryStore['findNearDuplicate']>) { return this.store.findNearDuplicate(...args) }
   getMemory(...args: Parameters<MemoryStore['getMemory']>) { return this.store.getMemory(...args) }
   listMemories(...args: Parameters<MemoryStore['listMemories']>) { return this.store.listMemories(...args) }
+  listMemoryRevisions(...args: Parameters<MemoryStore['listMemoryRevisions']>) { return this.store.listMemoryRevisions(...args) }
+  listRecentRevisions(...args: Parameters<MemoryStore['listRecentRevisions']>) { return this.store.listRecentRevisions(...args) }
+  listTombstones(...args: Parameters<MemoryStore['listTombstones']>) { return this.store.listTombstones(...args) }
+  getMemoryHistory(...args: Parameters<MemoryStore['getMemoryHistory']>) { return this.store.getMemoryHistory(...args) }
   getBaselineMemories(...args: Parameters<MemoryStore['getBaselineMemories']>) { return this.store.getBaselineMemories(...args) }
   updateMemory(...args: Parameters<MemoryStore['updateMemory']>) { return this.store.updateMemory(...args) }
   archiveMemory(...args: Parameters<MemoryStore['archiveMemory']>) { return this.store.archiveMemory(...args) }
   restoreMemory(...args: Parameters<MemoryStore['restoreMemory']>) { return this.store.restoreMemory(...args) }
   mergeMemories(...args: Parameters<MemoryStore['mergeMemories']>) { return this.store.mergeMemories(...args) }
+  revertMemory(...args: Parameters<MemoryStore['revertMemory']>) { return this.store.revertMemory(...args) }
+  unmergeMemory(...args: Parameters<MemoryStore['unmergeMemory']>) { return this.store.unmergeMemory(...args) }
+  resolveConflict(...args: Parameters<MemoryStore['resolveConflict']>) { return this.store.resolveConflict(...args) }
   updateMemoryMetadata(...args: Parameters<MemoryStore['updateMemoryMetadata']>) { return this.store.updateMemoryMetadata(...args) }
   recordEpisode(...args: Parameters<MemoryStore['recordEpisode']>) { return this.store.recordEpisode(...args) }
   listEpisodes(...args: Parameters<MemoryStore['listEpisodes']>) { return this.store.listEpisodes(...args) }

@@ -3,7 +3,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite'
-import type { ResolvedConfig } from '../config.js'
+import { DEDUP_THRESHOLDS, type ResolvedConfig } from '../config.js'
 import { cosineSimilarity, type EmbeddingService } from '../search/embedding.js'
 import { computeContentHash, computeNearDuplicateSimilarity } from '../search/tokenizer.js'
 import {
@@ -14,10 +14,14 @@ import {
   type MappingOrigin,
   type MemoryCategory,
   type MemoryRecord,
+  type MemoryRevisionOp,
+  type MemoryRevisionRecord,
   type MemoryScope,
   type MemorySourceKind,
   type MemoryStatus,
+  type MemoryTombstoneRecord,
   type MergeProjectResult,
+  type MutationActor,
   type ProjectRecord,
   type SessionEpisodeRecord,
   type SessionTelemetryState,
@@ -45,8 +49,33 @@ export interface UpdateMemoryMetadataPatch {
   readonly backingFiles?: readonly string[]
   readonly mappingOrigin?: MappingOrigin
   readonly verificationState?: VerificationState
-  readonly lastVerifiedAt?: number
+  readonly lastVerifiedAt?: number | null
   readonly importance?: number
+  readonly conflictWithId?: number | null
+  readonly conflictReason?: string | null
+}
+
+export interface MemorySnapshotFields {
+  readonly content: string
+  readonly category: MemoryCategory
+  readonly importance: number
+  readonly pinned: boolean
+  readonly status: MemoryStatus
+}
+
+export interface RecordMemoryRevisionInput {
+  readonly memoryId: number
+  readonly projectId: string
+  readonly op: MemoryRevisionOp
+  readonly prev?: MemorySnapshotFields | null
+  readonly next?: MemorySnapshotFields | null
+  readonly actor?: MutationActor
+  readonly defaultActorKind?: MemorySourceKind
+  readonly defaultActorHarness?: HarnessId
+  readonly defaultSessionId?: string | null
+  readonly sourceIds?: readonly number[]
+  readonly reason?: string | null
+  readonly createdAt: number
 }
 
 export interface SessionStatePatch {
@@ -137,6 +166,105 @@ function parseJsonArray<T>(raw: unknown, guard: (x: unknown) => x is T): T[] {
 const isStr = (x: unknown): x is string => typeof x === 'string'
 const isNum = (x: unknown): x is number => typeof x === 'number'
 const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v))
+const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+const optBool = (v: unknown): boolean | null => (v === null || v === undefined ? null : Number(v) === 1)
+
+function cleanOptText(v?: string | null): string | null {
+  if (typeof v !== 'string') return null
+  const trimmed = v.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+export function snapshotMemoryFields(memory: MemoryRecord): MemorySnapshotFields {
+  return {
+    content: memory.content,
+    category: memory.category,
+    importance: memory.importance,
+    pinned: memory.pinned,
+    status: memory.status,
+  }
+}
+
+export function recordMemoryRevisionInTx(
+  db: DatabaseSync,
+  input: RecordMemoryRevisionInput,
+): MemoryRevisionRecord {
+  const verRow = db
+    .prepare('SELECT COALESCE(MAX(version), 0) AS max_ver FROM memory_revisions WHERE memory_id = ?')
+    .get(input.memoryId) as { max_ver?: number } | undefined
+  const version = Number(verRow?.max_ver ?? 0) + 1
+  const prev = input.prev ?? null
+  const next = input.next ?? null
+  const actorKind: MemorySourceKind = input.actor?.actorKind ?? input.defaultActorKind ?? 'agent'
+  const actorHarness: HarnessId = input.actor?.actorHarness ?? input.defaultActorHarness ?? 'unknown'
+  const actorModel = cleanOptText(input.actor?.actorModel)
+  const sessionId = cleanOptText(input.actor?.sessionId ?? input.defaultSessionId)
+  const dreamRunId = typeof input.actor?.dreamRunId === 'number' && Number.isFinite(input.actor.dreamRunId)
+    ? Math.trunc(input.actor.dreamRunId)
+    : null
+  const sourceIds = input.sourceIds ? Array.from(input.sourceIds) : []
+  const reason = cleanOptText(input.actor?.reason) ?? cleanOptText(input.reason)
+
+  const res = db.prepare(
+    `INSERT INTO memory_revisions (
+       memory_id, project_id, version, op,
+       prev_content, next_content, prev_category, next_category,
+       prev_importance, next_importance, prev_pinned, next_pinned,
+       prev_status, next_status,
+       actor_kind, actor_harness, actor_model, session_id, dream_run_id,
+       source_ids_json, reason, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    input.memoryId,
+    input.projectId,
+    version,
+    input.op,
+    prev ? prev.content : null,
+    next ? next.content : null,
+    prev ? prev.category : null,
+    next ? next.category : null,
+    prev ? prev.importance : null,
+    next ? next.importance : null,
+    prev ? (prev.pinned ? 1 : 0) : null,
+    next ? (next.pinned ? 1 : 0) : null,
+    prev ? prev.status : null,
+    next ? next.status : null,
+    actorKind,
+    actorHarness,
+    actorModel,
+    sessionId,
+    dreamRunId,
+    JSON.stringify(sourceIds),
+    reason,
+    input.createdAt,
+  )
+
+  return {
+    id: Number(res.lastInsertRowid),
+    memoryId: input.memoryId,
+    projectId: input.projectId,
+    version,
+    op: input.op,
+    prevContent: prev ? prev.content : null,
+    nextContent: next ? next.content : null,
+    prevCategory: prev ? prev.category : null,
+    nextCategory: next ? next.category : null,
+    prevImportance: prev ? prev.importance : null,
+    nextImportance: next ? next.importance : null,
+    prevPinned: prev ? prev.pinned : null,
+    nextPinned: next ? next.pinned : null,
+    prevStatus: prev ? prev.status : null,
+    nextStatus: next ? next.status : null,
+    actorKind,
+    actorHarness,
+    actorModel,
+    sessionId,
+    dreamRunId,
+    sourceIds,
+    reason,
+    createdAt: input.createdAt,
+  }
+}
 
 export function mapProjectRow(r: SqlRow): ProjectRecord {
   return {
@@ -168,8 +296,50 @@ export function mapMemoryRow(r: SqlRow): MemoryRecord {
     retrievalCount: Number(r['retrieval_count'] ?? 0),
     pinned: Number(r['pinned'] ?? 0) === 1,
     supersededById: optNum(r['superseded_by_id']),
+    conflictWithId: optNum(r['conflict_with_id']),
+    conflictReason: optStr(r['conflict_reason']),
     createdAt: Number(r['created_at']),
     updatedAt: Number(r['updated_at']),
+  }
+}
+
+export function mapMemoryRevisionRow(r: SqlRow): MemoryRevisionRecord {
+  return {
+    id: Number(r['id']),
+    memoryId: Number(r['memory_id']),
+    projectId: String(r['project_id']),
+    version: Number(r['version']),
+    op: r['op'] as MemoryRevisionOp,
+    prevContent: optStr(r['prev_content']),
+    nextContent: optStr(r['next_content']),
+    prevCategory: optStr(r['prev_category']) as MemoryCategory | null,
+    nextCategory: optStr(r['next_category']) as MemoryCategory | null,
+    prevImportance: optNum(r['prev_importance']),
+    nextImportance: optNum(r['next_importance']),
+    prevPinned: optBool(r['prev_pinned']),
+    nextPinned: optBool(r['next_pinned']),
+    prevStatus: optStr(r['prev_status']) as MemoryStatus | null,
+    nextStatus: optStr(r['next_status']) as MemoryStatus | null,
+    actorKind: String(r['actor_kind'] || 'agent') as MemorySourceKind,
+    actorHarness: String(r['actor_harness'] || 'unknown') as HarnessId,
+    actorModel: optStr(r['actor_model']),
+    sessionId: optStr(r['session_id']),
+    dreamRunId: optNum(r['dream_run_id']),
+    sourceIds: parseJsonArray(r['source_ids_json'], isNum),
+    reason: optStr(r['reason']),
+    createdAt: Number(r['created_at']),
+  }
+}
+
+export function mapMemoryTombstoneRow(r: SqlRow): MemoryTombstoneRecord {
+  return {
+    id: Number(r['id']),
+    projectId: String(r['project_id']),
+    category: r['category'] as MemoryCategory,
+    contentHash: String(r['content_hash']),
+    contentPreview: String(r['content_preview'] ?? ''),
+    reason: optStr(r['reason']),
+    createdAt: Number(r['created_at']),
   }
 }
 
@@ -301,6 +471,13 @@ export function mergeProjectInTx(
 
   const sessionsMoved = Number(db.prepare('UPDATE session_memory_state SET project_id = ? WHERE project_id = ?').run(toId, fromId).changes)
   const turnsMoved = Number(db.prepare('UPDATE turn_queue SET project_id = ? WHERE project_id = ?').run(toId, fromId).changes)
+  db.prepare('UPDATE memory_revisions SET project_id = ? WHERE project_id = ?').run(toId, fromId)
+  db.prepare(
+    `INSERT OR IGNORE INTO memory_tombstones (project_id, category, content_hash, content_preview, reason, created_at)
+     SELECT ?, category, content_hash, content_preview, reason, created_at
+     FROM memory_tombstones WHERE project_id = ?`,
+  ).run(toId, fromId)
+  db.prepare('DELETE FROM memory_tombstones WHERE project_id = ?').run(fromId)
   db.prepare('UPDATE dream_runs SET project_id = ? WHERE project_id = ?').run(toId, fromId)
   db.prepare(
     `INSERT OR IGNORE INTO dream_task_schedule
@@ -333,10 +510,10 @@ export function mergeProjectInTx(
   }
 }
 
-export const DREAMER_LEXICAL_DEDUP_THRESHOLD = 0.58
-export const DREAMER_SEMANTIC_DEDUP_THRESHOLD = 0.85
+export const DREAMER_LEXICAL_DEDUP_THRESHOLD = DEDUP_THRESHOLDS.nearDuplicateLexical
+export const DREAMER_SEMANTIC_DEDUP_THRESHOLD = DEDUP_THRESHOLDS.nearDuplicateSemantic
 
-/** Unified exact -> lexical (>= 0.58) -> optional semantic cosine (>= 0.85) near-duplicate lookup. */
+/** Unified exact -> lexical (>= DEDUP_THRESHOLDS.nearDuplicateLexical) -> optional semantic cosine (>= DEDUP_THRESHOLDS.nearDuplicateSemantic) near-duplicate lookup. */
 export async function findNearDuplicateRecord(
   db: DatabaseSync,
   embeddings: EmbeddingService,

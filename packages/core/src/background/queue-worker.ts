@@ -20,7 +20,7 @@ import type {
   QueueProcessResult,
   TranscriptEntry,
 } from '../shared/types.js'
-import { DEFAULT_LEASE_HEARTBEAT_MS } from '../storage/leases.js'
+import { DEFAULT_LEASE_HEARTBEAT_MS, startLeaseHeartbeat } from '../storage/leases.js'
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_IDLE_DEBOUNCE_SECONDS,
@@ -57,6 +57,7 @@ export interface DrainOptions {
   readonly maxWaitSeconds?: number
   readonly batchSize?: number
   readonly maxBatches?: number
+  readonly maxTranscriptChars?: number
   readonly now?: number
 }
 
@@ -224,8 +225,7 @@ export class QueueWorker {
     const lease = this.engine.leases.acquire(QUEUE_WORKER_LEASE_KEY, QUEUE_WORKER_LEASE_TTL_MS)
     if (!lease) return empty('worker_busy')
 
-    const heartbeat = setInterval(() => lease.renew(QUEUE_WORKER_LEASE_TTL_MS), DEFAULT_LEASE_HEARTBEAT_MS)
-    heartbeat.unref?.()
+    const stopHeartbeat = startLeaseHeartbeat(lease, DEFAULT_LEASE_HEARTBEAT_MS, QUEUE_WORKER_LEASE_TTL_MS)
 
     const combinedSignal = signal
       ? AbortSignal.any([signal, this.engine.getLifecycleSignal()])
@@ -265,6 +265,7 @@ export class QueueWorker {
             sourceHarness: claim.sourceHarness,
             force: true,
             advanceWatermark: false,
+            ...(options.maxTranscriptChars !== undefined ? { maxTranscriptChars: options.maxTranscriptChars } : {}),
             signal: combinedSignal,
           })
         } catch (err: unknown) {
@@ -278,9 +279,24 @@ export class QueueWorker {
 
         if (outcome.status === 'extracted') {
           const summary = outcome.episode?.title ?? `Extracted ${outcome.factsPromoted} facts`
-          this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
-          batchesProcessed += 1
-          turnsProcessed += claim.items.length
+          const includedIds = outcome.includedTurnIds && outcome.includedTurnIds.length > 0
+            ? outcome.includedTurnIds
+            : null
+          if (includedIds && includedIds.length < claim.items.length) {
+            const partial = this.engine.turnQueue.acknowledgePartialBatch(
+              claim.batchId,
+              claim.leaseToken,
+              includedIds,
+              summary,
+              options.now,
+            )
+            batchesProcessed += 1
+            turnsProcessed += partial.acknowledged
+          } else {
+            this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
+            batchesProcessed += 1
+            turnsProcessed += claim.items.length
+          }
           factsPromoted += outcome.factsPromoted
           factsDeduplicated += outcome.factsDeduplicated
           continue
@@ -293,9 +309,24 @@ export class QueueWorker {
             break
           }
           const summary = `Skipped batch: ${reason}`
-          this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
-          batchesProcessed += 1
-          turnsProcessed += claim.items.length
+          const includedIds = outcome.includedTurnIds && outcome.includedTurnIds.length > 0
+            ? outcome.includedTurnIds
+            : null
+          if (includedIds && includedIds.length < claim.items.length) {
+            const partial = this.engine.turnQueue.acknowledgePartialBatch(
+              claim.batchId,
+              claim.leaseToken,
+              includedIds,
+              summary,
+              options.now,
+            )
+            batchesProcessed += 1
+            turnsProcessed += partial.acknowledged
+          } else {
+            this.engine.turnQueue.acknowledgeBatch(claim.batchId, claim.leaseToken, summary, options.now)
+            batchesProcessed += 1
+            turnsProcessed += claim.items.length
+          }
           continue
         }
 
@@ -332,7 +363,7 @@ export class QueueWorker {
         errors,
       }
     } finally {
-      clearInterval(heartbeat)
+      stopHeartbeat()
       lease.release()
     }
   }

@@ -142,3 +142,36 @@ export class LeaseManager {
     })
   }
 }
+
+/**
+ * Start a periodic `unref()`'d heartbeat timer renewing `lease` every `intervalMs`.
+ * Automatically halts if renewal fails (lease lost/released) or the database closes.
+ * Returns an idempotent stop callback to cancel the timer.
+ */
+export function startLeaseHeartbeat(
+  lease: LeaseHandle,
+  intervalMs: number = DEFAULT_LEASE_HEARTBEAT_MS,
+  ttlMs?: number,
+): () => void {
+  const safeInterval = Math.max(20, Math.round(intervalMs))
+  let stopped = false
+  const timer = setInterval(() => {
+    if (stopped) return
+    try {
+      const renewed = ttlMs !== undefined ? lease.renew(ttlMs) : lease.renew()
+      if (!renewed) {
+        stopped = true
+        clearInterval(timer)
+      }
+    } catch {
+      stopped = true
+      clearInterval(timer)
+    }
+  }, safeInterval)
+  timer.unref?.()
+  return () => {
+    if (stopped) return
+    stopped = true
+    clearInterval(timer)
+  }
+}

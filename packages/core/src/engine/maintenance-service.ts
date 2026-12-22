@@ -3,6 +3,7 @@
  * WAL snapshot orchestration, and Route-B Dreamer schedule/run helpers (`@magic-memory/core`).
  */
 
+import { countDirtyCurateMemories, countDueAuditMemories } from '../background/dreamer-tasks.js'
 import { INTERNAL_CONFIG, getDreamTaskIntervalMinutes } from '../config.js'
 import type { EmbeddingService } from '../search/embedding.js'
 import { tokenizeForSearch } from '../search/tokenizer.js'
@@ -20,7 +21,7 @@ import {
   type SnapshotRestoreResult,
 } from '../shared/types.js'
 import type { MemoryDatabase } from '../storage/database.js'
-import type { LeaseManager } from '../storage/leases.js'
+import { isPidDefinitelyDead, type LeaseManager } from '../storage/leases.js'
 import type { SnapshotManager } from '../storage/snapshots.js'
 import type { TurnQueueManager } from '../storage/turn-queue.js'
 import {
@@ -38,6 +39,11 @@ export interface MaintenanceServiceDeps {
   readonly snapshots: SnapshotManager
   readonly store: MemoryStore
   readonly settings: SettingsService
+}
+
+export interface RunDoctorOptions {
+  /** When `true` on a writable DB, rebuilds mismatched `memory_fts` and cleans stale leases. Defaults to `false` (strictly read-only check). */
+  readonly repair?: boolean
 }
 
 export class MaintenanceService {
@@ -150,17 +156,48 @@ export class MaintenanceService {
     return lines.join('\n')
   }
 
-  runDoctor(): DoctorCheckResult {
+  runDoctor(options: RunDoctorOptions = {}): DoctorCheckResult {
+    const repair = options.repair === true && !this.storage.readOnly
     const warnings: string[] = []
-    const { active, cleaned } = this.deps.leases.cleanupStaleLeases()
+    let active = 0
+    let cleaned = 0
+
+    if (repair) {
+      const leaseRes = this.deps.leases.cleanupStaleLeases()
+      active = leaseRes.active
+      cleaned = leaseRes.cleaned
+    } else {
+      const now = Date.now()
+      const leaseRows = this.storage.db
+        .prepare('SELECT lease_key, owner_pid, expires_at FROM leases')
+        .all() as { lease_key: string; owner_pid: number; expires_at: number }[]
+      let staleCount = 0
+      for (const row of leaseRows) {
+        if (row.expires_at <= now || isPidDefinitelyDead(row.owner_pid)) {
+          staleCount += 1
+        } else {
+          active += 1
+        }
+      }
+      if (staleCount > 0) {
+        warnings.push(`Found ${staleCount} stale lease(s) (read-only check; run doctor with repair=true to clean up).`)
+      }
+    }
+
     const activeMemCount = this.countQuery("SELECT COUNT(*) AS cnt FROM memories WHERE status = 'active'")
     const ftsCount = this.countQuery('SELECT COUNT(*) AS cnt FROM memory_fts')
 
     let ftsConsistent = activeMemCount === ftsCount
     if (!ftsConsistent) {
-      this.rebuildMemoryFts()
-      warnings.push(`Rebuilt memory_fts index (was ${ftsCount} rows, expected ${activeMemCount}).`)
-      ftsConsistent = true
+      if (repair) {
+        this.rebuildMemoryFts()
+        warnings.push(`Rebuilt memory_fts index (was ${ftsCount} rows, expected ${activeMemCount}).`)
+        ftsConsistent = true
+      } else {
+        warnings.push(
+          `memory_fts index mismatch (found ${ftsCount} rows, expected ${activeMemCount}); run doctor with repair=true to rebuild.`,
+        )
+      }
     }
 
     const cfg = this.deps.settings.getConfig()
@@ -216,7 +253,7 @@ export class MaintenanceService {
     })
   }
 
-  // --- Dreamer Schedule & Run Helpers (Route-B 2-Task: housekeep + curate) --
+  // --- Dreamer Schedule & Run Helpers (3-Task: housekeep + curate + audit) --
 
   getDreamTaskStatuses(projectId: string): DreamTaskScheduleState[] {
     const cfg = this.deps.settings.getConfig()
@@ -224,15 +261,17 @@ export class MaintenanceService {
       .prepare('SELECT * FROM dream_task_schedule WHERE project_id = ?')
       .all(projectId) as Record<string, unknown>[]
     const byTask = new Map(schedRows.map(r => [String(r['task_name']), r]))
-    const applicable: readonly DreamTaskName[] = projectId === GLOBAL_PROJECT_ID ? ['housekeep'] : DREAM_TASK_NAMES
 
-    return applicable.map(taskName => {
+    return DREAM_TASK_NAMES.map(taskName => {
       const row = byTask.get(taskName)
       const intervalMinutes = getDreamTaskIntervalMinutes(taskName)
+      const taskEnabled = taskName === 'audit'
+        ? cfg.dreamer.enabled && cfg.dreamer.auditEnabled && intervalMinutes > 0
+        : cfg.dreamer.enabled && intervalMinutes > 0
       return {
         projectId,
         taskName,
-        enabled: cfg.dreamer.enabled && intervalMinutes > 0,
+        enabled: taskEnabled,
         intervalMinutes,
         backlogCount: this.computeTaskBacklog(projectId, taskName),
         lastRunAt: row?.['last_run_at'] !== undefined && row['last_run_at'] !== null ? Number(row['last_run_at']) : null,
@@ -265,33 +304,24 @@ export class MaintenanceService {
       )
       const oldTurns = this.countQuery(
         `SELECT COUNT(*) AS cnt FROM turn_queue
-         WHERE (status = 'processed' AND processed_at IS NOT NULL AND processed_at < ?)
-            OR (status = 'failed' AND created_at < ?)`,
-        turnCutoff,
+         WHERE status = 'processed' AND processed_at IS NOT NULL AND processed_at < ?`,
         turnCutoff,
       )
       return ageableEpisodes + oldHighlights + oldTurns
     }
 
-    if (projectId === GLOBAL_PROJECT_ID) return 0
-    const row = this.storage.db
-      .prepare(
-        `SELECT COALESCE(MAX(cnt), 0) AS max_cat, COALESCE(SUM(cnt), 0) AS total
-         FROM (
-           SELECT COUNT(*) AS cnt FROM memories
-           WHERE project_id = ? AND scope = 'project' AND status = 'active'
-           GROUP BY category
-         )`,
-      )
-      .get(projectId) as { max_cat: number; total: number } | undefined
-    return Number(row?.max_cat ?? 0) >= INTERNAL_CONFIG.minCategoryCurateItems ? Number(row?.total ?? 0) : 0
+    if (taskName === 'audit') {
+      return countDueAuditMemories(this.storage.db, projectId, now)
+    }
+
+    return countDirtyCurateMemories(this.storage.db, projectId)
   }
 
   listRecentDreamRuns(projectId: string, limit = 20): DreamRunRecord[] {
     const rows = this.storage.db
       .prepare(
         `SELECT * FROM dream_runs
-         WHERE project_id IN (?, ?) AND task_name IN ('housekeep', 'curate')
+         WHERE project_id IN (?, ?) AND task_name IN ('housekeep', 'curate', 'audit')
          ORDER BY started_at DESC LIMIT ?`,
       )
       .all(projectId, GLOBAL_PROJECT_ID, Math.max(1, Math.min(100, limit))) as Record<string, unknown>[]

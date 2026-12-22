@@ -11,6 +11,7 @@ export * from './storage/project-identity.js'
 export * from './storage/turn-queue.js'
 export * from './storage/snapshots.js'
 export * from './search/tokenizer.js'
+export * from './search/vector-index.js'
 export * from './search/embedding.js'
 export * from './search/decision.js'
 export * from './search/unified-search.js'
@@ -29,3 +30,10 @@ export * from './engine/memory-engine.js'
 export * from './engine/rpc-dispatcher.js'
 export * from './tools/memory-tools.js'
 export * from './hooks/injection-coordinator.js'
+export * from './hooks/agy-transcript-parser.js'
+export {
+  isPluginInstallRoot,
+  resolveHookProjectDir,
+  type HookWorkspaceHint,
+} from './hooks/agy-project-context.js'
+export * from './hooks/agy-hook-handler.js'

@@ -7,6 +7,7 @@ import type {
   AuxiliaryRoute,
   AvailableModelInfo,
   DreamFailureClass,
+  ReasoningEffort,
   SharedLlmConfig,
 } from '../shared/types.js'
 
@@ -31,6 +32,8 @@ export interface AuxiliaryLlmContext {
   readonly [key: string]: unknown
 }
 
+export type AuxiliaryLlmPriority = 'high' | 'low'
+
 export interface AuxiliaryCompletionRequest {
   readonly route: AuxiliaryRoute | null
   readonly systemPrompt: string
@@ -38,6 +41,8 @@ export interface AuxiliaryCompletionRequest {
   readonly maxTokens: number
   readonly timeoutMs: number
   readonly purpose: string
+  readonly priority?: AuxiliaryLlmPriority
+  readonly reasoningEffort?: ReasoningEffort
   readonly sessionId?: string
   readonly signal?: AbortSignal
 }

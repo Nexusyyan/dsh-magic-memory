@@ -15,16 +15,122 @@ import {
   type RenderedBaselinePayload,
 } from '../prompt/builder.js'
 import { appendDecisionEventLog } from '../search/decision.js'
+import { redactSecrets } from '../search/tokenizer.js'
 import { applyEpisodeSessionThrottle, evaluateAutoSearchGate } from '../search/unified-search.js'
 import { GLOBAL_PROJECT_ID, type DecisionMode, type HarnessId, type UnifiedSearchHit } from '../shared/types.js'
 
 export const AUTO_SEARCH_EMBEDDING_TIMEOUT_MS = 4_000
 export const AUTO_SEARCH_DECISION_TIMEOUT_MS = 3_000
-export const AUTO_SEARCH_DECISION_MAX_CANDIDATES = 10
+export const AUTO_SEARCH_DEFAULT_MAX_LATENCY_MS = 1_500
+export const AUTO_SEARCH_DECISION_MAX_CANDIDATES = 6
+export const AUTO_SEARCH_DECISION_NOISE_FLOOR = 0.18
 export const AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB = 0.6
 export const AUTO_SEARCH_SAME_SESSION_PENALTY = 0.07
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP = 0.04
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP = 0.64
+
+export type ProviderCircuitKind = 'embedding' | 'decision'
+
+export const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3
+export const DEFAULT_CIRCUIT_COOLDOWN_MS = 60_000
+
+export interface ProviderCircuitBreakerOptions {
+  readonly failureThreshold?: number
+  readonly cooldownMs?: number
+  readonly now?: () => number
+}
+
+export interface ProviderCircuitState {
+  readonly consecutiveFailures: number
+  readonly openUntil: number
+  readonly isOpen: boolean
+}
+
+/**
+ * Lightweight per-provider hot-path circuit breaker (`embedding` / `decision`).
+ * Opens for `cooldownMs` (default 60s) after `failureThreshold` (default 3) consecutive
+ * failures/timeouts so hot-path recall degrades immediately to pure lexical search.
+ */
+export class ProviderCircuitBreaker {
+  readonly failureThreshold: number
+  readonly cooldownMs: number
+  private readonly now: () => number
+  private readonly state = new Map<ProviderCircuitKind, { consecutiveFailures: number; openUntil: number }>()
+
+  constructor(options: ProviderCircuitBreakerOptions = {}) {
+    this.failureThreshold = Math.max(1, Math.round(options.failureThreshold ?? DEFAULT_CIRCUIT_FAILURE_THRESHOLD))
+    this.cooldownMs = Math.max(100, Math.round(options.cooldownMs ?? DEFAULT_CIRCUIT_COOLDOWN_MS))
+    this.now = options.now ?? (() => Date.now())
+  }
+
+  private getSlot(kind: ProviderCircuitKind): { consecutiveFailures: number; openUntil: number } {
+    let slot = this.state.get(kind)
+    if (!slot) {
+      slot = { consecutiveFailures: 0, openUntil: 0 }
+      this.state.set(kind, slot)
+    }
+    return slot
+  }
+
+  isOpen(kind: ProviderCircuitKind): boolean {
+    const slot = this.getSlot(kind)
+    const now = this.now()
+    if (slot.openUntil > now) return true
+    if (slot.openUntil > 0 && slot.openUntil <= now) {
+      // Half-open transition: allow one probe; a single failure immediately re-opens.
+      slot.openUntil = 0
+      slot.consecutiveFailures = Math.max(0, this.failureThreshold - 1)
+    }
+    return false
+  }
+
+  recordSuccess(kind: ProviderCircuitKind): void {
+    const slot = this.getSlot(kind)
+    slot.consecutiveFailures = 0
+    slot.openUntil = 0
+  }
+
+  recordFailure(kind: ProviderCircuitKind): boolean {
+    const slot = this.getSlot(kind)
+    slot.consecutiveFailures += 1
+    if (slot.consecutiveFailures >= this.failureThreshold) {
+      slot.openUntil = this.now() + this.cooldownMs
+      return true
+    }
+    return false
+  }
+
+  getState(kind: ProviderCircuitKind): ProviderCircuitState {
+    const slot = this.getSlot(kind)
+    const isOpen = slot.openUntil > this.now()
+    return {
+      consecutiveFailures: slot.consecutiveFailures,
+      openUntil: slot.openUntil,
+      isOpen,
+    }
+  }
+
+  reset(kind?: ProviderCircuitKind): void {
+    if (kind) {
+      this.state.delete(kind)
+      return
+    }
+    this.state.clear()
+  }
+}
+
+const circuitBreakerByEngine = new WeakMap<MemoryEngine, ProviderCircuitBreaker>()
+
+/** Return the process-local `ProviderCircuitBreaker` bound to `engine` (reset on config changes). */
+export function getProviderCircuitBreaker(engine: MemoryEngine): ProviderCircuitBreaker {
+  let breaker = circuitBreakerByEngine.get(engine)
+  if (!breaker) {
+    breaker = new ProviderCircuitBreaker()
+    circuitBreakerByEngine.set(engine, breaker)
+    engine.onConfigChange(() => breaker!.reset())
+  }
+  return breaker
+}
 
 export interface ContainerDirCandidate {
   readonly projectId: string
@@ -64,23 +170,61 @@ export interface BaselineCommitResult {
   readonly baselineInjectedAt: number
 }
 
+interface CachedBaselineRender {
+  stamp: string
+  readonly rendered: RenderedBaselinePayload | null
+  readonly maxMemoryId: number
+}
+
+const renderedBaselineCacheByEngine = new WeakMap<MemoryEngine, Map<string, CachedBaselineRender>>()
+
 /** Render deterministic baseline and commit `session_memory_state` (resetting `hintedKeys = []`). */
 export function buildAndCommitBaseline(engine: MemoryEngine, params: BaselineCommitParams): BaselineCommitResult {
   const cfg = engine.getConfig()
   const globalOnly = params.isGlobalOnly === true || params.projectId === GLOBAL_PROJECT_ID
   const containerDir = params.isContainerDir === true && !globalOnly
   const skipProject = globalOnly || containerDir
-  const baseline = engine.getBaselineMemories(params.projectId)
 
-  const rendered = renderBaselinePayload({
-    displayName: params.displayName,
-    userProfile: baseline.userProfile,
-    projectMemories: skipProject ? [] : baseline.projectMemories,
-    userProfileBudgetTokens: cfg.userProfileBudgetTokens,
-    baselineBudgetTokens: cfg.baselineBudgetTokens,
-    globalOnly,
-    containerDir,
-  })
+  const cacheKey = [
+    params.projectId,
+    params.displayName,
+    cfg.userProfileBudgetTokens,
+    cfg.baselineBudgetTokens,
+    globalOnly ? '1' : '0',
+    containerDir ? '1' : '0',
+  ].join('\0')
+  let engineCache = renderedBaselineCacheByEngine.get(engine)
+  if (!engineCache) {
+    engineCache = new Map()
+    renderedBaselineCacheByEngine.set(engine, engineCache)
+  }
+
+  const stamp = engine.storage.getDataRevisionStamp()
+  const cached = engineCache.get(cacheKey)
+  let rendered: RenderedBaselinePayload | null
+  let maxMemoryId: number
+
+  if (cached && cached.stamp === stamp) {
+    rendered = cached.rendered
+    maxMemoryId = cached.maxMemoryId
+  } else {
+    const baseline = engine.getBaselineMemories(params.projectId)
+    rendered = renderBaselinePayload({
+      displayName: params.displayName,
+      userProfile: baseline.userProfile,
+      projectMemories: skipProject ? [] : baseline.projectMemories,
+      userProfileBudgetTokens: cfg.userProfileBudgetTokens,
+      baselineBudgetTokens: cfg.baselineBudgetTokens,
+      globalOnly,
+      containerDir,
+    })
+    maxMemoryId = baseline.maxMemoryId
+    if (!engineCache.has(cacheKey) && engineCache.size >= 32) {
+      const oldest = engineCache.keys().next().value
+      if (oldest !== undefined) engineCache.delete(oldest)
+    }
+    engineCache.set(cacheKey, { stamp, rendered, maxMemoryId })
+  }
 
   const baselineInjectedAt = params.now ?? Date.now()
   const includedIds = rendered ? rendered.includedIds : []
@@ -89,7 +233,7 @@ export function buildAndCommitBaseline(engine: MemoryEngine, params: BaselineCom
     engine.updateSessionState(params.sessionId, params.projectId, params.isSubagent === true, {
       sourceHarness: params.sourceHarness,
       baselineInjectedAt,
-      baselineMaxMemoryId: baseline.maxMemoryId,
+      baselineMaxMemoryId: maxMemoryId,
       injectedMemoryIds: includedIds,
       hintedKeys: [],
       ...(params.lastCompactionSeq !== undefined ? { lastCompactionSeq: params.lastCompactionSeq } : {}),
@@ -100,7 +244,7 @@ export function buildAndCommitBaseline(engine: MemoryEngine, params: BaselineCom
     })
   }
 
-  return { rendered, includedIds, maxMemoryId: baseline.maxMemoryId, baselineInjectedAt }
+  return { rendered, includedIds, maxMemoryId, baselineInjectedAt }
 }
 
 export interface AutoSearchRecallParams {
@@ -113,10 +257,14 @@ export interface AutoSearchRecallParams {
   readonly isGlobalOnly?: boolean
   readonly maxEmbeddingTimeoutMs?: number
   readonly maxDecisionTimeoutMs?: number
+  /** Total hot-path remote latency budget in ms (default 1500ms); aborts remote waits and degrades to lexical hits when exhausted. */
+  readonly maxLatencyMs?: number
+  readonly circuitBreaker?: ProviderCircuitBreaker
   readonly decisionLogPath?: string
   readonly shadowLogPath?: string
   readonly signal?: AbortSignal
   readonly commitState?: boolean
+  readonly enableDecisionCache?: boolean
 }
 
 export interface AutoSearchRecallResult {
@@ -140,7 +288,7 @@ export async function runAutoSearchRecall(
   const cfg = engine.getConfig()
   if (!cfg.enabled || !cfg.autoSearch.enabled) return null
 
-  const query = sanitizeAutoSearchPrompt(params.rawPrompt)
+  const query = redactSecrets(sanitizeAutoSearchPrompt(redactSecrets(params.rawPrompt)))
   if (effectiveAutoSearchPromptLength(query) < cfg.autoSearch.minPromptChars) return null
 
   const state = engine.getSessionState(params.sessionId)
@@ -150,174 +298,260 @@ export async function runAutoSearchRecall(
     state && state.reanchorCount > 0 && state.baselineInjectedAt !== null ? state.baselineInjectedAt : undefined
 
   const maxEmbedTimeoutMs = params.maxEmbeddingTimeoutMs ?? AUTO_SEARCH_EMBEDDING_TIMEOUT_MS
-  const searchConfig: ResolvedConfig = cfg.embedding.provider !== 'off'
-    ? { ...cfg, embedding: { ...cfg.embedding, timeoutMs: Math.min(cfg.embedding.timeoutMs, maxEmbedTimeoutMs) } }
-    : cfg
+  const totalBudgetMs = params.maxLatencyMs ?? AUTO_SEARCH_DEFAULT_MAX_LATENCY_MS
+  const hasLatencyBudget = Number.isFinite(totalBudgetMs) && totalBudgetMs > 0
+  const startedAt = Date.now()
+  const remainingBudgetMs = (): number =>
+    hasLatencyBudget ? Math.max(0, totalBudgetMs - (Date.now() - startedAt)) : Number.POSITIVE_INFINITY
 
-  const useCrossProject = params.isGlobalOnly === true || params.isContainerDir === true
-  const decisionEnabled =
-    cfg.decision.mode !== 'off'
-    && cfg.decision.autoSearchGate
-    && engine.decisions.isConfigured(cfg)
-  const searchLimit = decisionEnabled
-    ? Math.min(12, Math.max(8, cfg.autoSearch.maxHints * 3))
-    : cfg.autoSearch.maxHints
+  const budgetController = hasLatencyBudget ? new AbortController() : null
+  const budgetTimer = budgetController
+    ? setTimeout(
+        () => budgetController.abort(new Error(`Auto-Search hot-path latency budget (${totalBudgetMs}ms) exhausted`)),
+        Math.max(10, Math.round(totalBudgetMs)),
+      )
+    : null
+  budgetTimer?.unref?.()
+  const effectiveSignal = budgetController
+    ? (params.signal ? AbortSignal.any([params.signal, budgetController.signal]) : budgetController.signal)
+    : params.signal
 
-  const searchRes = await engine.searchEngine.search(
-    {
-      query,
-      projectId: params.projectId,
-      allProjects: useCrossProject,
-      sessionId: params.sessionId,
-      sources: ['memory', 'episode'],
-      limit: searchLimit,
-      includeVisible: false,
-      excludeKeys: existingHintedKeys,
-      maxEpisodesPerSession: 1,
-      sameSessionBeforeVisiblePenalty: AUTO_SEARCH_SAME_SESSION_PENALTY,
-      ...(sessionVisibleSinceMs !== undefined ? { sessionVisibleSinceMs } : {}),
-      recordRetrieval: false,
-    },
-    searchConfig,
-    injectedIds,
-    params.signal,
-  )
+  const breaker = params.circuitBreaker ?? getProviderCircuitBreaker(engine)
 
-  const effectiveThreshold = useCrossProject
-    ? Math.min(AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP, cfg.autoSearch.scoreThreshold + AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP)
-    : cfg.autoSearch.scoreThreshold
+  try {
+    const embeddingConfigured = cfg.embedding.provider !== 'off' && engine.embeddings.isConfigured(cfg.embedding)
+    const embeddingCircuitOpen = embeddingConfigured && breaker.isOpen('embedding')
+    const remForEmbed = remainingBudgetMs()
+    const attemptEmbedding = embeddingConfigured && !embeddingCircuitOpen && remForEmbed > 0 && !effectiveSignal?.aborted
 
-  const baselineGate = evaluateAutoSearchGate(searchRes.hits, {
-    scoreThreshold: effectiveThreshold,
-    maxHints: cfg.autoSearch.maxHints,
-    maxEpisodesPerSession: 1,
-  })
-
-  let selectedHits: readonly UnifiedSearchHit[] = baselineGate.qualifiedHits
-  let renderThreshold = effectiveThreshold
-  let decisionApplied = false
-
-  if (decisionEnabled && searchRes.hits.length > 0) {
-    // Forward pure Top-K above-noise candidates directly into native 3-way choice (zero pre-floor magic numbers)
-    const candidates = applyEpisodeSessionThrottle(searchRes.hits, 1)
-      .slice(0, AUTO_SEARCH_DECISION_MAX_CANDIDATES)
-    const eventLogPath = params.decisionLogPath ?? params.shadowLogPath
-
-    if (candidates.length > 0) {
-      const projectRecord = params.projectId !== GLOBAL_PROJECT_ID ? engine.getProject(params.projectId) : null
-      const projectLabel = useCrossProject
-        ? (params.isGlobalOnly ? 'global-only (all projects)' : 'container workspace (all projects)')
-        : (projectRecord?.displayName || params.projectId)
-      const maxDecisionTimeoutMs = params.maxDecisionTimeoutMs ?? AUTO_SEARCH_DECISION_TIMEOUT_MS
-      const decRes = await engine.decisions.evaluateAutoSearchCandidates({
-        query,
-        projectLabel,
-        candidates,
-        crossProject: useCrossProject,
-        config: cfg,
-        timeoutMs: Math.min(cfg.decision.timeoutMs, maxDecisionTimeoutMs),
-        signal: params.signal,
-      })
-
-      if (decRes.ok) {
-        const decisionThreshold = useCrossProject
-          ? Math.max(cfg.decision.autoSearchThreshold, AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB)
-          : cfg.decision.autoSearchThreshold
-        const scored: UnifiedSearchHit[] = candidates
-          .filter(hit => {
-            const d = decRes.decisionsByKey.get(`${hit.source}:${hit.id}`)
-            return d !== undefined && d.choice === 'inject' && d.injectProb >= decisionThreshold
-          })
-          .map(hit => {
-            const prob = decRes.scoresByKey.get(`${hit.source}:${hit.id}`) ?? 0
-            return { ...hit, decisionScore: prob }
-          })
-          .sort((a, b) => (b.decisionScore ?? 0) - (a.decisionScore ?? 0) || b.score - a.score)
-        const decisionSelected = applyEpisodeSessionThrottle(scored, 1).slice(0, cfg.autoSearch.maxHints)
-
-        const baselineKeys = baselineGate.qualifiedHits.map(h => `${h.source}:${h.id}`)
-        const decisionKeys = decisionSelected.map(h => `${h.source}:${h.id}`)
-        const baselineSet = new Set(baselineKeys)
-        const decisionSet = new Set(decisionKeys)
-
-        appendDecisionEventLog(
-          {
-            stage: 'auto-search',
-            mode: cfg.decision.mode,
-            ok: true,
-            fallbackUsed: false,
-            crossProject: useCrossProject,
-            projectId: params.projectId,
-            sessionId: params.sessionId,
-            queryPreview: query.slice(0, 120),
-            model: decRes.model,
-            latencyMs: decRes.latencyMs,
-            inputTokens: decRes.totalInputTokens,
-            retrievalThreshold: effectiveThreshold,
-            decisionThreshold,
-            baselineKeys,
-            decisionKeys,
-            suppressedKeys: baselineKeys.filter(k => !decisionSet.has(k)),
-            promotedKeys: decisionKeys.filter(k => !baselineSet.has(k)),
-            candidates: candidates.map(h => {
-              const key = `${h.source}:${h.id}`
-              const d = decRes.decisionsByKey.get(key)
-              return {
-                key,
-                score: Number(h.score.toFixed(3)),
-                choice: d?.choice ?? 'unrelated',
-                decisionScore: Number((d?.injectProb ?? 0).toFixed(3)),
-              }
-            }),
+    const searchConfig: ResolvedConfig = attemptEmbedding
+      ? {
+          ...cfg,
+          embedding: {
+            ...cfg.embedding,
+            timeoutMs: Math.max(10, Math.min(cfg.embedding.timeoutMs, maxEmbedTimeoutMs, remForEmbed)),
           },
-          { logPath: eventLogPath },
-        )
-
-        if (cfg.decision.mode === 'active') {
-          selectedHits = decisionSelected
-          renderThreshold = decisionThreshold
-          decisionApplied = true
         }
-      } else {
-        appendDecisionEventLog(
-          {
-            stage: 'auto-search',
-            mode: cfg.decision.mode,
-            ok: false,
-            fallbackUsed: true,
-            crossProject: useCrossProject,
-            projectId: params.projectId,
-            sessionId: params.sessionId,
-            queryPreview: query.slice(0, 120),
-            latencyMs: decRes.latencyMs,
-            inputTokens: 0,
-            error: decRes.error,
-          },
-          { logPath: eventLogPath },
-        )
+      : { ...cfg, embedding: { ...cfg.embedding, provider: 'off' } }
+
+    const useCrossProject = params.isGlobalOnly === true || params.isContainerDir === true
+    const decisionEnabled =
+      cfg.decision.mode !== 'off'
+      && cfg.decision.autoSearchGate
+      && engine.decisions.isConfigured(cfg)
+    const searchLimit = decisionEnabled
+      ? Math.min(12, Math.max(8, cfg.autoSearch.maxHints * 3))
+      : cfg.autoSearch.maxHints
+
+    const searchRes = await engine.searchEngine.search(
+      {
+        query,
+        projectId: params.projectId,
+        allProjects: useCrossProject,
+        sessionId: params.sessionId,
+        sources: ['memory', 'episode'],
+        limit: searchLimit,
+        includeVisible: false,
+        excludeKeys: existingHintedKeys,
+        maxEpisodesPerSession: 1,
+        sameSessionBeforeVisiblePenalty: AUTO_SEARCH_SAME_SESSION_PENALTY,
+        ...(sessionVisibleSinceMs !== undefined ? { sessionVisibleSinceMs } : {}),
+        recordRetrieval: false,
+      },
+      searchConfig,
+      injectedIds,
+      effectiveSignal,
+    )
+
+    if (attemptEmbedding) {
+      if (searchRes.usedVectorSearch) {
+        breaker.recordSuccess('embedding')
+      } else if (!params.signal?.aborted) {
+        breaker.recordFailure('embedding')
       }
     }
-  }
 
-  if (selectedHits.length === 0) return null
+    const effectiveThreshold = useCrossProject
+      ? Math.min(AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP, cfg.autoSearch.scoreThreshold + AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP)
+      : cfg.autoSearch.scoreThreshold
 
-  const hint = renderAutoSearchHint(selectedHits, renderThreshold)
-  if (!hint) return null
+    // Never silently push confirmed-conflict memories into automatic prompt recall hints.
+    const recallCandidates = searchRes.hits.filter(
+      hit => !(hit.source === 'memory' && hit.verificationState === 'conflict'),
+    )
 
-  const hintedKeys = Array.from(new Set([...existingHintedKeys, ...hint.qualifiedHits.map(h => `${h.source}:${h.id}`)]))
-  if (params.commitState !== false) {
-    engine.updateSessionState(params.sessionId, params.projectId, params.isSubagent === true, {
-      sourceHarness: params.sourceHarness,
-      hintedKeys,
-      incAutoSearchHits: hint.hitCount,
+    const baselineGate = evaluateAutoSearchGate(recallCandidates, {
+      scoreThreshold: effectiveThreshold,
+      maxHints: cfg.autoSearch.maxHints,
+      maxEpisodesPerSession: 1,
     })
-  }
-  return {
-    hint,
-    hintedKeys,
-    effectiveThreshold: renderThreshold,
-    usedVectorSearch: searchRes.usedVectorSearch,
-    decisionMode: cfg.decision.mode,
-    decisionApplied,
+
+    let selectedHits: readonly UnifiedSearchHit[] = baselineGate.qualifiedHits
+    let renderThreshold = effectiveThreshold
+    let decisionApplied = false
+
+    const decisionCircuitOpen = decisionEnabled && breaker.isOpen('decision')
+    const remForDecision = remainingBudgetMs()
+
+    if (
+      decisionEnabled
+      && !decisionCircuitOpen
+      && !effectiveSignal?.aborted
+      && remForDecision >= 25
+      && recallCandidates.length > 0
+    ) {
+      // Forward bounded Top-K candidates into native 3-way choice, pruning pure tail noise
+      const throttled = applyEpisodeSessionThrottle(recallCandidates, 1)
+      const topScore = throttled[0]?.score ?? 0
+      // Smart early-exit: when vector + lexical search both ran and even the best hit is below the
+      // noise floor with zero baseline matches, skip the ~1s remote Decision API call cleanly.
+      const skipPureNoise =
+        searchRes.usedVectorSearch
+        && baselineGate.qualifiedHits.length === 0
+        && topScore < AUTO_SEARCH_DECISION_NOISE_FLOOR
+
+      const pruned = skipPureNoise
+        ? []
+        : throttled
+            .filter((hit, idx) => idx < 2 || hit.score >= AUTO_SEARCH_DECISION_NOISE_FLOOR)
+            .slice(0, AUTO_SEARCH_DECISION_MAX_CANDIDATES)
+      const candidates = pruned
+      const eventLogPath = params.decisionLogPath ?? params.shadowLogPath
+
+      if (candidates.length > 0) {
+        const projectRecord = params.projectId !== GLOBAL_PROJECT_ID ? engine.getProject(params.projectId) : null
+        const projectLabel = useCrossProject
+          ? (params.isGlobalOnly ? 'global-only (all projects)' : 'container workspace (all projects)')
+          : (projectRecord?.displayName || params.projectId)
+        const maxDecisionTimeoutMs = params.maxDecisionTimeoutMs ?? AUTO_SEARCH_DECISION_TIMEOUT_MS
+        const decisionCacheKey = params.enableDecisionCache === true
+          ? [
+              engine.storage.getDataRevisionStamp(),
+              cfg.decision.mode,
+              cfg.decision.model,
+              useCrossProject ? '1' : '0',
+              params.projectId,
+              query.toLowerCase(),
+              candidates.map(c => `${c.source}:${c.id}:${c.updatedAt}`).join(','),
+            ].join('\0')
+          : undefined
+        const decRes = await engine.decisions.evaluateAutoSearchCandidates({
+          query,
+          projectLabel,
+          candidates,
+          crossProject: useCrossProject,
+          config: cfg,
+          timeoutMs: Math.max(20, Math.min(cfg.decision.timeoutMs, maxDecisionTimeoutMs, remForDecision)),
+          signal: effectiveSignal,
+          cacheKey: decisionCacheKey,
+        })
+
+        if (decRes.ok) {
+          breaker.recordSuccess('decision')
+          const decisionThreshold = useCrossProject
+            ? Math.max(cfg.decision.autoSearchThreshold, AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB)
+            : cfg.decision.autoSearchThreshold
+          const scored: UnifiedSearchHit[] = candidates
+            .filter(hit => {
+              const d = decRes.decisionsByKey.get(`${hit.source}:${hit.id}`)
+              return d !== undefined && d.choice === 'inject' && d.injectProb >= decisionThreshold
+            })
+            .map(hit => {
+              const prob = decRes.scoresByKey.get(`${hit.source}:${hit.id}`) ?? 0
+              return { ...hit, decisionScore: prob }
+            })
+            .sort((a, b) => (b.decisionScore ?? 0) - (a.decisionScore ?? 0) || b.score - a.score)
+          const decisionSelected = applyEpisodeSessionThrottle(scored, 1).slice(0, cfg.autoSearch.maxHints)
+
+          const baselineKeys = baselineGate.qualifiedHits.map(h => `${h.source}:${h.id}`)
+          const decisionKeys = decisionSelected.map(h => `${h.source}:${h.id}`)
+          const baselineSet = new Set(baselineKeys)
+          const decisionSet = new Set(decisionKeys)
+
+          appendDecisionEventLog(
+            {
+              stage: 'auto-search',
+              mode: cfg.decision.mode,
+              ok: true,
+              fallbackUsed: false,
+              crossProject: useCrossProject,
+              projectId: params.projectId,
+              sessionId: params.sessionId,
+              queryLength: query.length,
+              model: decRes.model,
+              latencyMs: decRes.latencyMs,
+              inputTokens: decRes.totalInputTokens,
+              retrievalThreshold: effectiveThreshold,
+              decisionThreshold,
+              baselineKeys,
+              decisionKeys,
+              suppressedKeys: baselineKeys.filter(k => !decisionSet.has(k)),
+              promotedKeys: decisionKeys.filter(k => !baselineSet.has(k)),
+              candidates: candidates.map(h => {
+                const key = `${h.source}:${h.id}`
+                const d = decRes.decisionsByKey.get(key)
+                return {
+                  key,
+                  score: Number(h.score.toFixed(3)),
+                  choice: d?.choice ?? 'unrelated',
+                  decisionScore: Number((d?.injectProb ?? 0).toFixed(3)),
+                }
+              }),
+            },
+            { logPath: eventLogPath },
+          )
+
+          if (cfg.decision.mode === 'active') {
+            selectedHits = decisionSelected
+            renderThreshold = decisionThreshold
+            decisionApplied = true
+          }
+        } else {
+          if (!params.signal?.aborted) {
+            breaker.recordFailure('decision')
+          }
+          appendDecisionEventLog(
+            {
+              stage: 'auto-search',
+              mode: cfg.decision.mode,
+              ok: false,
+              fallbackUsed: true,
+              crossProject: useCrossProject,
+              projectId: params.projectId,
+              sessionId: params.sessionId,
+              queryLength: query.length,
+              latencyMs: decRes.latencyMs,
+              inputTokens: 0,
+              error: redactSecrets(decRes.error),
+            },
+            { logPath: eventLogPath },
+          )
+        }
+      }
+    }
+
+    if (selectedHits.length === 0) return null
+
+    const hint = renderAutoSearchHint(selectedHits, renderThreshold)
+    if (!hint) return null
+
+    const hintedKeys = Array.from(new Set([...existingHintedKeys, ...hint.qualifiedHits.map(h => `${h.source}:${h.id}`)]))
+    if (params.commitState !== false) {
+      engine.updateSessionState(params.sessionId, params.projectId, params.isSubagent === true, {
+        sourceHarness: params.sourceHarness,
+        hintedKeys,
+        incAutoSearchHits: hint.hitCount,
+      })
+    }
+    return {
+      hint,
+      hintedKeys,
+      effectiveThreshold: renderThreshold,
+      usedVectorSearch: searchRes.usedVectorSearch,
+      decisionMode: cfg.decision.mode,
+      decisionApplied,
+    }
+  } finally {
+    if (budgetTimer) clearTimeout(budgetTimer)
   }
 }

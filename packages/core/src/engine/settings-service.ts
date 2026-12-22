@@ -15,6 +15,7 @@ import {
   DEFAULT_LLM,
   isDecisionMode,
   isEmbeddingProviderMode,
+  isReasoningEffort,
   isSubagentMemoryMode,
   normalizeSharedLlmConfig,
   readConfigSnapshot,
@@ -24,7 +25,7 @@ import {
   type ResolvedConfig,
 } from '../config.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
-import { AGY_ACP_PROVIDER_ID, AgyAcpLlmAdapter, fetchAgyAcpModels } from '../llm/agy-acp-adapter.js'
+import { AGY_ACP_PROVIDER_ID, AgyAcpLlmAdapter, fetchAgyAcpModels, resolveAuditLlmRoute } from '../llm/agy-acp-adapter.js'
 import { HttpOpenAiLlmAdapter, fetchHttpModels, resolveLlmApiKey } from '../llm/http-adapter.js'
 import { resolveDecisionConnection, type DecisionClient } from '../search/decision.js'
 import {
@@ -50,6 +51,126 @@ import type { MemoryDatabase } from '../storage/database.js'
 
 const RUNTIME_SETTINGS_KEY = 'runtime_override'
 const SETTINGS_REFRESH_TTL_MS = 2_000
+const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/
+
+/** Exact allowlist of approved AI/embedding provider API key environment variable names. */
+export const ALLOWED_API_KEY_ENV_NAMES: ReadonlySet<string> = new Set<string>([
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'GROQ_API_KEY',
+  'XAI_API_KEY',
+  'MISTRAL_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'COHERE_API_KEY',
+  'TOGETHER_API_KEY',
+  'FIREWORKS_API_KEY',
+  'PERPLEXITY_API_KEY',
+  'SILICONFLOW_API_KEY',
+  'DASHSCOPE_API_KEY',
+  'ZHIPU_API_KEY',
+  'MOONSHOT_API_KEY',
+  'VOLCENGINE_API_KEY',
+  'ARK_API_KEY',
+  'CEREBRAS_API_KEY',
+  'NVIDIA_API_KEY',
+  'VOYAGE_API_KEY',
+  'JINA_API_KEY',
+  'OLLAMA_API_KEY',
+  'HUGGINGFACE_API_KEY',
+  'HF_API_KEY',
+  'BAILIAN_API_KEY',
+  'MINIMAX_API_KEY',
+  'STEPFUN_API_KEY',
+  'YI_API_KEY',
+  'QWEN_API_KEY',
+])
+
+const DISALLOWED_MAGIC_MEMORY_ENV_NAMES: ReadonlySet<string> = new Set<string>([
+  'MAGIC_MEMORY_HOME',
+  'MAGIC_MEMORY_DB',
+  'MAGIC_MEMORY_APP_HTML',
+  'MAGIC_MEMORY_INTERNAL',
+  'MAGIC_MEMORY_HEADLESS_DAEMON',
+  'MAGIC_MEMORY_MCP_ALLOW_ADMIN_RPC',
+])
+
+const SAFE_API_KEY_ENV_SUFFIXES = [
+  '_LLM_API_KEY',
+  '_EMBEDDING_API_KEY',
+  '_DECISION_API_KEY',
+  '_OPENAI_API_KEY',
+  '_GEMINI_API_KEY',
+] as const
+
+export class SettingsSecurityError extends Error {
+  readonly code = 'magic-memory/forbidden'
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'SettingsSecurityError'
+  }
+}
+
+/**
+ * Validate whether an environment variable name is permitted for `apiKeyEnv`.
+ * Allows empty string (disabled), known AI provider key names, `MAGIC_MEMORY_*`
+ * custom key variables (excluding runtime path/flag vars), and explicit AI key suffixes.
+ */
+export function isAllowedApiKeyEnvName(name: string): boolean {
+  const trimmed = name.trim()
+  if (trimmed.length === 0) return true
+  if (!ENV_VAR_NAME_RE.test(trimmed)) return false
+  if (ALLOWED_API_KEY_ENV_NAMES.has(trimmed)) return true
+  if (trimmed.startsWith('MAGIC_MEMORY_') && trimmed.length > 'MAGIC_MEMORY_'.length) {
+    return !DISALLOWED_MAGIC_MEMORY_ENV_NAMES.has(trimmed)
+  }
+  return SAFE_API_KEY_ENV_SUFFIXES.some(suffix => trimmed.endsWith(suffix) && trimmed.length > suffix.length)
+}
+
+function assertAllowedApiKeyEnvName(rawName: unknown, section: string): string {
+  if (typeof rawName !== 'string') {
+    throw new SettingsSecurityError(`Invalid ${section} apiKeyEnv: expected a string.`)
+  }
+  const trimmed = rawName.trim()
+  if (!isAllowedApiKeyEnvName(trimmed)) {
+    throw new SettingsSecurityError(
+      `Disallowed ${section} apiKeyEnv "${trimmed}". Only approved AI provider API key environment variables (or empty string) are permitted.`,
+    )
+  }
+  return trimmed
+}
+
+function normalizeEndpointForComparison(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    const protocol = parsed.protocol.toLowerCase()
+    const hostname = parsed.hostname.toLowerCase()
+    const port = parsed.port ? `:${parsed.port}` : ''
+    const userinfo = parsed.username || parsed.password ? `${parsed.username}:${parsed.password}@` : ''
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    return `${protocol}//${userinfo}${hostname}${port}${pathname}${parsed.search}${parsed.hash}`
+  } catch {
+    return trimmed.replace(/\/+$/, '')
+  }
+}
+
+function sanitizeOverrideSection(raw: unknown, stripKeys: readonly string[] = []): Record<string, unknown> {
+  const obj = { ...asObj(raw) }
+  for (const key of stripKeys) {
+    delete obj[key]
+  }
+  if (typeof obj['apiKeyEnv'] === 'string' && !isAllowedApiKeyEnvName(obj['apiKeyEnv'])) {
+    delete obj['apiKeyEnv']
+  }
+  return obj
+}
 
 export interface SettingsServiceDeps {
   readonly storage: MemoryDatabase
@@ -76,9 +197,62 @@ function maskSecret(raw: string | undefined): { hasApiKey: boolean; apiKeyPrevie
   return { hasApiKey: true, apiKeyPreview: t.length <= 8 ? '\u2022\u2022\u2022\u2022' : `${t.slice(0, 4)}\u2022\u2022\u2022\u2022${t.slice(-4)}` }
 }
 
-function mergeSecretKey(current: string | undefined, draft?: { readonly apiKey?: string; readonly clearApiKey?: boolean }): string {
-  if (draft?.clearApiKey === true) return ''
-  return typeof draft?.apiKey === 'string' && draft.apiKey.trim().length > 0 ? draft.apiKey.trim() : (current ?? '')
+function mergeSecretKeySecure(
+  section: 'embedding' | 'decision' | 'llm',
+  current: { readonly endpoint: string; readonly apiKey?: string; readonly apiKeyEnv: string },
+  draft: { readonly endpoint?: string; readonly apiKey?: string; readonly clearApiKey?: boolean; readonly apiKeyEnv?: string },
+): string {
+  const hasStoredKey = Boolean(current.apiKey?.trim())
+  const hasExplicitNewKey = typeof draft.apiKey === 'string' && draft.apiKey.trim().length > 0
+  const clearsKey = draft.clearApiKey === true
+  const endpointChanged =
+    typeof draft.endpoint === 'string'
+    && normalizeEndpointForComparison(draft.endpoint) !== normalizeEndpointForComparison(current.endpoint)
+  const apiKeyEnvChanged =
+    typeof draft.apiKeyEnv === 'string'
+    && draft.apiKeyEnv.trim() !== current.apiKeyEnv.trim()
+
+  if (hasStoredKey && (endpointChanged || apiKeyEnvChanged) && !hasExplicitNewKey && !clearsKey) {
+    const changedFields =
+      endpointChanged && apiKeyEnvChanged
+        ? 'endpoint and apiKeyEnv'
+        : endpointChanged
+          ? 'endpoint'
+          : 'apiKeyEnv'
+    throw new SettingsSecurityError(
+      `Cannot reuse stored ${section} API key when changing ${changedFields}. Re-enter apiKey or set clearApiKey: true to clear the stored key and use an allowed environment variable.`,
+    )
+  }
+
+  if (clearsKey) return ''
+  return hasExplicitNewKey ? draft.apiKey!.trim() : (current.apiKey ?? '')
+}
+
+function assertDecisionInheritedKeySafe(
+  cur: Readonly<Pick<ResolvedConfig, 'decision' | 'embedding'>>,
+  effectiveDecision: Readonly<DecisionConfig>,
+  effectiveEmbedding: Readonly<EmbeddingConfig>,
+  decisionDraft?: Partial<DecisionConfig> & { clearApiKey?: boolean },
+): void {
+  const hasStoredDecisionKey = Boolean(cur.decision.apiKey?.trim())
+  if (!hasStoredDecisionKey) return
+  if (effectiveDecision.endpoint.trim().length > 0) return
+  if (effectiveEmbedding.provider !== 'gemini' || effectiveEmbedding.endpoint.trim().length === 0) return
+
+  const hasExplicitNewKey = typeof decisionDraft?.apiKey === 'string' && decisionDraft.apiKey.trim().length > 0
+  const clearsKey = decisionDraft?.clearApiKey === true
+  if (hasExplicitNewKey || clearsKey) return
+
+  const prevInherited =
+    cur.decision.endpoint.trim().length === 0 && cur.embedding.provider === 'gemini'
+      ? normalizeEndpointForComparison(cur.embedding.endpoint)
+      : ''
+  const nextInherited = normalizeEndpointForComparison(effectiveEmbedding.endpoint)
+  if (nextInherited !== prevInherited) {
+    throw new SettingsSecurityError(
+      'Cannot reuse stored decision API key after changing inherited embedding endpoint. Re-enter decision apiKey or set clearApiKey: true.',
+    )
+  }
 }
 
 export class SettingsService {
@@ -112,11 +286,11 @@ export class SettingsService {
       baselineBudgetTokens: typeof ov['baselineBudgetTokens'] === 'number' ? ov['baselineBudgetTokens'] : base.baselineBudgetTokens,
       userProfileBudgetTokens: typeof ov['userProfileBudgetTokens'] === 'number' ? ov['userProfileBudgetTokens'] : base.userProfileBudgetTokens,
       autoSearch: { ...DEFAULT_AUTO_SEARCH, ...base.autoSearch, ...asObj(ov['autoSearch']) },
-      embedding: { ...DEFAULT_EMBEDDING, ...base.embedding, ...asObj(ov['embedding']) },
-      decision: { ...DEFAULT_DECISION, ...base.decision, ...asObj(ov['decision']) },
+      embedding: { ...DEFAULT_EMBEDDING, ...base.embedding, ...sanitizeOverrideSection(ov['embedding']) },
+      decision: { ...DEFAULT_DECISION, ...base.decision, ...sanitizeOverrideSection(ov['decision']) },
       extractor: { ...DEFAULT_EXTRACTOR, ...base.extractor, ...asObj(ov['extractor']) },
       dreamer: { ...DEFAULT_DREAMER, ...base.dreamer, ...asObj(ov['dreamer']) },
-      llm: { ...DEFAULT_LLM, ...base.llm, ...asObj(ov['llm']) },
+      llm: { ...DEFAULT_LLM, ...base.llm, ...sanitizeOverrideSection(ov['llm'], ['acpBinaryPath']), acpBinaryPath: base.llm.acpBinaryPath },
     })
   }
 
@@ -144,18 +318,23 @@ export class SettingsService {
   async getSettingsState(): Promise<SettingsGetResponse> {
     const cfg = this.getConfig()
     const adapter = this.deps.getLlmAdapter()
-    const [availableModels, resolvedExtractorRoute, resolvedDreamerRoute] = await Promise.all([
+    const [availableModels, resolvedExtractorRoute, resolvedDreamerRoute, resolvedAuditRoute] = await Promise.all([
       adapter.listAvailableModels ? adapter.listAvailableModels() : Promise.resolve([]),
       adapter.resolveRoute({ provider: cfg.extractor.provider, model: cfg.extractor.model }),
       adapter.resolveRoute({ provider: cfg.dreamer.provider, model: cfg.dreamer.model }),
+      resolveAuditLlmRoute(adapter, cfg.dreamer),
     ])
-    const hasEnv = (envVar: string) => envVar.trim().length > 0 && (process.env[envVar.trim()] ?? '').trim().length > 0
+    const hasEnv = (envVar: string) => {
+      const trimmed = envVar.trim()
+      return trimmed.length > 0 && isAllowedApiKeyEnvName(trimmed) && (process.env[trimmed] ?? '').trim().length > 0
+    }
     const decConn = resolveDecisionConnection(cfg)
     return {
       settings: this.getPublicSettings(),
       availableModels,
       resolvedExtractorRoute,
       resolvedDreamerRoute,
+      resolvedAuditRoute,
       hasEnvEmbeddingKey: hasEnv(cfg.embedding.apiKeyEnv),
       hasEnvDecisionKey: hasEnv(cfg.decision.apiKeyEnv),
       decisionInheritsEmbedding: decConn.inheritedEmbedding,
@@ -203,11 +382,26 @@ export class SettingsService {
         ...(typeof patch.dreamer.enabled === 'boolean' ? { enabled: patch.dreamer.enabled } : {}),
         ...(typeof patch.dreamer.provider === 'string' ? { provider: patch.dreamer.provider.trim() } : {}),
         ...(typeof patch.dreamer.model === 'string' ? { model: patch.dreamer.model.trim() } : {}),
+        ...(typeof patch.dreamer.auditEnabled === 'boolean' ? { auditEnabled: patch.dreamer.auditEnabled } : {}),
+        ...(typeof patch.dreamer.auditProvider === 'string' ? { auditProvider: patch.dreamer.auditProvider.trim() } : {}),
+        ...(typeof patch.dreamer.auditModel === 'string' ? { auditModel: patch.dreamer.auditModel.trim() } : {}),
+        ...(isReasoningEffort(patch.dreamer.auditEffort) ? { auditEffort: patch.dreamer.auditEffort } : {}),
       }
     }
-    if (patch.embedding) next['embedding'] = this.mergeEmbeddingDraft(cur.embedding, patch.embedding)
-    if (patch.decision) next['decision'] = this.mergeDecisionDraft(cur.decision, patch.decision)
-    if (patch.llm) next['llm'] = this.mergeLlmDraft(cur.llm, patch.llm)
+    const nextEmbedding = patch.embedding ? this.mergeEmbeddingDraft(cur.embedding, patch.embedding) : cur.embedding
+    const nextDecision = patch.decision ? this.mergeDecisionDraft(cur.decision, patch.decision) : cur.decision
+    if (patch.embedding || patch.decision) {
+      assertDecisionInheritedKeySafe(cur, nextDecision, nextEmbedding, patch.decision)
+    }
+    if (patch.embedding) next['embedding'] = nextEmbedding
+    if (patch.decision) next['decision'] = nextDecision
+    if (patch.llm) {
+      const { acpBinaryPath: _stripAcpBinaryPath, ...persistedLlm } = this.mergeLlmDraft(cur.llm, patch.llm)
+      next['llm'] = persistedLlm
+    } else if (next['llm'] && typeof next['llm'] === 'object' && !Array.isArray(next['llm'])) {
+      const { acpBinaryPath: _stripLegacyAcpPath, ...cleanLlm } = next['llm'] as Record<string, unknown>
+      next['llm'] = cleanLlm
+    }
 
     this.settingsOverride = next
     this.settingsOverrideUpdatedAt = this.saveSettingsOverride(next)
@@ -271,6 +465,7 @@ export class SettingsService {
     const cur = this.getConfig()
     const effectiveDecision = this.mergeDecisionDraft(cur.decision, draft)
     const effectiveEmbedding = embeddingDraft ? this.mergeEmbeddingDraft(cur.embedding, embeddingDraft) : cur.embedding
+    assertDecisionInheritedKeySafe(cur, effectiveDecision, effectiveEmbedding, draft)
     return this.deps.decisions.testConnectivity(
       { decision: effectiveDecision, embedding: effectiveEmbedding },
       signal,
@@ -344,47 +539,82 @@ export class SettingsService {
 
   private mergeEmbeddingDraft(cur: Readonly<EmbeddingConfig>, draft?: Partial<EmbeddingConfig> & { clearApiKey?: boolean }): EmbeddingConfig {
     if (!draft) return { ...cur }
+    const validatedEnv = draft.apiKeyEnv !== undefined ? assertAllowedApiKeyEnvName(draft.apiKeyEnv, 'embedding') : undefined
+    const apiKey = mergeSecretKeySecure('embedding', cur, {
+      endpoint: draft.endpoint,
+      apiKey: draft.apiKey,
+      clearApiKey: draft.clearApiKey,
+      apiKeyEnv: validatedEnv,
+    })
     return {
       ...cur,
       ...(isEmbeddingProviderMode(draft.provider) ? { provider: draft.provider } : {}),
       ...(typeof draft.endpoint === 'string' ? { endpoint: draft.endpoint.trim() } : {}),
       ...(typeof draft.model === 'string' ? { model: draft.model.trim() } : {}),
-      ...(typeof draft.apiKeyEnv === 'string' ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
+      ...(validatedEnv !== undefined ? { apiKeyEnv: validatedEnv } : {}),
       ...(draft.timeoutMs !== undefined ? { timeoutMs: clampInt(draft.timeoutMs, 1000, 120_000, cur.timeoutMs) } : {}),
-      apiKey: mergeSecretKey(cur.apiKey, draft),
+      apiKey,
     }
   }
 
   private mergeDecisionDraft(cur: Readonly<DecisionConfig>, draft?: Partial<DecisionConfig> & { clearApiKey?: boolean }): DecisionConfig {
     if (!draft) return { ...cur }
+    const validatedEnv = draft.apiKeyEnv !== undefined ? assertAllowedApiKeyEnvName(draft.apiKeyEnv, 'decision') : undefined
+    const apiKey = mergeSecretKeySecure('decision', cur, {
+      endpoint: draft.endpoint,
+      apiKey: draft.apiKey,
+      clearApiKey: draft.clearApiKey,
+      apiKeyEnv: validatedEnv,
+    })
     return {
       ...cur,
       ...(isDecisionMode(draft.mode) ? { mode: draft.mode } : {}),
       ...(typeof draft.endpoint === 'string' ? { endpoint: draft.endpoint.trim() } : {}),
       ...(typeof draft.model === 'string' ? { model: draft.model.trim() || DEFAULT_DECISION.model } : {}),
-      ...(typeof draft.apiKeyEnv === 'string' ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
+      ...(validatedEnv !== undefined ? { apiKeyEnv: validatedEnv } : {}),
       ...(draft.timeoutMs !== undefined ? { timeoutMs: clampInt(draft.timeoutMs, 300, 15_000, cur.timeoutMs) } : {}),
       ...(draft.autoSearchThreshold !== undefined
         ? { autoSearchThreshold: clampFloat(draft.autoSearchThreshold, 0.05, 0.99, cur.autoSearchThreshold) }
         : {}),
       ...(typeof draft.autoSearchGate === 'boolean' ? { autoSearchGate: draft.autoSearchGate } : {}),
       ...(typeof draft.backgroundGate === 'boolean' ? { backgroundGate: draft.backgroundGate } : {}),
-      apiKey: mergeSecretKey(cur.apiKey, draft),
+      apiKey,
     }
   }
 
   private mergeLlmDraft(cur: Readonly<SharedLlmConfig>, draft?: Partial<SharedLlmConfig> & { clearApiKey?: boolean }): SharedLlmConfig {
     if (!draft) return { ...cur }
+    if (draft.acpBinaryPath !== undefined) {
+      if (typeof draft.acpBinaryPath !== 'string') {
+        throw new SettingsSecurityError(
+          'Modifying acpBinaryPath via RPC is forbidden. Configure acpBinaryPath in local startup config or AGY_BIN instead.',
+        )
+      }
+      const requestedAcpPath = draft.acpBinaryPath.trim()
+      const currentAcpPath = (cur.acpBinaryPath ?? '').trim()
+      if (requestedAcpPath.length > 0 && requestedAcpPath !== currentAcpPath) {
+        throw new SettingsSecurityError(
+          'Modifying acpBinaryPath via RPC is forbidden. Configure acpBinaryPath in local startup config or AGY_BIN instead.',
+        )
+      }
+    }
+    const validatedEnv = draft.apiKeyEnv !== undefined ? assertAllowedApiKeyEnvName(draft.apiKeyEnv, 'llm') : undefined
+    const apiKey = mergeSecretKeySecure('llm', cur, {
+      endpoint: draft.endpoint,
+      apiKey: draft.apiKey,
+      clearApiKey: draft.clearApiKey,
+      apiKeyEnv: validatedEnv,
+    })
     return normalizeSharedLlmConfig({
       ...cur,
       ...(draft.mode === 'host-or-http' || draft.mode === 'http-only' || draft.mode === 'agy-acp' ? { mode: draft.mode } : {}),
       ...(typeof draft.endpoint === 'string' ? { endpoint: draft.endpoint.trim() } : {}),
       ...(typeof draft.model === 'string' ? { model: draft.model.trim() } : {}),
-      ...(typeof draft.apiKeyEnv === 'string' ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
-      ...(typeof draft.acpBinaryPath === 'string' ? { acpBinaryPath: draft.acpBinaryPath.trim() } : {}),
+      ...(validatedEnv !== undefined ? { apiKeyEnv: validatedEnv } : {}),
+      acpBinaryPath: cur.acpBinaryPath ?? '',
       ...(typeof draft.acpModel === 'string' ? { acpModel: draft.acpModel.trim() } : {}),
       ...(draft.timeoutMs !== undefined ? { timeoutMs: clampInt(draft.timeoutMs, 5000, 300_000, cur.timeoutMs) } : {}),
-      apiKey: mergeSecretKey(cur.apiKey, draft),
+      apiKey,
     })
   }
 
@@ -396,24 +626,31 @@ export class SettingsService {
     readonly httpConfig?: SharedLlmConfig
   } {
     const current = this.getConfig().llm
-    if (override.llm?.mode === 'agy-acp') {
-      const effective = this.mergeLlmDraft(current, { ...override.llm, mode: 'agy-acp' })
-      return {
-        adapter: new AgyAcpLlmAdapter(() => effective, { idleTimeoutMs: 5_000 }),
-        routeOverride: { provider: AGY_ACP_PROVIDER_ID, model: override.model?.trim() || effective.acpModel },
-        timeoutMs: Math.min(35_000, effective.timeoutMs),
-        disposeAfter: true,
-        httpConfig: undefined as SharedLlmConfig | undefined,
-      }
-    }
-    if (override.llm && (override.llm.endpoint || override.llm.model || override.llm.apiKey || override.llm.apiKeyEnv)) {
+    if (override.llm) {
       const effective = this.mergeLlmDraft(current, override.llm)
-      return {
-        adapter: new HttpOpenAiLlmAdapter(() => effective, this.deps.fetchImpl as unknown as typeof fetch),
-        routeOverride: undefined,
-        timeoutMs: Math.min(25_000, effective.timeoutMs),
-        disposeAfter: false,
-        httpConfig: effective,
+      if (override.llm.mode === 'agy-acp') {
+        return {
+          adapter: new AgyAcpLlmAdapter(() => effective, { idleTimeoutMs: 5_000 }),
+          routeOverride: { provider: AGY_ACP_PROVIDER_ID, model: override.model?.trim() || effective.acpModel },
+          timeoutMs: Math.min(35_000, effective.timeoutMs),
+          disposeAfter: true,
+          httpConfig: undefined as SharedLlmConfig | undefined,
+        }
+      }
+      if (
+        override.llm.endpoint
+        || override.llm.model
+        || override.llm.apiKey
+        || override.llm.apiKeyEnv
+        || override.llm.clearApiKey === true
+      ) {
+        return {
+          adapter: new HttpOpenAiLlmAdapter(() => effective, this.deps.fetchImpl as unknown as typeof fetch),
+          routeOverride: undefined,
+          timeoutMs: Math.min(25_000, effective.timeoutMs),
+          disposeAfter: false,
+          httpConfig: effective,
+        }
       }
     }
     return {
@@ -440,6 +677,7 @@ export class SettingsService {
       maxTokens: 16,
       timeoutMs,
       purpose: 'magic-memory-settings-test',
+      priority: 'high',
       signal,
     })
     const latencyMs = Date.now() - startedAt
@@ -472,24 +710,26 @@ export class SettingsService {
     if (now - this.lastRefreshCheckAt < SETTINGS_REFRESH_TTL_MS) return
     this.lastRefreshCheckAt = now
     try {
-      const row = this.deps.storage.db.prepare('SELECT updated_at FROM plugin_settings WHERE key = ?').get(RUNTIME_SETTINGS_KEY) as { updated_at?: number } | undefined
+      const row = this.deps.storage.prepareCached('SELECT updated_at FROM plugin_settings WHERE key = ?').get(RUNTIME_SETTINGS_KEY) as { updated_at?: number } | undefined
       if (Number(row?.updated_at ?? 0) === this.settingsOverrideUpdatedAt) return
       const loaded = this.loadSettingsOverrideWithMeta()
       this.settingsOverride = loaded.override
       this.settingsOverrideUpdatedAt = loaded.updatedAt
+      this.deps.embeddings.clearQueryCache()
+      this.deps.decisions.clearCache()
     } catch { /* ignore transient read failure */ }
   }
 
   private saveSettingsOverride(override: Record<string, unknown>): number {
     const now = Date.now()
     this.deps.storage.transaction(() => {
-      this.deps.storage.db
-        .prepare(
-          `INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        )
-        .run(RUNTIME_SETTINGS_KEY, JSON.stringify(override), now)
+      this.deps.storage.prepareCached(
+        `INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ).run(RUNTIME_SETTINGS_KEY, JSON.stringify(override), now)
     })
+    this.deps.embeddings.clearQueryCache()
+    this.deps.decisions.clearCache()
     return now
   }
 }

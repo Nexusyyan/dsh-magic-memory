@@ -13,7 +13,7 @@ import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSyn
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
-import type { AvailableModelInfo, AuxiliaryRoute, SharedLlmConfig } from '../shared/types.js'
+import type { AvailableModelInfo, AuxiliaryRoute, ReasoningEffort, SharedLlmConfig } from '../shared/types.js'
 import {
   TtlCache,
   createModeRoutedLlmAdapter,
@@ -21,6 +21,7 @@ import {
   type AuxiliaryCompletionRequest,
   type AuxiliaryLlmAdapter,
   type AuxiliaryLlmOutcome,
+  type AuxiliaryLlmPriority,
 } from './adapter.js'
 import {
   HttpOpenAiLlmAdapter,
@@ -31,7 +32,7 @@ import {
 
 export const AGY_ACP_PROVIDER_ID = 'agy-acp'
 export const AGY_ACP_PROVIDER_NAME = 'Antigravity ACP'
-export const DEFAULT_AGY_ACP_MODEL = 'gemini-4-hydrogen-low'
+export const DEFAULT_AGY_ACP_MODEL = 'gemini-helium-low'
 export const AGY_ACP_APP_DATA_DIR_NAME = 'magic-memory-acp'
 
 const ACP_MODELS_OK_TTL_MS = 5 * 60_000
@@ -40,6 +41,72 @@ const DEFAULT_ACP_IDLE_TIMEOUT_MS = 120_000
 const DEFAULT_KILL_GRACE_MS = 2_000
 const ACP_INIT_TIMEOUT_MS = 20_000
 const ACP_CONTROL_TIMEOUT_MS = 15_000
+
+const EFFORT_FALLBACK_ORDER: Readonly<Record<ReasoningEffort, readonly ReasoningEffort[]>> = {
+  low: ['low'],
+  medium: ['medium', 'high', 'low'],
+  high: ['high', 'medium', 'low'],
+  xhigh: ['xhigh', 'high', 'medium', 'low'],
+}
+
+const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh)$/i
+
+/**
+ * Resolve a dedicated audit route, honoring explicit `auditProvider`/`auditModel` overrides
+ * and automatically upgrading effort-suffixed `agy-acp` models (e.g. `-low` -> `-high`)
+ * when the higher-effort variant is present in the live ACP catalog.
+ */
+export async function resolveAuditLlmRoute(
+  adapter: AuxiliaryLlmAdapter,
+  dreamer: {
+    readonly provider: string
+    readonly model: string
+    readonly auditProvider?: string
+    readonly auditModel?: string
+    readonly auditEffort?: ReasoningEffort
+  },
+  context?: { readonly projectId?: string; readonly sessionId?: string },
+): Promise<AuxiliaryRoute | null> {
+  const explicitModel = dreamer.auditModel?.trim() ?? ''
+  const explicitProvider = dreamer.auditProvider?.trim() ?? ''
+  if (explicitModel || explicitProvider) {
+    const direct = await adapter.resolveRoute(
+      {
+        provider: explicitProvider || dreamer.provider,
+        model: explicitModel || dreamer.model,
+      },
+      context,
+    )
+    if (direct) return direct
+  }
+
+  const base = await adapter.resolveRoute({ provider: dreamer.provider, model: dreamer.model }, context)
+  if (!base) return null
+
+  const effort: ReasoningEffort = dreamer.auditEffort ?? 'high'
+  if (base.provider !== AGY_ACP_PROVIDER_ID || effort === 'low') return base
+
+  const suffixMatch = EFFORT_SUFFIX_RE.exec(base.model)
+  if (!suffixMatch) return base
+  const currentTier = suffixMatch[1]!.toLowerCase() as ReasoningEffort
+  if (currentTier === effort) return base
+
+  const family = base.model.slice(0, suffixMatch.index)
+  if (!adapter.listAvailableModels) return base
+  try {
+    const models = await adapter.listAvailableModels()
+    const acpIds = new Set(models.filter(m => m.provider === AGY_ACP_PROVIDER_ID).map(m => m.id))
+    for (const tier of EFFORT_FALLBACK_ORDER[effort]) {
+      const candidate = `${family}-${tier}`
+      if (acpIds.has(candidate)) {
+        return { provider: AGY_ACP_PROVIDER_ID, model: candidate }
+      }
+    }
+  } catch {
+    // Keep base route on catalog lookup failure
+  }
+  return base
+}
 
 export type AcpSpawnLike = (
   command: string,
@@ -85,6 +152,17 @@ interface ActiveSessionCollector {
   chunks: string[]
   bytes: number
   overflowed: boolean
+}
+
+interface MutexWaiter {
+  readonly priority: AuxiliaryLlmPriority
+  readonly grant: () => void
+  cancelled: boolean
+}
+
+function resolveAcpPriority(params: Pick<AuxiliaryCompletionRequest, 'priority' | 'purpose'>): AuxiliaryLlmPriority {
+  if (params.priority === 'high' || params.priority === 'low') return params.priority
+  return /^magic-memory-dream/i.test(params.purpose) ? 'low' : 'high'
 }
 
 class AcpRpcError extends Error {
@@ -185,7 +263,9 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
   private readonly pendingRpc = new Map<number, PendingRpc>()
   private readonly collectors = new Map<string, ActiveSessionCollector>()
   private idleTimer: ReturnType<typeof setTimeout> | null = null
-  private mutexTail: Promise<void> = Promise.resolve()
+  private mutexHeld = false
+  private readonly highWaiters: MutexWaiter[] = []
+  private readonly lowWaiters: MutexWaiter[] = []
   private disposed = false
   private readonly modelsCache = new TtlCache<string, readonly AvailableModelInfo[]>()
 
@@ -212,7 +292,7 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
     if (!binPath) return []
     const models = await this.modelsCache.getOrLoad(binPath, async () => {
       try {
-        const discovered = await this.withSession(binPath, ACP_CONTROL_TIMEOUT_MS, undefined, async ({ sessionRes }) =>
+        const discovered = await this.withSession(binPath, ACP_CONTROL_TIMEOUT_MS, undefined, 'high', async ({ sessionRes }) =>
           parseAvailableAcpModels(sessionRes),
         )
         return { value: discovered, ttlMs: discovered.length > 0 ? ACP_MODELS_OK_TTL_MS : ACP_MODELS_ERR_TTL_MS }
@@ -251,9 +331,18 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
       return { ok: false, failureClass: 'aborted', message: 'Auxiliary ACP completion cancelled by caller', route }
     }
 
+    const priority = resolveAcpPriority(params)
+
     try {
-      return await this.withSession(binPath, timeoutMs, params.signal, async ({ sessionId, sessionRes, signal, remainingMs }) => {
-        await this.selectSessionModel(sessionId, targetModel, sessionRes, Math.min(ACP_CONTROL_TIMEOUT_MS, remainingMs), signal)
+      return await this.withSession(binPath, timeoutMs, params.signal, priority, async ({ sessionId, sessionRes, signal, remainingMs }) => {
+        await this.selectSessionModel(
+          sessionId,
+          targetModel,
+          sessionRes,
+          Math.min(ACP_CONTROL_TIMEOUT_MS, remainingMs),
+          signal,
+          params.reasoningEffort,
+        )
         const collector: ActiveSessionCollector = { chunks: [], bytes: 0, overflowed: false }
         this.collectors.set(sessionId, collector)
         const onAbort = () => this.sendNotification('session/cancel', { sessionId })
@@ -290,9 +379,10 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
     binPath: string,
     timeoutMs: number,
     signal: AbortSignal | undefined,
+    priority: AuxiliaryLlmPriority,
     fn: (ctx: { readonly sessionId: string; readonly sessionRes: AcpSessionNewResult; readonly signal: AbortSignal; readonly remainingMs: number }) => Promise<T>,
   ): Promise<T> {
-    return this.withMutex(timeoutMs, signal, async remainingMs => {
+    return this.withMutex(timeoutMs, signal, priority, async remainingMs => {
       if (this.disposed || signal?.aborted) throw new AcpAbortedError('Auxiliary ACP completion cancelled before start')
       let sessionId: string | null = null
       const turnTimeout = withTimeoutSignal(remainingMs, signal, `AGY ACP call timed out after ${timeoutMs}ms`)
@@ -333,6 +423,7 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
     sessRes: AcpSessionNewResult,
     timeoutMs: number,
     signal?: AbortSignal,
+    reasoningEffort?: ReasoningEffort,
   ): Promise<void> {
     const trimmed = targetModel.trim()
     if (!trimmed) return
@@ -346,47 +437,96 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
     const modelOpts = sessRes.configOptions?.find(c => c.id === 'model')?.options ?? []
     if (modelOpts.some(o => o?.value?.trim() === trimmed)) {
       await this.sendRpc('session/set_config_option', { sessionId, configId: 'model', value: trimmed }, timeoutMs, signal)
-      if ((sessRes.configOptions?.find(c => c.id === 'thought_level')?.options ?? []).some(o => o?.value === 'low')) {
-        await this.sendRpc('session/set_config_option', { sessionId, configId: 'thought_level', value: 'low' }, timeoutMs, signal).catch(() => undefined)
+      const thoughtOpts = new Set(
+        (sessRes.configOptions?.find(c => c.id === 'thought_level')?.options ?? [])
+          .map(o => o?.value?.trim())
+          .filter((v): v is string => Boolean(v)),
+      )
+      const desiredEffort = reasoningEffort ?? 'low'
+      const chosenThought = EFFORT_FALLBACK_ORDER[desiredEffort].find(tier => thoughtOpts.has(tier))
+      if (chosenThought) {
+        await this.sendRpc('session/set_config_option', { sessionId, configId: 'thought_level', value: chosenThought }, timeoutMs, signal).catch(() => undefined)
       }
       return
     }
     await this.sendRpc('session/set_model', { sessionId, modelId: trimmed }, timeoutMs, signal)
   }
 
-  private async withMutex<T>(timeoutMs: number, signal: AbortSignal | undefined, fn: (remainingMs: number) => Promise<T>): Promise<T> {
+  private async withMutex<T>(
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    priority: AuxiliaryLlmPriority,
+    fn: (remainingMs: number) => Promise<T>,
+  ): Promise<T> {
     if (signal?.aborted) throw new AcpAbortedError()
     const startedAt = Date.now()
-    const prev = this.mutexTail
-    let release!: () => void
-    this.mutexTail = new Promise<void>(resolve => { release = resolve })
 
-    let cancelled = false
-    const waitHandle = withTimeoutSignal(timeoutMs, signal, `AGY ACP mutex wait timed out after ${timeoutMs}ms`)
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = () => {
-          cancelled = true
-          reject(waitHandle.isTimedOut() ? new AcpTimeoutError(`Timed out waiting for ACP mutex after ${timeoutMs}ms`) : new AcpAbortedError())
-        }
-        if (waitHandle.signal.aborted) onAbort()
-        else waitHandle.signal.addEventListener('abort', onAbort, { once: true })
-        prev.then(() => {
-          waitHandle.signal.removeEventListener('abort', onAbort)
-          if (cancelled) release()
-          else resolve()
+    if (!this.mutexHeld) {
+      this.mutexHeld = true
+    } else {
+      const queue = priority === 'high' ? this.highWaiters : this.lowWaiters
+      const waitHandle = withTimeoutSignal(timeoutMs, signal, `AGY ACP mutex wait timed out after ${timeoutMs}ms`)
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false
+          const waiter: MutexWaiter = {
+            priority,
+            cancelled: false,
+            grant: () => {
+              if (settled) return
+              settled = true
+              waitHandle.signal.removeEventListener('abort', onAbort)
+              resolve()
+            },
+          }
+          const onAbort = () => {
+            if (settled) return
+            settled = true
+            waiter.cancelled = true
+            const idx = queue.indexOf(waiter)
+            if (idx >= 0) queue.splice(idx, 1)
+            reject(
+              waitHandle.isTimedOut()
+                ? new AcpTimeoutError(`Timed out waiting for ACP mutex after ${timeoutMs}ms`)
+                : new AcpAbortedError(),
+            )
+          }
+          if (waitHandle.signal.aborted) {
+            onAbort()
+            return
+          }
+          queue.push(waiter)
+          waitHandle.signal.addEventListener('abort', onAbort, { once: true })
         })
-      })
-    } finally {
-      waitHandle.cleanup()
+      } finally {
+        waitHandle.cleanup()
+      }
     }
 
     this.clearIdleTimer()
     try {
       return await fn(Math.max(50, timeoutMs - (Date.now() - startedAt)))
     } finally {
-      release()
+      this.releaseMutex()
     }
+  }
+
+  private releaseMutex(): void {
+    while (this.highWaiters.length > 0) {
+      const next = this.highWaiters.shift()!
+      if (!next.cancelled) {
+        next.grant()
+        return
+      }
+    }
+    while (this.lowWaiters.length > 0) {
+      const next = this.lowWaiters.shift()!
+      if (!next.cancelled) {
+        next.grant()
+        return
+      }
+    }
+    this.mutexHeld = false
   }
 
   private clearIdleTimer(): void {

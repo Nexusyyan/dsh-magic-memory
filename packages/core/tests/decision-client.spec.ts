@@ -11,6 +11,7 @@ import {
   SessionExtractor,
   appendDecisionEventLog,
   dispatchMagicMemoryAction,
+  executeCtxMemory,
   executeDreamTask,
   resolveDecisionConnection,
   resolveGeminiDecisionsEndpoint,
@@ -700,7 +701,7 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
         expect(outcome.modelUsed).toBe('decision/gemini-decision-2')
         expect(outcome.summary).toContain('Curated PROJECT_RULES')
         expect(outcome.summary).toContain('0 LLM calls')
-        expect(outcome.summary).toMatch(/\[sig=\d+:\d+:\d+\]/)
+        expect(outcome.summary).toMatch(/\[cat=PROJECT_RULES;sig=\d+:\d+:\d+\]/)
         expect(decisionCalls).toBe(1)
         expect(stub.calls).toBe(0)
 
@@ -731,7 +732,8 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       expect(dreamLogs[0]?.['verdict']).toBe('clean')
       expect(dreamLogs[0]?.['skipped']).toBe(true)
 
-      // Verify DreamerScheduler records scheduled clean pre-check and advances watermark
+      // Verify DreamerScheduler records scheduled clean pre-check and advances per-category watermark
+      await engine.updateSettings({ dreamer: { auditEnabled: false } })
       nextVerdict = 'clean'
       const stub2 = createStubLlmAdapter('<curate></curate>')
       const scheduler = new DreamerScheduler(engine, stub2.adapter)
@@ -937,6 +939,270 @@ describe('@magic-memory/core - Gemini Decision 2 Client & Semantic Gates', () =>
       expect(testVal.ok).toBe(true)
       expect(testVal.probability).toBeCloseTo(0.991, 3)
       expect(testVal.inheritedEmbedding).toBe(true)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('caches repeat Auto-Search decisions when enableDecisionCache=true and skips Decision API on pure vector noise floor', async () => {
+    const dir = makeTempDir('mm-decision-cache-')
+    let decisionCalls = 0
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input)
+      if (url.includes(':embedContent')) {
+        return jsonResponse({ embedding: { values: [1, 0, 0, 0] } })
+      }
+      decisionCalls += 1
+      const body = JSON.parse(String(init?.body ?? '{}')) as { questions: Record<string, unknown> }
+      const spec: Record<string, { choice: string; probabilities: Record<string, number> }> = {}
+      for (const k of Object.keys(body.questions)) {
+        spec[k] = autoChoice('inject', 0.91)
+      }
+      return jsonResponse(choicePayload(spec, 210))
+    }
+
+    const engine = new MemoryEngine(
+      {
+        dbPath: join(dir, 'memory.db'),
+        autoSearch: { enabled: true, scoreThreshold: 0.5, maxHints: 3, minPromptChars: 8 },
+        decision: {
+          mode: 'active',
+          endpoint: 'https://gemini-proxy.example.com',
+          model: 'gemini-decision-2',
+          apiKey: 'ak-cache',
+          timeoutMs: 1500,
+          autoSearchThreshold: 0.5,
+          autoSearchGate: true,
+          backgroundGate: true,
+        },
+      },
+      { fetchImpl: mockFetch, defaultHarness: 'agy' },
+    )
+
+    try {
+      const proj = engine.upsertProject('proj-cache', 'CacheRepo', dir)
+      engine.writeMemory({
+        projectId: proj.projectId,
+        category: 'ARCHITECTURE',
+        content: 'Helios cache gateway validates JWT scopes with ed25519 keys.',
+        importance: 85,
+      })
+
+      const r1 = await runAutoSearchRecall(engine, {
+        sessionId: 'sess-c1',
+        projectId: proj.projectId,
+        sourceHarness: 'agy',
+        rawPrompt: 'How does Helios cache gateway validate JWT scopes?',
+        commitState: false,
+        enableDecisionCache: true,
+      })
+      expect(r1?.decisionApplied).toBe(true)
+      expect(decisionCalls).toBe(1)
+
+      // Exact repeat query with unchanged DB stamp hits Decision LRU cache (0 extra HTTP calls)
+      const r2 = await runAutoSearchRecall(engine, {
+        sessionId: 'sess-c2',
+        projectId: proj.projectId,
+        sourceHarness: 'agy',
+        rawPrompt: 'How does Helios cache gateway validate JWT scopes?',
+        commitState: false,
+        enableDecisionCache: true,
+      })
+      expect(r2?.decisionApplied).toBe(true)
+      expect(decisionCalls).toBe(1)
+
+      // Mutating DB invalidates stamp -> re-evaluates freshly
+      engine.writeMemory({
+        projectId: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Helios cache gateway listens on port 9091.',
+        importance: 80,
+      })
+      const r3 = await runAutoSearchRecall(engine, {
+        sessionId: 'sess-c3',
+        projectId: proj.projectId,
+        sourceHarness: 'agy',
+        rawPrompt: 'How does Helios cache gateway validate JWT scopes?',
+        commitState: false,
+        enableDecisionCache: true,
+      })
+      expect(r3?.decisionApplied).toBe(true)
+      expect(decisionCalls).toBe(2)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('gates ctx_memory(action="write") against secrets/noise/duplicates and flags conflicting old memories in both ctx_memory and SessionExtractor', async () => {
+    const tempDir = makeTempDir('mm-write-gate-')
+    let decisionCalls = 0
+    let writeChoice: 'keep' | 'duplicate' | 'noise' | 'sensitive' = 'keep'
+    let writeConflict = false
+
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (!String(url).includes('/v1beta/decisions')) {
+        return jsonResponse({ embedding: { values: [0.1, 0.2, 0.3, 0.4] } })
+      }
+      decisionCalls += 1
+      const body = JSON.parse(String(init?.body ?? '{}')) as { questions: Record<string, unknown>; input: string }
+      const qKeys = Object.keys(body.questions)
+
+      // Conflict target pinpointing (`m0`, `m1`, ...)
+      if (qKeys.every(k => /^m\d+$/.test(k))) {
+        const spec: Record<string, { choice: string; probabilities: Record<string, number> }> = {}
+        for (const k of qKeys) {
+          spec[k] = k === 'm0'
+            ? { choice: 'supersedes', probabilities: { compatible: 0.05, supersedes: 0.88, contradicts: 0.07 } }
+            : { choice: 'compatible', probabilities: { compatible: 0.92, supersedes: 0.04, contradicts: 0.04 } }
+        }
+        return jsonResponse(choicePayload(spec, 140))
+      }
+
+      // Explicit ctx_memory(write) gate (`quality` + `conflict`)
+      if (qKeys.includes('quality') && qKeys.includes('conflict')) {
+        const qProbs = { keep: 0.05, duplicate: 0.05, noise: 0.05, sensitive: 0.05, [writeChoice]: 0.85 }
+        const cChoice = writeConflict ? 'conflict' : 'compatible'
+        const cProbs = writeConflict ? { compatible: 0.1, conflict: 0.9 } : { compatible: 0.92, conflict: 0.08 }
+        return jsonResponse(choicePayload({ quality: { choice: writeChoice, probabilities: qProbs }, conflict: { choice: cChoice, probabilities: cProbs } }, 160))
+      }
+
+      // Extractor pre-gate (`action`)
+      if (qKeys.length === 1 && qKeys[0] === 'action') {
+        return jsonResponse(choicePayload({ action: { choice: 'extract', probabilities: { extract: 0.92, skip_trivial: 0.05, skip_wrong_project: 0.03 } } }, 120))
+      }
+
+      // Extractor post-gate (`f0_quality`, `f0_conflict`)
+      return jsonResponse(
+        choicePayload(
+          {
+            f0_quality: { choice: 'keep', probabilities: { keep: 0.88, duplicate: 0.05, noise: 0.04, sensitive: 0.03 } },
+            f0_conflict: { choice: 'conflict', probabilities: { compatible: 0.08, conflict: 0.92 } },
+          },
+          180,
+        ),
+      )
+    }
+
+    const stubLlm = createStubLlmAdapter([
+      '<extract>',
+      '  <episode type="work" importance="80">',
+      '    <title>Switched RPC port to 19999</title>',
+      '    <summary>Updated daemon listen port from 19456 to 19999.</summary>',
+      '  </episode>',
+      '  <facts>',
+      '    <fact category="CONFIG_VALUES" importance="85">Daemon RPC server listens on port 19999.</fact>',
+      '  </facts>',
+      '</extract>',
+    ].join('\n'))
+
+    const engine = new MemoryEngine(
+      {
+        dbPath: join(tempDir, 'memory.db'),
+        embedding: { provider: 'gemini', endpoint: 'https://gemini-proxy.example.com', model: 'gemini-embedding-2', apiKey: 'test-key' },
+        decision: { mode: 'active', backgroundGate: true, timeoutMs: 2000 },
+      },
+      { fetchImpl, llmAdapter: stubLlm.adapter, defaultHarness: 'agy' },
+    )
+
+    try {
+      const proj = engine.upsertProject('proj-gate', 'GateRepo', '/gate')
+      const oldMem = engine.writeMemory({
+        projectId: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Daemon RPC server listens on port 19456.',
+        importance: 80,
+      }).memory
+      engine.updateMemoryMetadata(oldMem.id, { verificationState: 'verified', lastVerifiedAt: Date.now() })
+
+      // 1. Hard secret check blocks BEFORE any external Decision API call
+      const secretRes = await executeCtxMemory(engine, {
+        action: 'write',
+        project_id: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Production key is sk-live1234567890abcdefghij',
+      })
+      expect(secretRes.ok).toBe(false)
+      expect(decisionCalls).toBe(0)
+
+      // 2. Deterministic ephemeral noise check blocks CI run IDs without burning Decision call
+      const regexNoiseRes = await executeCtxMemory(engine, {
+        action: 'write',
+        project_id: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Workflow run ID is 9876543210 passed.',
+      })
+      expect(regexNoiseRes.ok).toBe(false)
+      expect(decisionCalls).toBe(0)
+
+      // 3. Decision active gate rejects semantic noise & sensitive, deduplicates duplicates
+      writeChoice = 'noise'
+      const noiseRes = await executeCtxMemory(engine, {
+        action: 'write',
+        project_id: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Ran vitest today and saw 140 passing tests.',
+      })
+      expect(noiseRes.ok).toBe(false)
+      expect(noiseRes.text).toContain('Decision write gate')
+
+      writeChoice = 'sensitive'
+      const sensRes = await executeCtxMemory(engine, {
+        action: 'write',
+        project_id: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Home ISP public IPv4 is 203.0.113.42 for SSH.',
+      })
+      expect(sensRes.ok).toBe(false)
+      expect(sensRes.text).toContain('sensitive')
+
+      writeChoice = 'duplicate'
+      const dupRes = await executeCtxMemory(engine, {
+        action: 'write',
+        project_id: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'The daemon RPC endpoint runs on port 19456.',
+      })
+      expect(dupRes.ok).toBe(true)
+      expect(dupRes.data['action']).toBe('deduplicated')
+      expect((dupRes.data['memory'] as { id: number }).id).toBe(oldMem.id)
+
+      // 4. Decision conflict triggers evaluateConflictTargets and marks oldMem verificationState='conflict' & lastVerifiedAt=null
+      writeChoice = 'keep'
+      writeConflict = true
+      const conflictWrite = await executeCtxMemory(engine, {
+        action: 'write',
+        project_id: proj.projectId,
+        category: 'CONFIG_VALUES',
+        content: 'Daemon RPC server now listens on port 19888.',
+      })
+      expect(conflictWrite.ok).toBe(true)
+      expect(conflictWrite.text).toContain(`#${oldMem.id}`)
+      expect(conflictWrite.text).toContain('Conflict(s) detected')
+      expect(engine.getMemory(oldMem.id)?.verificationState).toBe('conflict')
+      expect(engine.getMemory(oldMem.id)?.lastVerifiedAt).toBeNull()
+
+      // 5. SessionExtractor conflict also pinpoints and flags conflicting old memory
+      engine.updateMemoryMetadata(oldMem.id, { verificationState: 'verified', lastVerifiedAt: Date.now() })
+      const extractor = new SessionExtractor(engine, stubLlm.adapter)
+      const extRes = await extractor.extractTranscript({
+        sessionId: 'sess-conflict-1',
+        projectId: proj.projectId,
+        force: true,
+        decisionLogPath: join(tempDir, 'decision-events.jsonl'),
+        entries: [
+          { seq: 1, role: 'user', text: 'Change daemon RPC port to 19999 across configs.' },
+          { seq: 2, role: 'assistant', text: 'Updated daemon RPC default port to 19999.' },
+        ],
+      })
+      expect(extRes.status).toBe('extracted')
+      expect(extRes.factsPromoted).toBe(1)
+      expect(engine.getMemory(oldMem.id)?.verificationState).toBe('conflict')
+      expect(engine.getMemory(oldMem.id)?.lastVerifiedAt).toBeNull()
+
+      // 6. Telemetry summary captures conflict-check events cleanly
+      const stats = summarizeDecisionEventLog({ logPath: join(tempDir, 'decision-events.jsonl'), mode: 'active' })
+      expect(stats.conflictCheckCalls).toBe(1)
+      expect(stats.conflictMarkedCount).toBe(1)
     } finally {
       engine.dispose()
     }

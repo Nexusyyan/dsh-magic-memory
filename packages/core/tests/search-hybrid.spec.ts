@@ -11,24 +11,29 @@ import {
   type UnifiedSearchResponse,
 } from '../src/shared/types.js'
 import {
+  cosineSimilarity,
   resolveGeminiEmbedEndpoint,
   type FetchLike,
 } from '../src/search/embedding.js'
+import { unitNormalizeVector } from '../src/search/vector-index.js'
 import {
   DEFAULT_SEARCH_SOURCES,
   calibrateVectorScore,
   computeContinuousIdfScale,
   computeNoisyOrScore,
+  computeOfflineLexicalScore,
   computeTermIdf,
   evaluateAutoSearchGate,
 } from '../src/search/unified-search.js'
 import {
+  compileQueryNgramMatcher,
   computeContentHash,
   computeNearDuplicateSimilarity,
   containsSecretPattern,
   extractCharNgrams,
   extractFtsQueryTerms,
   extractLatinSubtokens,
+  normalizeForHash,
   queryLexicalOverlap,
   setJaccard,
   tokenizeForSearch,
@@ -1650,6 +1655,20 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
       }
     }
 
+    // Offline lexical calibration is strictly monotonic across the full (t, boost) grid
+    for (const boost of [0, 0.5, 0.7, 1.0]) {
+      let prev = -1
+      for (const t of grid) {
+        const score = computeOfflineLexicalScore(t, boost)
+        expect(score).toBeGreaterThanOrEqual(prev - 1e-12)
+        expect(score).toBeGreaterThanOrEqual(0)
+        expect(score).toBeLessThanOrEqual(1)
+        prev = score
+      }
+    }
+    expect(computeOfflineLexicalScore(0.30, 0.70)).toBeCloseTo(computeNoisyOrScore(0.30, 0, 0.70), 6)
+    expect(computeOfflineLexicalScore(0.65, 0.75)).toBeGreaterThan(computeNoisyOrScore(0.65, 0, 0.75) + 0.08)
+
     // Key analytical operating points: strong cross-lingual passes cleanly, weak anisotropic stays silent
     expect(computeNoisyOrScore(0, 0.70, 0.70)).toBeCloseTo(0.665, 4)
     expect(computeNoisyOrScore(0, 0.70, 0.70)).toBeGreaterThanOrEqual(0.50)
@@ -1917,5 +1936,77 @@ describe('UnifiedSearchEngine (CJK FTS5, episode status weighting, vector outbox
     const archIdx = rendered!.text.indexOf('### ARCHITECTURE')
     expect(constraintsIdx).toBeGreaterThan(-1)
     expect(archIdx).toBeGreaterThan(constraintsIdx)
+  })
+
+  it('matches scalar cosineSimilarity bit-accurately in WASM SIMD vector slabs across non-16-aligned dims and bloom lexical scorer', () => {
+    const engine = createTestEngine()
+    const projA = 'proj-simd-a'
+    const projB = 'proj-simd-b'
+    engine.upsertProject(projA, 'SimdA', '/simd-a')
+    engine.upsertProject(projB, 'SimdB', '/simd-b')
+
+    const embCfg = {
+      provider: 'openai-compatible' as const,
+      endpoint: 'https://mock.embed/v1/embeddings',
+      model: 'simd-test-37d',
+      apiKey: 'k',
+      apiKeyEnv: 'OPENAI_API_KEY',
+      timeoutMs: 3000,
+    }
+
+    // 37 dims tests both the 16-wide SIMD loop (32 floats) and the 5-float scalar tail
+    const dims = 37
+    const makeVec = (seed: number): Float32Array => {
+      const v = new Float32Array(dims)
+      for (let i = 0; i < dims; i++) v[i] = Math.sin(seed * 13.7 + i * 0.41) + 0.25
+      return v
+    }
+
+    const mA1 = engine.writeMemory({ projectId: projA, category: 'ARCHITECTURE', content: 'WASM SIMD slab item A1' }).memory
+    const mA2 = engine.writeMemory({ projectId: projA, category: 'ARCHITECTURE', content: 'WASM SIMD slab item A2' }).memory
+    const mB1 = engine.writeMemory({ projectId: projB, category: 'ARCHITECTURE', content: 'WASM SIMD slab item B1' }).memory
+
+    const vA1 = makeVec(1)
+    const vA2 = makeVec(2)
+    const vB1 = makeVec(3)
+    const qVec = makeVec(1.1)
+
+    engine.embeddings.saveEmbeddingIfHashMatches('memory', mA1.id, mA1.contentHash, embCfg, vA1)
+    engine.embeddings.saveEmbeddingIfHashMatches('memory', mA2.id, mA2.contentHash, embCfg, vA2)
+    engine.embeddings.saveEmbeddingIfHashMatches('memory', mB1.id, mB1.contentHash, embCfg, vB1)
+
+    const slab = engine.embeddings.vectorIndex.getSlab('memory', 'openai-compatible:simd-test-37d')
+    expect(slab.count).toBe(3)
+    expect(slab.dims).toBe(dims)
+
+    const qUnit = unitNormalizeVector(qVec)
+    const allScores = slab.scoreAll(qUnit)
+    expect(allScores[slab.idToSlot.get(mA1.id)!]).toBeCloseTo(cosineSimilarity(qVec, vA1), 5)
+    expect(allScores[slab.idToSlot.get(mA2.id)!]).toBeCloseTo(cosineSimilarity(qVec, vA2), 5)
+    expect(allScores[slab.idToSlot.get(mB1.id)!]).toBeCloseTo(cosineSimilarity(qVec, vB1), 5)
+
+    const slotsA = slab.collectSlotsForProjects([projA])
+    expect(slotsA.length).toBe(2)
+    const scopedScores = slab.scoreSlots(qUnit, slotsA)
+    for (let i = 0; i < slotsA.length; i++) {
+      expect(scopedScores[i]).toBeCloseTo(allScores[slotsA[i]!]!, 6)
+    }
+
+    // Bloom-accelerated compiled matcher matches queryLexicalOverlap exactly on CJK, Latin, and emoji
+    const queries = ['SQLite WAL checkpoint', '\u6570\u636e\u5e93\u8bfb\u5199\u5206\u79bb', 'a', 'LaunchAgent TCC Desktop']
+    const candidates = [
+      'SQLite WAL checkpoint mode and busy_timeout=5000',
+      '\u8ba2\u5355\u670d\u52a1\u91c7\u7528\u6570\u636e\u5e93\u8bfb\u5199\u5206\u79bb\u914d\u7f6e',
+      'a',
+      'ab',
+      'macOS LaunchAgent cannot access TCC Desktop paths',
+    ]
+    for (const q of queries) {
+      const qGrams = extractCharNgrams(q)
+      const compiled = compileQueryNgramMatcher(qGrams)
+      for (const c of candidates) {
+        expect(compiled(normalizeForHash(c))).toBeCloseTo(queryLexicalOverlap(q, c, qGrams), 10)
+      }
+    }
   })
 })

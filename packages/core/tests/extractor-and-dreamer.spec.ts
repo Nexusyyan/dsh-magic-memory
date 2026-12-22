@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DreamerScheduler } from '../src/background/dreamer.js'
-import { evaluateClaimSafety, runHousekeep } from '../src/background/dreamer-tasks.js'
+import { evaluateClaimSafety, parseAuditManifest, runHousekeep } from '../src/background/dreamer-tasks.js'
 import {
   EXTRACTOR_SYSTEM_PROMPT,
   GLOBAL_EXTRACTOR_SYSTEM_PROMPT,
@@ -39,7 +39,7 @@ import {
   selectBaselineProjectMemories,
 } from '../src/prompt/builder.js'
 import { isMultiRepoContainerDir } from '../src/storage/project-identity.js'
-import { GLOBAL_PROJECT_ID, type MemoryRecord } from '../src/shared/types.js'
+import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID, type MemoryRecord } from '../src/shared/types.js'
 
 const engines: MemoryEngine[] = []
 const tempDirs: string[] = []
@@ -379,12 +379,12 @@ describe('Dreamer Route-B 2-Task Self-Maintenance (housekeep + curate), Claim-Sa
     const epOld100 = engine.recordEpisode({ sessionId: 's-ep-3', projectId: proj.projectId, startSeq: 1, endSeq: 2, title: '100-day Episode', summary: 'Should become historic', createdAt: now - 100 * 86_400_000 })
     const epResolvedOld = engine.recordEpisode({ sessionId: 's-ep-4', projectId: proj.projectId, status: 'resolved', startSeq: 1, endSeq: 2, title: 'Resolved Old', summary: 'Stays resolved', createdAt: now - 120 * 86_400_000 })
 
-    // Seed old (>30d) and recent session_highlights + old (>14d) failed turn_queue + expired lease
+    // Seed old (>30d) and recent session_highlights + old (>14d) failed (DLQ) & processed turn_queue + expired lease
     engine.recordSessionHighlight('s-old', proj.projectId, 1, 'user', 'Legacy session highlight older than thirty days.')
     engine.storage.db.prepare("UPDATE session_highlights SET created_at = ? WHERE session_id = 's-old'").run(now - 45 * 86_400_000)
     engine.recordSessionHighlight('s-fresh', proj.projectId, 1, 'user', 'Recent session highlight within retention window.')
 
-    const oldTurn = engine.turnQueue.enqueueTurn({
+    const oldFailedTurn = engine.turnQueue.enqueueTurn({
       sourceHarness: 'agy',
       projectId: proj.projectId,
       sessionId: 's-old-turn',
@@ -392,7 +392,20 @@ describe('Dreamer Route-B 2-Task Self-Maintenance (housekeep + curate), Claim-Sa
       assistantResponse: 'Old failed turn reply',
       createdAt: now - 20 * 86_400_000,
     }).item
-    engine.storage.db.prepare("UPDATE turn_queue SET status = 'failed' WHERE id = ?").run(oldTurn.id)
+    engine.storage.db.prepare("UPDATE turn_queue SET status = 'failed' WHERE id = ?").run(oldFailedTurn.id)
+
+    const oldProcessedTurn = engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 's-old-turn-ok',
+      userPrompt: 'Old processed turn prompt',
+      assistantResponse: 'Old processed turn reply',
+      createdAt: now - 20 * 86_400_000,
+    }).item
+    engine.storage.db
+      .prepare("UPDATE turn_queue SET status = 'processed', processed_at = ? WHERE id = ?")
+      .run(now - 20 * 86_400_000, oldProcessedTurn.id)
+
     engine.storage.db
       .prepare("INSERT INTO leases (lease_key, owner_id, owner_pid, expires_at, heartbeat_at) VALUES ('stale:test', 'old-owner', ?, ?, ?)")
       .run(process.pid, now - 60_000, now - 120_000)
@@ -413,10 +426,12 @@ describe('Dreamer Route-B 2-Task Self-Maintenance (housekeep + curate), Claim-Sa
     const remainingHighlights = engine.storage.db.prepare('SELECT session_id FROM session_highlights WHERE project_id = ?').all(proj.projectId) as { session_id: string }[]
     expect(remainingHighlights.map(r => r.session_id)).toEqual(['s-fresh'])
     expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM session_highlights_fts').get()).toEqual({ cnt: 1 })
-    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM turn_queue WHERE id = ?').get(oldTurn.id)).toEqual({ cnt: 0 })
+    // Dead-letter queue preserves `failed` turns while pruning expired `processed` rows
+    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM turn_queue WHERE id = ?').get(oldFailedTurn.id)).toEqual({ cnt: 1 })
+    expect(engine.storage.db.prepare('SELECT COUNT(*) AS cnt FROM turn_queue WHERE id = ?').get(oldProcessedTurn.id)).toEqual({ cnt: 0 })
     expect(engine.storage.db.prepare("SELECT COUNT(*) AS cnt FROM leases WHERE lease_key = 'stale:test'").get()).toEqual({ cnt: 0 })
 
-    // 2. Default runManual executes curate
+    // 2. Default runManual executes curate with per-category watermarks across all 3 dirty categories
     const runs1 = await dreamer.runManual(proj.projectId)
     expect(runs1).toHaveLength(1)
     expect(runs1[0]?.taskName).toBe('curate')
@@ -427,12 +442,27 @@ describe('Dreamer Route-B 2-Task Self-Maintenance (housekeep + curate), Claim-Sa
     expect(engine.getMemory(mCfg2.id)?.supersededById).toBe(mCfg1.id)
     expect(engine.runDoctor().ftsConsistent).toBe(true)
 
-    // 3. Incremental signature gate: immediate second run with 0 new/updated memories skips with 0 LLM calls
+    // 3. Per-category watermarks allow rotating through remaining uncurated categories WITHOUT needing new writes
     const runs2 = await dreamer.runManual(proj.projectId, 'curate')
-    expect(runs2[0]?.status).toBe('skipped')
-    expect(llmCalls).toBe(1)
+    expect(runs2[0]?.status).toBe('success')
+    const runs3 = await dreamer.runManual(proj.projectId, 'curate')
+    expect(runs3[0]?.status).toBe('success')
+    expect(new Set(curatedCategories)).toEqual(new Set(['CONFIG_VALUES', 'PROJECT_RULES', 'CONSTRAINTS']))
+    expect(llmCalls).toBe(3)
 
-    // 4. Standalone runHousekeep also prunes 30d+ highlights deterministically with 0 LLM calls
+    // 4. Once all eligible categories match their per-category watermark, next curate skips with 0 LLM calls
+    const runs4 = await dreamer.runManual(proj.projectId, 'curate')
+    expect(runs4[0]?.status).toBe('skipped')
+    expect(llmCalls).toBe(3)
+
+    // 5. Adding a memory in CONFIG_VALUES re-dirties ONLY CONFIG_VALUES
+    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Another config value added after full rotation.', importance: 70 })
+    const runs5 = await dreamer.runManual(proj.projectId, 'curate')
+    expect(runs5[0]?.status).toBe('success')
+    expect(curatedCategories[curatedCategories.length - 1]).toBe('CONFIG_VALUES')
+    expect(llmCalls).toBe(4)
+
+    // 6. Standalone runHousekeep also prunes 30d+ highlights deterministically with 0 LLM calls
     engine.recordSessionHighlight('s-old-2', proj.projectId, 1, 'assistant', 'Another expired highlight past thirty days.')
     engine.storage.db.prepare("UPDATE session_highlights SET created_at = ? WHERE session_id = 's-old-2'").run(now - 31 * 86_400_000)
     const directLease = engine.leases.acquire(`dream:memory:${proj.projectId}`, 60_000)!
@@ -441,21 +471,192 @@ describe('Dreamer Route-B 2-Task Self-Maintenance (housekeep + curate), Claim-Sa
     expect(hkDirect.ok).toBe(true)
     if (hkDirect.ok) expect(hkDirect.stats.highlightsPruned).toBe(1)
 
-    // 5. Category rotation: new memory unlocks Run 2 and Run 3 -> rotates fairly across all 3 eligible categories
-    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Another config value added after run 1.', importance: 70 })
-    const runs3 = await dreamer.runManual(proj.projectId, 'curate')
-    expect(runs3[0]?.status).toBe('success')
-    expect(curatedCategories).toHaveLength(2)
-    expect(curatedCategories[0]).toBe('CONFIG_VALUES')
-    expect(['PROJECT_RULES', 'CONSTRAINTS']).toContain(curatedCategories[1])
+    dreamer.stop()
+  })
 
-    engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Yet another config value added after run 2.', importance: 70 })
-    const runs4 = await dreamer.runManual(proj.projectId, 'curate')
-    expect(runs4[0]?.status).toBe('success')
-    expect(curatedCategories).toHaveLength(3)
-    expect(new Set(curatedCategories)).toEqual(new Set(['CONFIG_VALUES', 'PROJECT_RULES', 'CONSTRAINTS']))
-    expect(llmCalls).toBe(3)
+  it('closes all Dreamer curate blind spots: small categories (2 items), large categories (>50 chunked), global USER_PROFILE, and >10 projects fair round-robin', async () => {
+    const seenChunkSizes: number[] = []
+    const curatedProjects = new Set<string>()
+    const llm = makeMockAdapter((sys, user) => {
+      const ids = Array.from(user.matchAll(/<memory id="(\d+)"/g)).map(m => Number(m[1]!))
+      seenChunkSizes.push(ids.length)
+      if (sys.includes('USER_PROFILE')) curatedProjects.add(GLOBAL_PROJECT_ID)
+      return '<curate></curate>'
+    })
 
+    const engine = new MemoryEngine(
+      { dbPath: ':memory:', dreamer: { enabled: true, auditEnabled: false } },
+      { llmAdapter: llm, defaultHarness: 'agy' },
+    )
+    engines.push(engine)
+
+    // 1. Large category (65 items) -> chunked into 50 + 15 (zero 60-item truncation)
+    const bigProj = engine.upsertProject('proj-big', 'BigRepo', '/big')
+    for (let i = 1; i <= 65; i++) {
+      engine.writeMemory({
+        projectId: bigProj.projectId,
+        category: 'ARCHITECTURE',
+        content: `Distinct subsystem module architecture invariant #${i} with unique component token alpha_${i}.`,
+        importance: 70,
+      })
+    }
+    const dreamer = new DreamerScheduler(engine, llm)
+    const bigRuns = await dreamer.runManual(bigProj.projectId, 'curate')
+    expect(bigRuns[0]?.status).toBe('success')
+    expect(bigRuns[0]?.itemsProcessed).toBe(65)
+    expect(seenChunkSizes).toEqual([50, 15])
+
+    // 2. Small category (2 items) and global USER_PROFILE (2 items) are both eligible
+    const smallProj = engine.upsertProject('proj-small', 'SmallRepo', '/small')
+    engine.writeMemory({ projectId: smallProj.projectId, category: 'NAMING', content: 'Prefix internal helpers with mm_.', importance: 70 })
+    engine.writeMemory({ projectId: smallProj.projectId, category: 'NAMING', content: 'Keep CLI subcommands kebab-case.', importance: 70 })
+    expect(engine.computeTaskBacklog(smallProj.projectId, 'curate')).toBe(2)
+
+    engine.writeMemory({ projectId: GLOBAL_PROJECT_ID, scope: 'global', category: 'USER_PROFILE', content: 'Always respond in Simplified Chinese.', importance: 90, pinned: true })
+    engine.writeMemory({ projectId: GLOBAL_PROJECT_ID, scope: 'global', category: 'USER_PROFILE', content: 'Use pure ASCII inside source files.', importance: 85 })
+    expect(engine.computeTaskBacklog(GLOBAL_PROJECT_ID, 'curate')).toBe(2)
+    const globalCurate = await dreamer.runManual(GLOBAL_PROJECT_ID, 'curate')
+    expect(globalCurate[0]?.status).toBe('success')
+    expect(globalCurate[0]?.itemsProcessed).toBe(2)
+    expect(curatedProjects.has(GLOBAL_PROJECT_ID)).toBe(true)
+
+    // 3. Fair round-robin across >10 projects reaches projects ranked beyond #10 across ticks
+    for (let p = 1; p <= 12; p++) {
+      const pid = `proj-rr-${p}`
+      engine.upsertProject(pid, `Repo ${p}`, `/rr-${p}`)
+      engine.writeMemory({ projectId: pid, category: 'CONFIG_VALUES', content: `Port binding for service ${p} is ${8000 + p}.`, importance: 65 })
+      engine.writeMemory({ projectId: pid, category: 'CONFIG_VALUES', content: `Timeout budget for service ${p} is ${p * 10}s.`, importance: 65 })
+    }
+    const touchedProjects = new Set<string>()
+    for (let tickIdx = 0; tickIdx < 5; tickIdx++) {
+      const runs = await dreamer.tick()
+      for (const r of runs) {
+        if (r.taskName === 'curate' && r.status === 'success') touchedProjects.add(r.projectId)
+      }
+    }
+    expect(touchedProjects.size).toBeGreaterThanOrEqual(12)
+    expect(touchedProjects.has('proj-rr-12')).toBe(true)
+    dreamer.stop()
+  })
+
+  it('executes full per-memory deep audit across batches, resolves cross-category merges, protects pinned rules via stale downgrade, and supports "*" all-project audit', async () => {
+    expect(parseAuditManifest('no xml')).toBeNull()
+    const parsedSample = parseAuditManifest(
+      '<audit><verdict id="1" action="verified" /><verdict id="2" action="stale">Needs check</verdict></audit>',
+    )
+    expect(parsedSample).toHaveLength(2)
+    expect(parsedSample?.[0]).toMatchObject({ id: 1, action: 'verified' })
+    expect(parsedSample?.[1]).toMatchObject({ id: 2, action: 'stale', text: 'Needs check' })
+
+    const seenEfforts: Array<string | undefined> = []
+    const seenBatches: number[] = []
+    let auditPromptSawEpisodes = false
+    let auditPromptSawSibling = false
+
+    const engine = new MemoryEngine({
+      dbPath: ':memory:',
+      dreamer: { enabled: true, auditEnabled: true, auditEffort: 'xhigh' },
+    })
+    engines.push(engine)
+
+    const proj = engine.upsertProject('proj-audit', 'AuditMain', '/audit-main')
+    const sibling = engine.upsertProject('proj-sibling', 'SiblingApp', '/sibling-app')
+    engine.writeMemory({ projectId: sibling.projectId, category: 'CONFIG_VALUES', content: 'Sibling port is 4444.', importance: 70 })
+    engine.writeMemory({ projectId: GLOBAL_PROJECT_ID, scope: 'global', category: 'USER_PROFILE', content: 'User prefers dark theme.', importance: 85, pinned: true })
+
+    engine.recordEpisode({
+      sessionId: 'sess-ep-audit',
+      projectId: proj.projectId,
+      startSeq: 1,
+      endSeq: 4,
+      title: 'Migrated telemetry port from 7070 to 9090',
+      summary: 'Switched collector listener from 7070 to 9090 and removed legacy adapter.',
+      keyDecisions: ['New telemetry port is 9090'],
+    })
+
+    const mKeep = engine.writeMemory({ projectId: proj.projectId, category: 'ARCHITECTURE', content: 'Core engine uses SQLite WAL with zero native addons.', importance: 90 }).memory
+    const mCrossDup = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Database runs SQLite WAL mode with zero native C++ bindings.', importance: 65 }).memory
+    const mUpdate = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Telemetry collector port is 7070.', importance: 75 }).memory
+    const mArchive = engine.writeMemory({ projectId: proj.projectId, category: 'CONFIG_VALUES', content: 'Temporary benchmark output was 42ms on Tuesday.', importance: 40 }).memory
+    const mPinnedRule = engine.writeMemory({ projectId: proj.projectId, category: 'PROJECT_RULES', content: 'Never commit unmasked API keys to the repository.', importance: 95, pinned: true }).memory
+    const mConflictA = engine.writeMemory({ projectId: proj.projectId, category: 'CONSTRAINTS', content: 'Worker pool size is capped at 2 threads.', importance: 80 }).memory
+    const mConflictB = engine.writeMemory({ projectId: proj.projectId, category: 'CONSTRAINTS', content: 'Worker pool size must be at least 8 threads.', importance: 80 }).memory
+
+    // Add 17 more memories so total active = 24 (> 20 batch size -> forces 2 audit batches)
+    for (let i = 1; i <= 17; i++) {
+      engine.writeMemory({
+        projectId: proj.projectId,
+        category: 'NAMING',
+        content: `Naming rule #${i}: module suffix convention _svc_${i}.`,
+        importance: 60,
+      })
+    }
+
+    const auditAdapter: AuxiliaryLlmAdapter = {
+      name: 'mock-audit',
+      resolveRoute: async () => ({ provider: 'mock-smart', model: 'smart-reasoner-high' }),
+      complete: async params => {
+        seenEfforts.push(params.reasoningEffort)
+        if (params.userPrompt.includes('Migrated telemetry port from 7070 to 9090')) auditPromptSawEpisodes = true
+        if (params.userPrompt.includes('SiblingApp')) auditPromptSawSibling = true
+        const batchBlock = /<batch_to_audit[^>]*>([\s\S]*?)<\/batch_to_audit>/.exec(params.userPrompt)?.[1] ?? ''
+        const batchIds = Array.from(batchBlock.matchAll(/<memory id="(\d+)"/g)).map(m => Number(m[1]!))
+        seenBatches.push(batchIds.length)
+
+        const lines: string[] = ['<audit>']
+        for (const id of batchIds) {
+          if (id === mCrossDup.id) {
+            lines.push(`  <verdict id="${id}" action="merge" target="${mKeep.id}">Core engine uses SQLite WAL mode with zero native C++ addons.</verdict>`)
+          } else if (id === mUpdate.id) {
+            lines.push(`  <verdict id="${id}" action="update" consolidation="false">Telemetry collector port is 9090 (migrated from 7070).</verdict>`)
+          } else if (id === mArchive.id) {
+            lines.push(`  <verdict id="${id}" action="archive">Ephemeral one-off benchmark output</verdict>`)
+          } else if (id === mPinnedRule.id) {
+            // Attempting to archive a pinned PROJECT_RULES entry must safely downgrade to stale
+            lines.push(`  <verdict id="${id}" action="archive">Testing safety downgrade on protected rule</verdict>`)
+          } else if (id === mConflictA.id) {
+            lines.push(`  <verdict id="${id}" action="conflict" with="${mConflictB.id}">Contradicts worker pool cap in #${mConflictB.id}</verdict>`)
+          } else {
+            lines.push(`  <verdict id="${id}" action="verified" />`)
+          }
+        }
+        lines.push('</audit>')
+        return { ok: true, text: lines.join('\n'), route: params.route ?? { provider: 'mock-smart', model: 'smart-reasoner-high' } }
+      },
+    }
+
+    const dreamer = new DreamerScheduler(engine, auditAdapter)
+    expect(engine.computeTaskBacklog(proj.projectId, 'audit')).toBe(24)
+
+    const runs = await dreamer.runManual(proj.projectId, 'audit')
+    expect(runs).toHaveLength(1)
+    expect(runs[0]?.status).toBe('success')
+    expect(runs[0]?.modelUsed).toBe('mock-smart/smart-reasoner-high')
+    expect(seenBatches).toEqual([20, 4])
+    expect(seenEfforts).toEqual(['xhigh', 'xhigh'])
+    expect(auditPromptSawEpisodes).toBe(true)
+    expect(auditPromptSawSibling).toBe(true)
+
+    expect(engine.getMemory(mKeep.id)?.verificationState).toBe('verified')
+    expect(engine.getMemory(mKeep.id)?.content).toContain('zero native C++ addons')
+    expect(engine.getMemory(mCrossDup.id)?.status).toBe('superseded')
+    expect(engine.getMemory(mUpdate.id)?.content).toContain('9090')
+    expect(engine.getMemory(mUpdate.id)?.verificationState).toBe('verified')
+    expect(engine.getMemory(mArchive.id)?.status).toBe('archived')
+    // Protected pinned rule stays active and is downgraded to stale instead of silently dropped or deleted
+    expect(engine.getMemory(mPinnedRule.id)?.status).toBe('active')
+    expect(engine.getMemory(mPinnedRule.id)?.verificationState).toBe('stale')
+    expect(engine.getMemory(mConflictA.id)?.verificationState).toBe('conflict')
+    expect(engine.getMemory(mConflictB.id)?.verificationState).toBe('conflict')
+
+    // After full audit, scheduled backlog is 0 (even with stale/conflict stamped with fresh lastVerifiedAt)
+    expect(engine.computeTaskBacklog(proj.projectId, 'audit')).toBe(0)
+
+    // Manual "*" audit covers ALL projects + global profile in one call
+    const allRuns = await dreamer.runManual(ALL_PROJECTS_SCOPE, 'audit')
+    expect(allRuns.map(r => r.projectId).sort()).toEqual([GLOBAL_PROJECT_ID, proj.projectId, sibling.projectId].sort())
+    expect(engine.getMemory(engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'global' })[0]!.id)?.verificationState).toBe('verified')
+    expect(engine.runDoctor().ftsConsistent).toBe(true)
     dreamer.stop()
   })
 })
@@ -756,14 +957,20 @@ describe('Prompt builder pure functions (KV-cache-stable baseline & auto-search 
       engine.listMemories({ projectId: GLOBAL_PROJECT_ID, scope: 'all', status: 'all' }),
     ).toHaveLength(1)
 
-    // Dreamer manual runs on __global__ run pure-SQL housekeep with 0 LLM calls and skip curate
+    // Dreamer manual runs on __global__ support housekeep, curate, and audit
     const dreamer = new DreamerScheduler(
       engine,
-      makeMockAdapter(() => ''),
+      makeMockAdapter((sys) => (sys.includes('<audit>') ? `<audit><verdict id="${normalized.memory.id}" action="verified" /></audit>` : '<curate></curate>')),
     )
-    const globalRuns = await dreamer.runManual(GLOBAL_PROJECT_ID)
-    expect(globalRuns.map(r => r.taskName)).toEqual(['housekeep'])
-    expect(await dreamer.runManual(GLOBAL_PROJECT_ID, 'curate')).toEqual([])
+    const globalHk = await dreamer.runManual(GLOBAL_PROJECT_ID, 'housekeep')
+    expect(globalHk.map(r => r.taskName)).toEqual(['housekeep'])
+    const globalCurate = await dreamer.runManual(GLOBAL_PROJECT_ID, 'curate')
+    expect(globalCurate[0]?.taskName).toBe('curate')
+    expect(globalCurate[0]?.status).toBe('skipped') // only 1 memory (< minCategoryCurateItems=2)
+    const globalAudit = await dreamer.runManual(GLOBAL_PROJECT_ID, 'audit')
+    expect(globalAudit[0]?.taskName).toBe('audit')
+    expect(globalAudit[0]?.status).toBe('success')
+    expect(engine.getMemory(normalized.memory.id)?.verificationState).toBe('verified')
     expect(engine.runDoctor().ftsConsistent).toBe(true)
   })
 

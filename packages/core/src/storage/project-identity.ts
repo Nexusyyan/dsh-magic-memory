@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -22,6 +22,17 @@ export interface ResolvedProjectIdentity {
 }
 
 const CONTAINER_SCAN_MAX_ENTRIES = 64
+
+function hasGitMarkerUpwards(startDir: string): boolean {
+  let current = resolve(startDir)
+  for (let depth = 0; depth < 64; depth++) {
+    if (existsSync(join(current, '.git'))) return true
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return false
+}
 const CONTAINER_SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'target', '.git', '.venv', 'vendor'])
 const MACOS_TCC_PROTECTED_SUBDIRS = ['Desktop', 'Documents', 'Downloads'] as const
 
@@ -162,6 +173,16 @@ export class ProjectIdentityResolver {
     return fallback
   }
 
+  /** Return a live cached identity without spawning git or scanning disk, or null on miss. */
+  getCached(cwd: string): ResolvedProjectIdentity | null {
+    const canonical = normalizeCanonicalPath(cwd || process.cwd())
+    const cached = this.cache.get(canonical)
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.identity
+    }
+    return null
+  }
+
   /** Synchronous deterministic fallback (uses cached identity if present, else `dir:<hash>`). */
   resolveSync(cwd: string): ResolvedProjectIdentity {
     const canonical = normalizeCanonicalPath(cwd || process.cwd())
@@ -174,6 +195,7 @@ export class ProjectIdentityResolver {
   }
 
   private async probeGit(cwd: string): Promise<{ rootCommit: string; topLevel: string } | null> {
+    if (!hasGitMarkerUpwards(cwd)) return null
     try {
       const opts = { cwd, timeout: GIT_TIMEOUT_MS, windowsHide: true }
       const [rootRes, topRes] = await Promise.all([

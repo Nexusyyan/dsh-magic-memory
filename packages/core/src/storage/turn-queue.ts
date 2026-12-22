@@ -10,6 +10,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { redactSecrets } from '../search/tokenizer.js'
 import type { BatchClaim, HarnessId, TurnQueueItem, TurnQueueStats, TurnQueueStatus } from '../shared/types.js'
 import type { MemoryDatabase } from './database.js'
 
@@ -63,9 +64,9 @@ export class TurnQueueManager {
   constructor(private readonly storage: MemoryDatabase) {}
 
   enqueueTurn(input: EnqueueTurnInput): EnqueueTurnResult {
-    const userPrompt = truncateHeadTail(input.userPrompt.trim(), MAX_TURN_FIELD_CHARS)
-    const assistantResponse = truncateHeadTail(input.assistantResponse.trim(), MAX_TURN_FIELD_CHARS)
-    const toolSummary = truncateHeadTail((input.toolSummary ?? '').trim(), MAX_TURN_FIELD_CHARS)
+    const userPrompt = truncateHeadTail(redactSecrets(input.userPrompt.trim()), MAX_TURN_FIELD_CHARS)
+    const assistantResponse = truncateHeadTail(redactSecrets(input.assistantResponse.trim()), MAX_TURN_FIELD_CHARS)
+    const toolSummary = truncateHeadTail(redactSecrets((input.toolSummary ?? '').trim()), MAX_TURN_FIELD_CHARS)
     const eventId = input.eventId?.trim() || null
     const now = input.createdAt ?? Date.now()
     const contentHash = computeTurnHash(input.sourceHarness, input.projectId, input.sessionId, userPrompt, assistantResponse, toolSummary)
@@ -178,6 +179,43 @@ export class TurnQueueManager {
          WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
       ).run(extractedSummary ?? null, now, batchId, leaseToken).changes,
     ))
+  }
+
+  /**
+   * Acknowledge only `includedTurnIds` as `processed` and cleanly release any remaining
+   * claimed turns in the batch back to `pending` (restoring `attempt_count` since they
+   * were deferred by prompt budget rather than failed).
+   */
+  acknowledgePartialBatch(
+    batchId: string,
+    leaseToken: string,
+    includedTurnIds: readonly number[],
+    extractedSummary?: string,
+    now: number = Date.now(),
+  ): { readonly acknowledged: number; readonly deferredToPending: number } {
+    return this.storage.transaction(() => {
+      const uniqueIds = Array.from(new Set(includedTurnIds.filter(id => Number.isInteger(id) && id > 0)))
+      let acknowledged = 0
+      if (uniqueIds.length > 0) {
+        const ph = uniqueIds.map(() => '?').join(', ')
+        acknowledged = Number(
+          this.storage.db.prepare(
+            `UPDATE turn_queue
+             SET status = 'processed', lease_token = NULL, lease_expires_at = NULL, error = NULL, extracted_summary = ?, processed_at = ?
+             WHERE batch_id = ? AND lease_token = ? AND status = 'claimed' AND id IN (${ph})`,
+          ).run(extractedSummary ?? null, now, batchId, leaseToken, ...uniqueIds).changes,
+        )
+      }
+      const deferredToPending = Number(
+        this.storage.db.prepare(
+          `UPDATE turn_queue
+           SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+               attempt_count = MAX(0, attempt_count - 1)
+           WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
+        ).run(batchId, leaseToken).changes,
+      )
+      return { acknowledged, deferredToPending }
+    })
   }
 
   releaseBatch(batchId: string, leaseToken: string, errorMessage: string, maxAttempts: number = MAX_TURN_ATTEMPTS): { releasedToPending: number; markedFailed: number } {

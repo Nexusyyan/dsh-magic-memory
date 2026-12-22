@@ -2,24 +2,28 @@
  * Host-agnostic process-wide Dreamer scheduler with conflict-domain leases,
  * cheap backlog gates, hot retries (up to 3x on failure), and heartbeat renewal.
  *
- * Route-B 2-task Dreamer:
+ * 3-task Dreamer:
  * - `housekeep`: pure-SQL maintenance (0 LLM calls, every 6h).
- * - `curate`: Phase A SQL housekeep + incremental watermark gate + category-rotating LLM curation (every 12h).
+ * - `curate`: Phase A SQL housekeep + per-category watermark + chunked LLM curation across all projects & global profile (every 12h).
+ * - `audit`: periodic & on-demand full per-memory deep audit using a dedicated smarter/higher-effort model route (every 24h on due items).
  */
 
 import { getDreamTaskIntervalMinutes, INTERNAL_CONFIG } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import type { AuxiliaryLlmAdapter } from '../llm/adapter.js'
 import {
+  ALL_PROJECTS_SCOPE,
   DREAM_TASK_NAMES,
-  GLOBAL_PROJECT_ID,
   type DreamRunRecord,
   type DreamTaskName,
 } from '../shared/types.js'
-import { DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS } from '../storage/leases.js'
+import { DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, startLeaseHeartbeat } from '../storage/leases.js'
 import { executeDreamTask } from './dreamer-tasks.js'
 
 const MAX_TASK_RETRIES = 3
+export const PRE_DREAMER_SNAPSHOT_TAG = 'pre-dreamer'
+export const PRE_DREAMER_SNAPSHOT_WINDOW_MS = 6 * 3_600_000
+export const PRE_DREAMER_SNAPSHOT_MAX_KEEP = 20
 
 export interface DreamerLogger {
   warn?(message: string, ...args: unknown[]): void
@@ -66,7 +70,7 @@ export class DreamerScheduler {
     this.stopTimer?.()
   }
 
-  /** Run due `housekeep` and `curate` tasks across recently active projects. */
+  /** Run due `housekeep`, `curate`, and `audit` tasks fairly across ALL registered projects + global profile. */
   async tick(signal?: AbortSignal): Promise<DreamRunRecord[]> {
     const cfg = this.engine.getConfig()
     if (!cfg.enabled || !cfg.dreamer.enabled || this.ticking || this.engine.storage.isClosed()) {
@@ -75,13 +79,32 @@ export class DreamerScheduler {
     this.ticking = true
     const runs: DreamRunRecord[] = []
     try {
-      for (const proj of this.engine.listProjects().slice(0, 10)) {
+      const allProjects = this.engine.listProjects({ includeGlobal: true })
+      const schedRows = this.engine.storage.db
+        .prepare('SELECT project_id, MAX(COALESCE(last_run_at, 0)) AS latest_run FROM dream_task_schedule GROUP BY project_id')
+        .all() as { project_id: string; latest_run: number }[]
+      const latestRunByProj = new Map(schedRows.map(r => [r.project_id, Number(r.latest_run ?? 0)]))
+
+      // Fair round-robin: never-maintained and least-recently-maintained projects first
+      const orderedProjects = [...allProjects].sort(
+        (a, b) => (latestRunByProj.get(a.projectId) ?? 0) - (latestRunByProj.get(b.projectId) ?? 0) || b.lastActiveAt - a.lastActiveAt,
+      )
+
+      let llmTasksExecuted = 0
+      for (const proj of orderedProjects) {
         if (signal?.aborted || this.engine.getLifecycleSignal().aborted) break
         for (const taskName of DREAM_TASK_NAMES) {
           if (signal?.aborted || this.engine.getLifecycleSignal().aborted) break
+          if (taskName === 'audit' && !cfg.dreamer.auditEnabled) continue
+          if (taskName !== 'housekeep' && llmTasksExecuted >= INTERNAL_CONFIG.dreamerMaxLlmTasksPerTick) continue
           if (!this.isTaskDue(proj.projectId, taskName)) continue
           const rec = await this.runSingleTask(proj.projectId, taskName, 'scheduled', signal)
-          if (rec) runs.push(rec)
+          if (rec) {
+            runs.push(rec)
+            if (taskName !== 'housekeep' && rec.modelUsed !== null) {
+              llmTasksExecuted += 1
+            }
+          }
         }
       }
       return runs
@@ -90,16 +113,24 @@ export class DreamerScheduler {
     }
   }
 
-  /** Manual execution (`/ctx-dream [task]`, MCP tool, or Dashboard button). */
+  /** Manual execution (`/ctx-dream [task]`, MCP tool, CLI, or Dashboard button). Supports `projectId === '*'` for all projects + global. */
   async runManual(
     projectId: string,
     taskName?: DreamTaskName,
     signal?: AbortSignal,
   ): Promise<DreamRunRecord[]> {
-    const isGlobalOnly = projectId === GLOBAL_PROJECT_ID
-    const tasks: readonly DreamTaskName[] = isGlobalOnly
-      ? (!taskName || taskName === 'housekeep' ? ['housekeep'] : [])
-      : (taskName ? [taskName] : ['curate'])
+    if (projectId === ALL_PROJECTS_SCOPE) {
+      const targetTask: DreamTaskName = taskName ?? 'curate'
+      const results: DreamRunRecord[] = []
+      for (const proj of this.engine.listProjects({ includeGlobal: true })) {
+        if (signal?.aborted || this.engine.getLifecycleSignal().aborted) break
+        const rec = await this.runSingleTask(proj.projectId, targetTask, 'manual', signal)
+        if (rec) results.push(rec)
+      }
+      return results
+    }
+
+    const tasks: readonly DreamTaskName[] = taskName ? [taskName] : ['curate']
     const results: DreamRunRecord[] = []
     for (const t of tasks) {
       if (signal?.aborted) break
@@ -110,6 +141,7 @@ export class DreamerScheduler {
   }
 
   private isTaskDue(projectId: string, taskName: DreamTaskName): boolean {
+    if (taskName === 'audit' && !this.engine.getConfig().dreamer.auditEnabled) return false
     const intervalMinutes = getDreamTaskIntervalMinutes(taskName)
     if (intervalMinutes <= 0) return false
     if (this.engine.computeTaskBacklog(projectId, taskName) <= 0) return false
@@ -120,6 +152,25 @@ export class DreamerScheduler {
     if (!row) return true
     if (row.consecutive_failures > 0 && row.consecutive_failures < MAX_TASK_RETRIES) return true
     return row.next_due_at === null || row.next_due_at <= Date.now()
+  }
+
+  private ensurePreDreamerSnapshot(): void {
+    if (this.engine.storage.path === ':memory:' || this.engine.storage.readOnly || !this.engine.snapshots.snapshotsDir) {
+      return
+    }
+    try {
+      const now = Date.now()
+      const hasRecent = this.engine.snapshots.listSnapshots().some(
+        snap =>
+          (snap.tag === PRE_DREAMER_SNAPSHOT_TAG || snap.tag.startsWith(`${PRE_DREAMER_SNAPSHOT_TAG}-`))
+          && now - snap.createdAt < PRE_DREAMER_SNAPSHOT_WINDOW_MS,
+      )
+      if (!hasRecent) {
+        this.engine.snapshots.createSnapshot(PRE_DREAMER_SNAPSHOT_TAG, PRE_DREAMER_SNAPSHOT_MAX_KEEP)
+      }
+    } catch (err) {
+      this.logger?.warn?.('[magic-memory] pre-dreamer snapshot failed:', err)
+    }
   }
 
   private async runSingleTask(
@@ -141,8 +192,7 @@ export class DreamerScheduler {
     if (!lease) return null
 
     const startedAt = Date.now()
-    const heartbeat = setInterval(() => lease.renew(DEFAULT_LEASE_TTL_MS), DEFAULT_LEASE_HEARTBEAT_MS)
-    heartbeat.unref?.()
+    const stopHeartbeat = startLeaseHeartbeat(lease, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS)
 
     try {
       const combinedSignal = signal
@@ -157,6 +207,9 @@ export class DreamerScheduler {
         taskName,
         trigger,
         lease,
+        onBeforeLlmCall: taskName === 'curate' || taskName === 'audit'
+          ? () => this.ensurePreDreamerSnapshot()
+          : undefined,
         signal: combinedSignal,
       })
 
@@ -173,7 +226,7 @@ export class DreamerScheduler {
         outcome,
       })
     } finally {
-      clearInterval(heartbeat)
+      stopHeartbeat()
       lease.release()
     }
   }

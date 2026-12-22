@@ -7,6 +7,7 @@
 import type { EmbeddingConfig } from '../config.js'
 import type { MemoryDatabase } from '../storage/database.js'
 import { computeContentHash } from './tokenizer.js'
+import { InMemoryVectorIndex } from './vector-index.js'
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<{
   readonly ok: boolean
@@ -44,6 +45,13 @@ type EmbedRequestOutcome =
 
 const MAX_VECTOR_JOB_ATTEMPTS = 5
 const CONNECTIVITY_PROBE_TEXT = 'Magic Memory embedding connectivity check'
+const QUERY_EMBED_CACHE_MAX = 256
+const QUERY_EMBED_CACHE_TTL_MS = 10 * 60_000
+
+interface QueryEmbedCacheEntry {
+  readonly vector: Float32Array
+  readonly expiresAt: number
+}
 
 export function serializeVector(vector: Float32Array): Uint8Array {
   return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength).slice()
@@ -57,11 +65,27 @@ export function deserializeVector(blob: Uint8Array): Float32Array {
 }
 
 export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
-  if (a.length === 0 || a.length !== b.length) return 0
+  const len = a.length
+  if (len === 0 || len !== b.length) return 0
   let dot = 0
   let normA = 0
   let normB = 0
-  for (let i = 0; i < a.length; i++) {
+  const end4 = len & ~3
+  let i = 0
+  for (; i < end4; i += 4) {
+    const a0 = a[i]!
+    const b0 = b[i]!
+    const a1 = a[i + 1]!
+    const b1 = b[i + 1]!
+    const a2 = a[i + 2]!
+    const b2 = b[i + 2]!
+    const a3 = a[i + 3]!
+    const b3 = b[i + 3]!
+    dot += a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+    normA += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3
+    normB += b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3
+  }
+  for (; i < len; i++) {
     const va = a[i]!
     const vb = b[i]!
     dot += va * vb
@@ -124,13 +148,20 @@ export function providerModelKey(config: Readonly<EmbeddingConfig>): string {
 }
 
 export class EmbeddingService {
+  readonly vectorIndex: InMemoryVectorIndex
   private readonly fetchImpl: FetchLike
+  private readonly queryCache = new Map<string, QueryEmbedCacheEntry>()
 
   constructor(
     private readonly storage: MemoryDatabase,
     fetchImpl: FetchLike = globalThis.fetch as unknown as FetchLike,
   ) {
     this.fetchImpl = fetchImpl
+    this.vectorIndex = new InMemoryVectorIndex(storage)
+  }
+
+  clearQueryCache(): void {
+    this.queryCache.clear()
   }
 
   isConfigured(config: Readonly<EmbeddingConfig>): boolean {
@@ -255,6 +286,7 @@ export class EmbeddingService {
           deleted += 1
         }
       })
+      this.vectorIndex.invalidate()
     }
 
     for (let i = 0; i < upsertItems.length; i += batchSize) {
@@ -375,11 +407,41 @@ export class EmbeddingService {
   async embedItems(
     items: readonly EmbedInputItem[],
     config: Readonly<EmbeddingConfig>,
-    options: { readonly purpose?: EmbedPurpose; readonly signal?: AbortSignal } = {},
+    options: { readonly purpose?: EmbedPurpose; readonly signal?: AbortSignal; readonly bypassCache?: boolean } = {},
   ): Promise<Float32Array[] | null> {
     if (!this.isConfigured(config) || items.length === 0) return null
-    const res = await this.requestEmbeddings(items, config, options.purpose ?? 'document', options.signal)
-    return res.ok ? res.vectors : null
+    const purpose = options.purpose ?? 'document'
+    const cacheable = purpose === 'query' && items.length === 1 && options.bypassCache !== true
+    let cacheKey = ''
+    if (cacheable) {
+      const normalizedEndpoint = config.endpoint.trim().replace(/\/+$/, '')
+      cacheKey = `${providerModelKey(config)}\0${normalizedEndpoint}\0${items[0]!.text}`
+      const hit = this.queryCache.get(cacheKey)
+      if (hit) {
+        if (hit.expiresAt > Date.now()) {
+          // Refresh LRU order
+          this.queryCache.delete(cacheKey)
+          this.queryCache.set(cacheKey, hit)
+          return [hit.vector]
+        }
+        this.queryCache.delete(cacheKey)
+      }
+    }
+
+    const res = await this.requestEmbeddings(items, config, purpose, options.signal)
+    if (!res.ok) return null
+
+    if (cacheable && res.vectors[0]) {
+      if (this.queryCache.size >= QUERY_EMBED_CACHE_MAX) {
+        const oldestKey = this.queryCache.keys().next().value
+        if (oldestKey !== undefined) this.queryCache.delete(oldestKey)
+      }
+      this.queryCache.set(cacheKey, {
+        vector: res.vectors[0],
+        expiresAt: Date.now() + QUERY_EMBED_CACHE_TTL_MS,
+      })
+    }
+    return res.vectors
   }
 
   private async postJsonWithTimeout(
@@ -391,14 +453,30 @@ export class EmbeddingService {
   ): Promise<{ readonly ok: true; readonly json: unknown } | { readonly ok: false; readonly error: string }> {
     const timeoutController = new AbortController()
     const timer = setTimeout(() => timeoutController.abort(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs)
+    timer.unref?.()
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
+    let onAbort: (() => void) | null = null
     try {
-      const response = await this.fetchImpl(url, {
+      const abortPromise = new Promise<never>((_, reject) => {
+        const fail = () => {
+          const reason = combinedSignal.reason
+          reject(reason instanceof Error ? reason : new Error(String(reason || `Timed out after ${timeoutMs}ms`)))
+        }
+        if (combinedSignal.aborted) {
+          fail()
+          return
+        }
+        onAbort = fail
+        combinedSignal.addEventListener('abort', fail, { once: true })
+      })
+      const fetchPromise = this.fetchImpl(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
         signal: combinedSignal,
       })
+      void fetchPromise.catch(() => undefined)
+      const response = await Promise.race([fetchPromise, abortPromise])
       if (!response.ok) {
         let detail = ''
         try {
@@ -409,11 +487,14 @@ export class EmbeddingService {
         }
         return { ok: false, error: `HTTP ${response.status} ${response.statusText ?? ''}${detail}`.trim() }
       }
-      return { ok: true, json: await response.json() }
+      const jsonPromise = response.json()
+      void jsonPromise.catch(() => undefined)
+      return { ok: true, json: await Promise.race([jsonPromise, abortPromise]) }
     } catch (err: unknown) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     } finally {
       clearTimeout(timer)
+      if (onAbort) combinedSignal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -522,6 +603,7 @@ export class EmbeddingService {
            dims = excluded.dims, vector_blob = excluded.vector_blob, updated_at = excluded.updated_at`,
       )
       .run(targetKind, targetId, providerModelKey(config), expectedHash, vector.length, serializeVector(vector), now)
+    this.vectorIndex.invalidate(targetKind)
     return true
   }
 

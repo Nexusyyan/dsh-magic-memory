@@ -3,7 +3,14 @@
  * Shared across DSH, AGY, and MCP Daemon for baseline snapshots and Auto-Search hints.
  */
 
-import { CJK_CHAR_RE, computeNearDuplicateSimilarity, estimateTokens } from '../search/tokenizer.js'
+import { DEDUP_THRESHOLDS } from '../config.js'
+import {
+  CJK_CHAR_RE,
+  estimateTokens,
+  extractCharNgrams,
+  extractFtsQueryTerms,
+  setJaccard,
+} from '../search/tokenizer.js'
 import {
   CATEGORY_PRIORITY,
   type MemoryRecord,
@@ -29,7 +36,6 @@ const MIN_ARCH_IMP = 82
 const MAX_ARCH_ITEMS = 3
 const MIN_CONSTRAINTS_FLOOR = 3
 const MIN_ARCH_FLOOR = 2
-const DEDUP_THRESHOLD = 0.65
 const MAX_PROJECT_ITEMS = 12
 const MAX_ITEM_CHARS = 360
 
@@ -80,6 +86,36 @@ const BRACKET_BLOCK_RE = /\{[^{}]*\}|\[[^\[\]]*\]/g
 const KV_TOKEN_RE = /\b[A-Za-z_][A-Za-z0-9_.-]*=[^\s|,;)\]}>]+/g
 const IDENT_LABEL_RE = /\b[A-Za-z_][A-Za-z0-9_.-]*:/g
 const PROSE_WORD_RE = /[A-Za-z]{2,}/g
+const PROMPT_BOUNDARY_TAG_RE =
+  /<(\/?\s*(?:magic-memory-baseline|project-memory|user-profile|memory-recall-hint|memory-updates)\b[^>]*)>/gi
+const DANGLING_BOUNDARY_TAG_RE =
+  /<(\/?\s*(?:magic-memory-baseline|project-memory|user-profile|memory-recall-hint|memory-updates)\b)/gi
+
+/** Neutralize XML tags that could prematurely close or spoof Magic Memory prompt envelopes. */
+export function sanitizePromptEnvelopeText(raw: string): string {
+  return raw
+    .replace(PROMPT_BOUNDARY_TAG_RE, '&lt;$1&gt;')
+    .replace(DANGLING_BOUNDARY_TAG_RE, '&lt;$1')
+}
+
+function escapeXmlAttr(raw: string): string {
+  return raw.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/**
+ * Baseline admission safety gate:
+ * - Strictly excludes `conflict` and `stale` memories from session baseline injection.
+ * - Excludes unverified `extractor` memories until audited/verified or confirmed.
+ */
+export function isBaselineEligibleMemory(memory: MemoryRecord): boolean {
+  if (memory.verificationState === 'conflict' || memory.verificationState === 'stale') {
+    return false
+  }
+  if (memory.sourceKind === 'extractor' && memory.verificationState === 'unverified') {
+    return false
+  }
+  return true
+}
 
 /**
  * General structural-dump detector: strips banners, bracketed JSON/dict blocks, and dense
@@ -180,7 +216,7 @@ function compareForDedup(a: MemoryRecord, b: MemoryRecord): number {
 }
 
 function formatBudgetedContent(memory: MemoryRecord, maxItemChars: number): string {
-  const text = memory.content.trim()
+  const text = sanitizePromptEnvelopeText(memory.content.trim())
   if (maxItemChars <= 0 || text.length <= maxItemChars) return text
   const suffix = `... [ctx_memory get #${memory.id}]`
   return `${text.slice(0, Math.max(40, maxItemChars - suffix.length)).trimEnd()}${suffix}`
@@ -210,6 +246,7 @@ function selectFloorProtectedIds(memories: readonly MemoryRecord[]): Set<number>
 export function selectBaselineProjectMemories(memories: readonly MemoryRecord[]): MemoryRecord[] {
   const byCategory = new Map<string, MemoryRecord[]>()
   for (const m of memories) {
+    if (!isBaselineEligibleMemory(m)) continue
     const ok = m.pinned
       || ((m.category === 'PROJECT_RULES' || m.category === 'CONSTRAINTS') && m.importance >= MIN_RULE_IMP)
       || (m.category === 'ARCHITECTURE' && m.importance >= MIN_ARCH_IMP)
@@ -221,19 +258,42 @@ export function selectBaselineProjectMemories(memories: readonly MemoryRecord[])
 
   const deduped: MemoryRecord[] = []
   for (const [cat, group] of byCategory) {
-    const kept: MemoryRecord[] = []
+    const kept: Array<{ readonly mem: MemoryRecord; ngrams?: Set<string>; terms?: Set<string> }> = []
     for (const cand of [...group].sort(compareForDedup)) {
-      if (cand.pinned || !kept.some(e => computeNearDuplicateSimilarity(cand.content, e.content) >= DEDUP_THRESHOLD)) {
-        kept.push(cand)
+      if (cand.pinned) {
+        kept.push({ mem: cand })
+        continue
+      }
+      const candGrams = extractCharNgrams(cand.content)
+      const candTerms = new Set(extractFtsQueryTerms(cand.content))
+      let isDup = false
+      for (const entry of kept) {
+        if (!entry.ngrams) entry.ngrams = extractCharNgrams(entry.mem.content)
+        const ngramSim = setJaccard(candGrams, entry.ngrams)
+        if (ngramSim >= DEDUP_THRESHOLDS.baselinePromptLexical) {
+          isDup = true
+          break
+        }
+        if (candTerms.size >= 3) {
+          if (!entry.terms) entry.terms = new Set(extractFtsQueryTerms(entry.mem.content))
+          if (entry.terms.size >= 3 && setJaccard(candTerms, entry.terms) >= DEDUP_THRESHOLDS.baselinePromptLexical) {
+            isDup = true
+            break
+          }
+        }
+      }
+      if (!isDup) {
+        kept.push({ mem: cand, ngrams: candGrams, terms: candTerms })
       }
     }
+    const keptMems = kept.map(k => k.mem)
     if (cat === 'ARCHITECTURE') {
       deduped.push(
-        ...kept.filter(m => m.pinned),
-        ...kept.filter(m => !m.pinned).sort(compareByBaselinePriority).slice(0, MAX_ARCH_ITEMS),
+        ...keptMems.filter(m => m.pinned),
+        ...keptMems.filter(m => !m.pinned).sort(compareByBaselinePriority).slice(0, MAX_ARCH_ITEMS),
       )
     } else {
-      deduped.push(...kept)
+      deduped.push(...keptMems)
     }
   }
 
@@ -325,7 +385,12 @@ export function renderBaselinePayload(params: {
   const globalOnly = params.globalOnly === true
   const containerDir = params.containerDir === true && !globalOnly
 
-  const profile = renderBudgetedLines(params.userProfile, params.userProfileBudgetTokens, m => `- [#${m.id}] ${m.content.trim()}`)
+  const eligibleProfile = params.userProfile.filter(isBaselineEligibleMemory)
+  const profile = renderBudgetedLines(
+    eligibleProfile,
+    params.userProfileBudgetTokens,
+    m => `- [#${m.id}] ${sanitizePromptEnvelopeText(m.content.trim())}`,
+  )
   if (profile.text) {
     sections.push({ name: 'user-profile', text: `<user-profile>\n${profile.text}\n</user-profile>` })
     for (const m of profile.included) includedIds.push(m.id)
@@ -335,7 +400,10 @@ export function renderBaselinePayload(params: {
     const selected = selectBaselineProjectMemories(params.projectMemories)
     const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, MAX_ITEM_CHARS)
     if (proj.text) {
-      sections.push({ name: 'project-memory', text: `<project-memory project="${params.displayName}">\n${proj.text}\n</project-memory>` })
+      sections.push({
+        name: 'project-memory',
+        text: `<project-memory project="${escapeXmlAttr(params.displayName)}">\n${proj.text}\n</project-memory>`,
+      })
       includedIds.push(...proj.includedIds)
     }
   }
@@ -353,14 +421,18 @@ export interface RenderedAutoSearchHint {
 }
 
 export function renderAutoSearchHint(hits: readonly UnifiedSearchHit[], scoreThreshold: number): RenderedAutoSearchHint | null {
-  const qualified = hits.filter(h => (h.decisionScore ?? h.score) >= scoreThreshold)
+  const qualified = hits.filter(
+    h => h.verificationState !== 'conflict' && (h.decisionScore ?? h.score) >= scoreThreshold,
+  )
   if (qualified.length === 0) return null
   const hasCross = qualified.some(h => Boolean(h.projectName))
   const hintLines = qualified.map(h => {
-    const snippet = h.content.replace(/\s+/g, ' ').slice(0, 120)
-    const projectTag = h.projectName ? `, project=${h.projectName}` : ''
+    const snippet = sanitizePromptEnvelopeText(h.content.replace(/\s+/g, ' ').slice(0, 120))
+    const title = sanitizePromptEnvelopeText(h.title)
+    const projectTag = h.projectName ? `, project=${escapeXmlAttr(h.projectName)}` : ''
     const relTag = h.decisionScore !== undefined ? `, rel=${h.decisionScore.toFixed(2)}` : ''
-    return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}${relTag}) ${h.title}: ${snippet}`
+    const staleTag = h.verificationState === 'stale' ? ' [STALE]' : ''
+    return `- (${h.source} #${h.id}${projectTag}, score=${h.score.toFixed(2)}${relTag})${staleTag} ${title}: ${snippet}`
   })
   const guidance = hasCross
     ? 'Potentially relevant historical memories/episodes found (not yet in context). Call `ctx_search` (pass `all_projects: true` for cross-project items) for full details, or `ctx_memory` (`action: "update" | "archive"`) if any recalled `#id` is outdated:'

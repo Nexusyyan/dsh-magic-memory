@@ -6,8 +6,12 @@
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { hasNoisyEphemeralPattern } from '../background/extractor.js'
+import { DEDUP_THRESHOLDS } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import { renderBaselinePayload, STATIC_MEMORY_SYSTEM_PROMPT } from '../prompt/builder.js'
+import { appendDecisionEventLog, type ConflictTargetMatch } from '../search/decision.js'
+import { computeNearDuplicateSimilarity, containsSecretPattern } from '../search/tokenizer.js'
 import {
   ALL_PROJECTS_SCOPE,
   GLOBAL_PROJECT_ID,
@@ -15,10 +19,14 @@ import {
   type DreamTaskName,
   type HarnessId,
   type MemoryCategory,
+  type MemoryRecord,
   type MemoryStatus,
+  type MutationActor,
   type SearchSource,
 } from '../shared/types.js'
 import { normalizeCanonicalPath } from '../storage/project-identity.js'
+
+const WRITE_GATE_MIN_TIMEOUT_MS = 5_000
 
 export const DEFAULT_SEARCH_MIN_SCORE = 0.34
 export const GLOBAL_DISPLAY_NAME = 'Global User Profile'
@@ -48,12 +56,16 @@ export interface ToolExecutionResult {
 }
 
 export interface CtxMemoryInput extends ToolProjectParams {
-  readonly action: 'write' | 'update' | 'archive' | 'restore' | 'merge' | 'get' | 'list'
+  readonly action: 'write' | 'update' | 'archive' | 'restore' | 'merge' | 'get' | 'list' | 'history' | 'revert'
   readonly id?: number
   readonly ids?: readonly number[]
   readonly targetId?: number
   readonly source_ids?: readonly number[]
   readonly sourceIds?: readonly number[]
+  readonly revision_id?: number
+  readonly revisionId?: number
+  readonly revert_target?: 'before' | 'after'
+  readonly revertTarget?: 'before' | 'after'
   readonly category?: MemoryCategory
   readonly content?: string
   readonly mergedContent?: string
@@ -63,6 +75,9 @@ export interface CtxMemoryInput extends ToolProjectParams {
   readonly pinned?: boolean
   readonly reason?: string
   readonly backingFiles?: readonly string[]
+  readonly force?: boolean
+  readonly cross_project?: boolean
+  readonly crossProject?: boolean
   readonly limit?: number
 }
 
@@ -82,7 +97,10 @@ export interface CtxSearchInput extends ToolProjectParams {
 
 export interface CtxStatusInput extends ToolProjectParams { readonly runDoctor?: boolean }
 export interface CtxExtractInput extends ToolProjectParams { readonly force?: boolean; readonly extractSession?: boolean }
-export interface CtxDreamInput extends ToolProjectParams { readonly task?: DreamTaskName }
+export interface CtxDreamInput extends ToolProjectParams {
+  readonly task?: DreamTaskName
+  readonly all_projects?: boolean
+}
 
 export function resolveMcpMinScore(raw: number | undefined): number | undefined {
   if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_SEARCH_MIN_SCORE
@@ -157,7 +175,11 @@ export async function resolveToolProjectContext(
 
     const byName = matchProjectByDisplayName(engine, pid)
     if (byName) return { ...byName, sessionId }
-    if (create) engine.upsertProject(pid, pid, '')
+    if (create) {
+      throw new Error(
+        `Unknown project_id "${pid}". Pass an existing workspace directory via \`cwd\` or a registered project_id/displayName (or "${GLOBAL_PROJECT_ID}" for global user profile).`,
+      )
+    }
     return { projectId: pid, displayName: pid, sessionId }
   }
 
@@ -187,6 +209,11 @@ export async function resolveToolProjectContext(
   }
 
   if (rawDefault && !opts.preferLatestProject) return resolveDir(engine, rawDefault, create, sessionId)
+  if (create && !rawDefault && !opts.fallbackHarnessSession) {
+    throw new Error(
+      'Project context is required for action "write" when no default workspace is bound. Pass `cwd` or a registered `project_id`, or set `scope: "global"` for global user profile.',
+    )
+  }
   const latestProject = engine.listProjects()[0]
   if (latestProject) return { projectId: latestProject.projectId, displayName: latestProject.displayName, sessionId }
 
@@ -194,52 +221,363 @@ export async function resolveToolProjectContext(
   return opts.isIgnoredDir?.(fallbackDir) ? globalCtx(sessionId) : resolveDir(engine, fallbackDir, create, sessionId)
 }
 
-export function resolveMutationProjectId(engine: MemoryEngine, id: number, fallbackProjectId: string, hasExplicitTarget = false): string {
-  if (hasExplicitTarget) return fallbackProjectId
-  const existing = engine.getMemory(id)
-  return existing && existing.scope !== 'global' ? existing.projectId : fallbackProjectId
+export interface ResolveMutationProjectOptions {
+  readonly hasExplicitTarget?: boolean
+  readonly allowCrossProject?: boolean
+  readonly hasBoundProject?: boolean
 }
 
-export function executeCtxMemory(engine: MemoryEngine, input: CtxMemoryInput, opts: ToolExecutionOptions = {}): Promise<ToolExecutionResult> {
+export function resolveMutationProjectId(
+  engine: MemoryEngine,
+  id: number,
+  callerProjectId: string,
+  explicitOrOptions: boolean | ResolveMutationProjectOptions = false,
+): string {
+  const opts: ResolveMutationProjectOptions =
+    typeof explicitOrOptions === 'boolean'
+      ? { hasExplicitTarget: explicitOrOptions }
+      : explicitOrOptions
+  const existing = engine.getMemory(id)
+  if (!existing || existing.scope === 'global') return callerProjectId
+  if (existing.projectId === callerProjectId) return callerProjectId
+  if (opts.allowCrossProject === true) return existing.projectId
+
+  const callerHasProject =
+    opts.hasBoundProject === true
+    || opts.hasExplicitTarget === true
+    || (callerProjectId !== GLOBAL_PROJECT_ID && callerProjectId !== ALL_PROJECTS_SCOPE)
+
+  if (callerHasProject) {
+    const ownerProj = engine.getProject(existing.projectId)
+    const ownerLabel =
+      ownerProj?.displayName && ownerProj.displayName !== existing.projectId
+        ? `${ownerProj.displayName} (${existing.projectId})`
+        : existing.projectId
+    throw new Error(
+      `Cross-project mutation refused: memory #${id} belongs to project ${ownerLabel}, not current project "${callerProjectId}". Pass \`cross_project: true\` or target the owning \`project_id\`/\`cwd\`.`,
+    )
+  }
+  return existing.projectId
+}
+
+export function executeCtxMemory(
+  engine: MemoryEngine,
+  input: CtxMemoryInput,
+  opts: ToolExecutionOptions = {},
+  signal?: AbortSignal,
+): Promise<ToolExecutionResult> {
   return runSafe(async () => {
     const cfg = engine.getConfig()
     if (!cfg.enabled) return fail('Magic Memory is currently disabled.')
     if (opts.isSubagent) {
       if (cfg.subagentPolicy === 'off') return fail('Magic Memory is disabled for subagents.')
-      if (cfg.subagentPolicy === 'search-only' && input.action !== 'get' && input.action !== 'list') {
+      if (cfg.subagentPolicy === 'search-only' && input.action !== 'get' && input.action !== 'list' && input.action !== 'history') {
         return fail('Subagents have read-only Magic Memory access in search-only mode.')
       }
     }
 
     const explicit = Boolean(input.project_id?.trim() || input.cwd?.trim())
-    const { projectId, sessionId } = await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: input.action === 'write' })
+    const isExplicitGlobalWrite =
+      input.action === 'write'
+      && (input.scope === 'global' || input.category === 'USER_PROFILE' || input.project_id?.trim() === GLOBAL_PROJECT_ID)
+    const { projectId, displayName, sessionId } = isExplicitGlobalWrite && !explicit
+      ? globalCtx(input.session_id?.trim() || undefined)
+      : await resolveToolProjectContext(engine, input, {
+          ...opts,
+          createIfMissing: input.action === 'write' && !isExplicitGlobalWrite,
+        })
+    const mutationOpts: ResolveMutationProjectOptions = {
+      hasExplicitTarget: explicit,
+      allowCrossProject: input.cross_project === true || input.crossProject === true,
+      hasBoundProject:
+        (projectId !== GLOBAL_PROJECT_ID && projectId !== ALL_PROJECTS_SCOPE)
+        || explicit
+        || Boolean(opts.defaultCwd?.trim() && !opts.isIgnoredDir?.(opts.defaultCwd.trim())),
+    }
+    const agentActor: MutationActor = {
+      actorKind: 'agent',
+      actorHarness: opts.sourceHarness ?? engine.defaultHarness,
+      sessionId: sessionId ?? null,
+      reason: input.reason ?? null,
+    }
 
     switch (input.action) {
       case 'write': {
-        if (!input.content?.trim()) return fail('`content` is required for action "write"')
+        const trimmedContent = input.content?.trim() ?? ''
+        if (!trimmedContent) return fail('`content` is required for action "write"')
+        // Hard secret check runs BEFORE any external Decision API call so credentials never leave the host
+        if (containsSecretPattern(trimmedContent)) {
+          return fail('Refused to store memory containing a secret or credential pattern')
+        }
         const isGlobal = input.scope === 'global' || input.category === 'USER_PROFILE' || projectId === GLOBAL_PROJECT_ID
+        if (!isGlobal && projectId === ALL_PROJECTS_SCOPE) {
+          return fail(
+            'Cannot write a project memory to wildcard project_id "*". Pass `cwd` or a registered `project_id`, or set `scope: "global"` for global user profile.',
+          )
+        }
+        const scope = isGlobal ? 'global' : 'project'
         const category = (isGlobal ? 'USER_PROFILE' : (input.category ?? 'PROJECT_RULES')) as MemoryCategory
         if (!VALID_CATEGORIES.has(category)) return fail(`Invalid memory category: ${String(category)}`)
         const targetProjectId = isGlobal ? GLOBAL_PROJECT_ID : projectId
+
+        let conflictMatches: readonly ConflictTargetMatch[] = []
+        if (input.force !== true) {
+          if (hasNoisyEphemeralPattern(trimmedContent)) {
+            return fail(
+              'Refused to store ephemeral session noise (CI run ID, temporary PID, or /tmp path). Pass force=true to override if truly durable.',
+            )
+          }
+
+          const nearDup = await engine.findNearDuplicate({
+            projectId: targetProjectId,
+            category,
+            scope,
+            content: trimmedContent,
+            signal,
+          })
+
+          if (nearDup?.matchKind !== 'exact') {
+            const sameCatPeers = engine.listMemories({
+              projectId: targetProjectId,
+              scope,
+              status: 'active',
+              category,
+              limit: 8,
+            })
+            const peerMap = new Map<number, MemoryRecord>(sameCatPeers.map(m => [m.id, m]))
+            if (!isGlobal) {
+              try {
+                const searchRes = await engine.search(
+                  {
+                    query: trimmedContent,
+                    projectId: targetProjectId,
+                    sources: ['memory'],
+                    limit: 6,
+                    includeVisible: true,
+                    recordRetrieval: false,
+                  },
+                  signal,
+                )
+                let crossAdded = 0
+                for (const hit of searchRes.hits) {
+                  if (crossAdded >= 4) break
+                  if (hit.source !== 'memory' || hit.projectId !== targetProjectId || peerMap.has(hit.id)) continue
+                  const rec = engine.getMemory(hit.id)
+                  if (rec && rec.status === 'active') {
+                    peerMap.set(rec.id, rec)
+                    crossAdded += 1
+                  }
+                }
+              } catch {
+                // Non-fatal: proceed with same-category peers
+              }
+            }
+            const existingPeers = Array.from(peerMap.values()).slice(0, 12)
+            let decisionActiveApplied = false
+
+            if (cfg.decision.mode !== 'off' && engine.decisions.isConfigured(cfg)) {
+              const gateTimeoutMs = Math.max(cfg.decision.timeoutMs, WRITE_GATE_MIN_TIMEOUT_MS)
+              const gateRes = await engine.decisions.evaluateMemoryWrite({
+                content: trimmedContent,
+                category,
+                scope,
+                existingMemories: existingPeers,
+                projectLabel: isGlobal ? GLOBAL_DISPLAY_NAME : displayName,
+                config: cfg,
+                timeoutMs: gateTimeoutMs,
+                signal,
+              })
+
+              if (gateRes.ok) {
+                decisionActiveApplied = cfg.decision.mode === 'active'
+                const v = gateRes.verdict
+                appendDecisionEventLog({
+                  stage: 'memory-write',
+                  mode: cfg.decision.mode,
+                  ok: true,
+                  fallbackUsed: false,
+                  projectId: targetProjectId,
+                  sessionId: sessionId ?? null,
+                  category,
+                  scope,
+                  model: gateRes.model,
+                  latencyMs: gateRes.latencyMs,
+                  inputTokens: gateRes.totalInputTokens,
+                  verdict: v.verdict,
+                  confidence: Number(v.confidence.toFixed(3)),
+                  sensitive: Number(v.sensitiveProb.toFixed(3)),
+                  conflicts: v.conflicts,
+                  conflictProb: Number(v.conflictProb.toFixed(3)),
+                })
+
+                if (cfg.decision.mode === 'active') {
+                  if (v.verdict === 'sensitive') {
+                    return fail(
+                      'Refused by Decision write gate: potential secret, token, or private sensitive data detected. Redact sensitive values or pass force=true if verified safe.',
+                      { verdict: v.verdict, confidence: v.confidence },
+                    )
+                  }
+                  if (v.verdict === 'noise') {
+                    return fail(
+                      'Refused by Decision write gate: content classified as ephemeral or low-signal noise. Store only durable rules/facts, or pass force=true to override.',
+                      { verdict: v.verdict, confidence: v.confidence },
+                    )
+                  }
+                  if (v.verdict === 'duplicate') {
+                    let bestPeer: MemoryRecord | undefined = nearDup?.memory
+                    let bestSim = nearDup?.similarity ?? 0
+                    if (!bestPeer) {
+                      for (const peer of existingPeers) {
+                        const sim = computeNearDuplicateSimilarity(trimmedContent, peer.content)
+                        if (!bestPeer || sim > bestSim) {
+                          bestPeer = peer
+                          bestSim = Number(sim.toFixed(3))
+                        }
+                      }
+                    }
+                    if (bestPeer) {
+                      const preview = bestPeer.content.slice(0, 100)
+                      const dupInfo = [{ id: bestPeer.id, similarity: bestSim, preview }]
+                      return ok(
+                        `Deduplicated by Decision write gate: semantically covered by existing memory #${bestPeer.id} [${bestPeer.category}]. Use ctx_memory(action="update"|"merge") to refine it, or pass force=true to store separately.`,
+                        {
+                          projectId: targetProjectId,
+                          action: 'deduplicated',
+                          blockedByGate: 'decision-duplicate',
+                          memory: bestPeer,
+                          nearDuplicates: dupInfo,
+                        },
+                      )
+                    }
+                    return fail(
+                      'Duplicate memory detected by Decision write gate. Update an existing memory instead or pass force=true to override.',
+                      { verdict: v.verdict, confidence: v.confidence },
+                    )
+                  }
+                  if (v.conflicts && existingPeers.length > 0) {
+                    const targetRes = await engine.decisions.evaluateConflictTargets({
+                      candidateContent: trimmedContent,
+                      candidateCategory: category,
+                      existingMemories: existingPeers,
+                      projectLabel: isGlobal ? GLOBAL_DISPLAY_NAME : displayName,
+                      config: cfg,
+                      timeoutMs: gateTimeoutMs,
+                      signal,
+                    })
+                    if (targetRes.ok) {
+                      conflictMatches = targetRes.matches
+                      appendDecisionEventLog({
+                        stage: 'conflict-check',
+                        mode: cfg.decision.mode,
+                        ok: true,
+                        fallbackUsed: false,
+                        source: 'ctx_memory',
+                        projectId: targetProjectId,
+                        sessionId: sessionId ?? null,
+                        model: targetRes.model,
+                        latencyMs: targetRes.latencyMs,
+                        inputTokens: targetRes.totalInputTokens,
+                        checkedCount: existingPeers.length,
+                        markedCount: targetRes.matches.length,
+                        matches: targetRes.matches.map(m => ({ id: m.memoryId, relation: m.relation, confidence: Number(m.confidence.toFixed(3)) })),
+                      })
+                    } else {
+                      appendDecisionEventLog({
+                        stage: 'conflict-check',
+                        mode: cfg.decision.mode,
+                        ok: false,
+                        fallbackUsed: true,
+                        source: 'ctx_memory',
+                        projectId: targetProjectId,
+                        sessionId: sessionId ?? null,
+                        latencyMs: targetRes.latencyMs,
+                        inputTokens: 0,
+                        error: targetRes.error,
+                      })
+                    }
+                  }
+                }
+              } else {
+                appendDecisionEventLog({
+                  stage: 'memory-write',
+                  mode: cfg.decision.mode,
+                  ok: false,
+                  fallbackUsed: true,
+                  projectId: targetProjectId,
+                  sessionId: sessionId ?? null,
+                  category,
+                  scope,
+                  latencyMs: gateRes.latencyMs,
+                  inputTokens: 0,
+                  error: gateRes.error,
+                })
+              }
+            }
+
+            if (
+              !decisionActiveApplied
+              && nearDup
+              && (
+                (nearDup.matchKind === 'lexical' && nearDup.similarity >= DEDUP_THRESHOLDS.writeGuardLexical)
+                || (nearDup.matchKind === 'semantic' && nearDup.similarity >= DEDUP_THRESHOLDS.writeGuardSemantic)
+              )
+            ) {
+              const dupInfo = [{ id: nearDup.memory.id, similarity: nearDup.similarity, preview: nearDup.memory.content.slice(0, 100) }]
+              return ok(
+                `Deduplicated by ${nearDup.matchKind} near-duplicate guard (sim=${nearDup.similarity}): matches existing memory #${nearDup.memory.id} [${nearDup.memory.category}]. Use ctx_memory(action="update"|"merge") to refine it, or pass force=true to store separately.`,
+                {
+                  projectId: targetProjectId,
+                  action: 'deduplicated',
+                  blockedByGate: `near-duplicate-${nearDup.matchKind}`,
+                  memory: nearDup.memory,
+                  nearDuplicates: dupInfo,
+                },
+              )
+            }
+          }
+        }
+
         const res = engine.writeMemory({
-          projectId: targetProjectId, category, content: input.content, importance: input.importance,
-          scope: isGlobal ? 'global' : 'project', pinned: input.pinned, backingFiles: input.backingFiles,
+          projectId: targetProjectId, category, content: trimmedContent, importance: input.importance,
+          scope, pinned: input.pinned, backingFiles: input.backingFiles,
           sourceKind: 'agent', sourceSessionId: sessionId ?? null, sourceHarness: opts.sourceHarness,
+          actor: agentActor,
         })
+
+        const markedConflicts = conflictMatches.filter(m => m.memoryId !== res.memory.id)
+        for (const conflict of markedConflicts) {
+          engine.updateMemoryMetadata(conflict.memoryId, {
+            verificationState: 'conflict',
+            lastVerifiedAt: null,
+            conflictWithId: res.memory.id,
+            conflictReason: conflict.relation,
+          })
+        }
+
         let summary = res.action === 'created'
           ? `Created memory #${res.memory.id} [${res.memory.category}] (importance=${res.memory.importance}).`
           : `Deduplicated into existing memory #${res.memory.id} [${res.memory.category}].`
+        if (markedConflicts.length > 0) {
+          summary += ` Conflict(s) detected and flagged: ${markedConflicts.map(c => `#${c.memoryId} [${c.category}] (${c.relation})`).join(', ')} -- resolve via ctx_memory(action="update"|"archive").`
+        }
         if (res.nearDuplicates.length > 0) {
           summary += ` Near-duplicate(s) detected: ${res.nearDuplicates.map(d => `#${d.id} (sim=${d.similarity})`).join(', ')} -- consider ctx_memory(action="merge"|"archive").`
         }
-        return ok(summary, { projectId: targetProjectId, action: res.action, memory: res.memory, nearDuplicates: res.nearDuplicates })
+        return ok(summary, {
+          projectId: targetProjectId,
+          action: res.action,
+          memory: res.memory,
+          nearDuplicates: res.nearDuplicates,
+          ...(markedConflicts.length > 0 ? { conflicts: markedConflicts } : {}),
+        })
       }
       case 'update': {
         if (input.id === undefined) return fail('`id` is required for action "update"')
-        const pid = resolveMutationProjectId(engine, input.id, projectId, explicit)
+        const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
         const memory = engine.updateMemory({
           id: input.id, projectId: pid, content: input.content, category: input.category,
           importance: input.importance, pinned: input.pinned, allowGlobalMutation: input.scope === 'global',
+          actor: agentActor,
         })
         return ok(`Updated memory #${memory.id} [${memory.category}].`, { projectId: pid, memory })
       }
@@ -247,15 +585,17 @@ export function executeCtxMemory(engine: MemoryEngine, input: CtxMemoryInput, op
         const ids = Array.from(new Set([...(input.id !== undefined ? [input.id] : []), ...(input.ids ?? [])]))
         if (ids.length === 0) return fail('`id` or non-empty `ids` is required for action "archive"')
         const reason = input.reason ?? 'archived via ctx_memory'
-        const archived = ids.map(id => engine.archiveMemory(id, resolveMutationProjectId(engine, id, projectId, explicit), reason, input.scope === 'global'))
+        const archiveActor: MutationActor = { ...agentActor, reason }
+        const targets = ids.map(id => ({ id, pid: resolveMutationProjectId(engine, id, projectId, mutationOpts) }))
+        const archived = targets.map(t => engine.archiveMemory(t.id, t.pid, reason, input.scope === 'global', archiveActor))
         return archived.length === 1
           ? ok(`Archived memory #${archived[0]!.id}.`, { projectId: archived[0]!.projectId, memory: archived[0], archived, count: 1 })
           : ok(`Archived ${archived.length} memories: ${archived.map(m => `#${m.id}`).join(', ')}.`, { projectId, archived, count: archived.length })
       }
       case 'restore': {
         if (input.id === undefined) return fail('`id` is required for action "restore"')
-        const pid = resolveMutationProjectId(engine, input.id, projectId, explicit)
-        const memory = engine.restoreMemory(input.id, pid, input.scope === 'global')
+        const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
+        const memory = engine.restoreMemory(input.id, pid, input.scope === 'global', agentActor)
         return ok(`Restored memory #${memory.id}.`, { projectId: pid, memory })
       }
       case 'merge': {
@@ -265,11 +605,52 @@ export function executeCtxMemory(engine: MemoryEngine, input: CtxMemoryInput, op
         if (targetId === undefined || !sourceIds?.length || !mergedContent?.trim()) {
           return fail('`id`, `source_ids`, and `content` are required for action "merge"')
         }
-        const pid = resolveMutationProjectId(engine, targetId, projectId, explicit)
+        const pid = resolveMutationProjectId(engine, targetId, projectId, mutationOpts)
         const memory = engine.mergeMemories({
-          projectId: pid, targetId, sourceIds, mergedContent, importance: input.importance, allowGlobalMutation: input.scope === 'global',
+          projectId: pid, targetId, sourceIds, mergedContent, importance: input.importance,
+          allowGlobalMutation: input.scope === 'global', actor: agentActor,
         })
         return ok(`Merged [${sourceIds.map(id => `#${id}`).join(', ')}] into #${memory.id}.`, { projectId: pid, memory })
+      }
+      case 'history': {
+        if (input.id === undefined) return fail('`id` is required for action "history"')
+        const history = engine.getMemoryHistory(input.id, input.limit ?? 50)
+        if (!history) return fail(`Memory #${input.id} not found`, { history: null, projectId })
+        const lines = [
+          `History for #${history.memory.id} [${history.memory.category}] (${history.memory.status}, ${history.revisions.length} revision(s)):`,
+          ...history.revisions.map(
+            r => `- v${r.version} (#${r.id}) ${r.op} by ${r.actorKind}/${r.actorHarness}${r.actorModel ? ` (${r.actorModel})` : ''}${r.reason ? ` -- ${r.reason}` : ''}`,
+          ),
+        ]
+        if (history.supersededSources.length > 0) {
+          lines.push(`Superseded sources: ${history.supersededSources.map(s => `#${s.id}`).join(', ')}`)
+        }
+        if (history.supersededBy) {
+          lines.push(`Superseded by: #${history.supersededBy.id}`)
+        }
+        if (history.conflictCounterpart) {
+          lines.push(`Conflict counterpart: #${history.conflictCounterpart.id}`)
+        }
+        return ok(lines.join('\n'), { projectId, ...history })
+      }
+      case 'revert': {
+        if (input.id === undefined) return fail('`id` is required for action "revert"')
+        const revisionId = input.revision_id ?? input.revisionId
+        if (revisionId === undefined) return fail('`revision_id` is required for action "revert"')
+        const target = input.revert_target ?? input.revertTarget ?? 'after'
+        if (target !== 'before' && target !== 'after') {
+          return fail(`Invalid revert_target "${String(target)}". Expected "before" or "after".`)
+        }
+        const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
+        const memory = engine.revertMemory({
+          id: input.id,
+          revisionId,
+          target,
+          projectId: pid,
+          allowGlobalMutation: input.scope === 'global',
+          actor: agentActor,
+        })
+        return ok(`Reverted memory #${memory.id} to revision #${revisionId} (${target}).`, { projectId: pid, memory })
       }
       case 'get': {
         if (input.id === undefined) return fail('`id` is required for action "get"')
@@ -364,7 +745,7 @@ export function executeCtxStatus(engine: MemoryEngine, input: CtxStatusInput, op
     const { projectId, displayName, sessionId } = await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: false })
     const overview = engine.getOverview(projectId, sessionId)
     const queue = overview.queueStats ?? engine.turnQueue.getQueueStats()
-    const doctor = input.runDoctor === false ? undefined : engine.runDoctor()
+    const doctor = input.runDoctor === false ? undefined : engine.maintenance.runDoctor({ repair: false })
     const text = [
       `Magic Memory -- ${displayName} (${projectId})`,
       `- DB: ${overview.dbPath} (schema v${overview.schemaVersion}, ${overview.dbSizeBytes} bytes)`,
@@ -406,11 +787,16 @@ export function executeCtxDream(
 ): Promise<ToolExecutionResult> {
   return runSafe(async () => {
     if (!engine.getConfig().enabled) return fail('Magic Memory is currently disabled.')
-    const { projectId } = await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: false })
+    const allProjects = input.all_projects === true || input.project_id?.trim() === ALL_PROJECTS_SCOPE
+    const projectId = allProjects
+      ? ALL_PROJECTS_SCOPE
+      : (await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: false })).projectId
     const runs = await engine.triggerDream(projectId, input.task, signal)
     const text = runs.length === 0
       ? 'No Dreamer tasks ran (lease busy or no matching tasks).'
-      : runs.map(r => `- ${r.taskName}: ${r.status} (processed=${r.itemsProcessed}, mutations=${r.mutationsApplied}) -- ${r.summary}`).join('\n')
+      : runs
+          .map(r => `- [${r.projectId}] ${r.taskName}: ${r.status} (processed=${r.itemsProcessed}, mutations=${r.mutationsApplied}) -- ${r.summary}`)
+          .join('\n')
     return ok(text, { projectId, runs })
   })
 }
