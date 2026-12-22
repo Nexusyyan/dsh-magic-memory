@@ -7,7 +7,9 @@
  * - `daemon install-launchd` / `uninstall-launchd` default to dry-run (render plist &
  *   exact `launchctl` command) and NEVER invoke `launchctl` unless `--apply` is passed.
  * - LaunchAgent stages self-contained runtime artifacts under `~/.magic-memory/runtime/`
- *   so macOS launchd never hits Desktop/Documents TCC EPERM.
+ *   via atomic temp-file + rename so macOS launchd never hits Desktop/Documents TCC EPERM.
+ * - `daemon start` verifies HTTP port bindability before starting background workers and
+ *   never overwrites or removes another live daemon's `daemon.json`.
  */
 
 import { execFileSync } from 'node:child_process'
@@ -18,24 +20,31 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { createServer as createNetServer } from 'node:net'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
+  ALL_PROJECTS_SCOPE,
+  DREAM_TASK_NAMES,
   MemoryEngine,
   QueueWorker,
   resolveSharedHomeDir,
+  type DreamTaskName,
   type HarnessId,
 } from '@magic-memory/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerMemoryMcpTools } from '../mcp/tools.js'
 import {
+  CORE_VERSION,
   DAEMON_VERSION,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
@@ -81,6 +90,73 @@ function xmlEscape(raw: string): string {
     .replace(/'/g, '&apos;')
 }
 
+function atomicCopyFile(srcPath: string, destPath: string, mode?: number): void {
+  const parent = dirname(destPath)
+  mkdirSync(parent, { recursive: true })
+  const tmpPath = join(parent, `.${basename(destPath)}.tmp.${process.pid}.${Date.now()}`)
+  try {
+    copyFileSync(srcPath, tmpPath)
+    if (process.platform !== 'win32' && typeof mode === 'number') {
+      chmodSync(tmpPath, mode)
+    }
+    renameSync(tmpPath, destPath)
+  } catch (err) {
+    try { if (existsSync(tmpPath)) rmSync(tmpPath, { force: true }) } catch { /* ignore */ }
+    throw err
+  }
+}
+
+function atomicWriteJson(filePath: string, payload: unknown, mode = 0o600): void {
+  const parent = dirname(filePath)
+  mkdirSync(parent, { recursive: true })
+  const tmpPath = join(parent, `.${basename(filePath)}.tmp.${process.pid}.${Date.now()}`)
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode })
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmpPath, mode) } catch { /* non-fatal */ }
+    }
+    renameSync(tmpPath, filePath)
+  } catch (err) {
+    try { if (existsSync(tmpPath)) rmSync(tmpPath, { force: true }) } catch { /* ignore */ }
+    throw err
+  }
+}
+
+/**
+ * Remove `daemon.json` ONLY when its recorded `pid` matches `expectedPid`,
+ * preventing a dying or duplicate daemon from deleting another live daemon's state file.
+ */
+export function removeOwnedDaemonState(statePath: string, expectedPid: number = process.pid): boolean {
+  try {
+    if (!existsSync(statePath)) return false
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as { pid?: unknown } | null
+    if (!parsed || typeof parsed !== 'object' || parsed.pid !== expectedPid) {
+      return false
+    }
+    rmSync(statePath, { force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function checkPortBindable(host: string, port: number): Promise<void> {
+  if (port === 0) return
+  await new Promise<void>((resolveBind, rejectBind) => {
+    const probe = createNetServer()
+    probe.once('error', err => {
+      try { probe.close() } catch { /* ignore */ }
+      rejectBind(err)
+    })
+    probe.listen(port, host, () => {
+      probe.close(closeErr => {
+        if (closeErr) rejectBind(closeErr)
+        else resolveBind()
+      })
+    })
+  })
+}
+
 function resolveCurrentCliScriptPath(): string {
   const here = fileURLToPath(import.meta.url)
   const dir = dirname(here)
@@ -101,8 +177,7 @@ function stageLaunchdRuntime(sharedHome: string): { cliPath: string; webUiPath: 
 
   const targetCli = resolveStagedLaunchdCliPath(sharedHome)
   if (resolve(sourceCli) !== resolve(targetCli)) {
-    copyFileSync(sourceCli, targetCli)
-    if (process.platform !== 'win32') chmodSync(targetCli, 0o755)
+    atomicCopyFile(sourceCli, targetCli, 0o755)
   }
 
   let targetWebUi: string | null = null
@@ -110,8 +185,7 @@ function stageLaunchdRuntime(sharedHome: string): { cliPath: string; webUiPath: 
   if (sourceWebUi) {
     targetWebUi = join(runtimeDir, 'web-ui.html')
     if (resolve(sourceWebUi) !== resolve(targetWebUi)) {
-      copyFileSync(sourceWebUi, targetWebUi)
-      if (process.platform !== 'win32') chmodSync(targetWebUi, 0o644)
+      atomicCopyFile(sourceWebUi, targetWebUi, 0o644)
     }
   }
 
@@ -290,6 +364,7 @@ const CLI_PARSE_OPTIONS = {
   cwd: { type: 'string' },
   limit: { type: 'string' },
   project: { type: 'string' },
+  task: { type: 'string' },
   apply: { type: 'boolean', default: false },
   force: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
@@ -348,6 +423,8 @@ function printHelp(writeOut: (s: string) => void): void {
       '  magic-memory snapshot restore <filename> [--db <path>]',
       '  magic-memory project list [--db <path>]',
       '  magic-memory project merge <from-id> <to-id> [--db <path>]',
+      '  magic-memory dream status [--project <id>] [--db <path>]',
+      '  magic-memory dream run [--task housekeep|curate|audit] [--project <id>|*] [--db <path>]',
       '  magic-memory doctor [--db <path>]',
       '',
     ].join('\n'),
@@ -381,62 +458,150 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       const port = flagNumber(flags, 'port', DEFAULT_DAEMON_PORT)
 
       if (sub === 'start') {
+        // Verify port bindability before opening DB/worker so a duplicate daemon never touches live daemon.json.
+        try {
+          await checkPortBindable(host, port)
+        } catch (bindErr: unknown) {
+          const code = typeof bindErr === 'object' && bindErr !== null ? (bindErr as { code?: unknown }).code : undefined
+          if (code === 'EADDRINUSE') {
+            writeErr(
+              `Error: Port ${host}:${port} is already in use (another magic-memory daemon may be running). `
+              + 'Existing daemon.json left untouched.\n',
+            )
+            return 1
+          }
+          throw bindErr
+        }
+
         const engine = new MemoryEngine(dbPath ? { dbPath } : {}, { defaultHarness: 'cli' })
         const worker = new QueueWorker(engine)
         const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath()
         let stopping = false
         const statePath = resolveDaemonStatePath()
 
-        const shutdown = async () => {
+        let server!: DaemonServer
+        const shutdown = async (exitCode = 0) => {
           if (stopping) return
           stopping = true
-          worker.stop()
-          await server.stop()
-          engine.dispose()
-          try { if (existsSync(statePath)) rmSync(statePath, { force: true }) } catch { /* ignore */ }
-          process.exit(0)
+          try {
+            try {
+              worker.stop()
+            } catch (err: unknown) {
+              writeErr(`[magic-memory] worker stop error: ${err instanceof Error ? err.message : String(err)}\n`)
+            }
+            try {
+              await server.stop()
+            } catch (err: unknown) {
+              writeErr(`[magic-memory] server stop error: ${err instanceof Error ? err.message : String(err)}\n`)
+            }
+            try {
+              engine.dispose()
+            } catch (err: unknown) {
+              writeErr(`[magic-memory] engine dispose error: ${err instanceof Error ? err.message : String(err)}\n`)
+            }
+          } finally {
+            removeOwnedDaemonState(statePath, process.pid)
+            process.exit(exitCode)
+          }
         }
 
-        const server = new DaemonServer({
+        server = new DaemonServer({
           engine,
           worker,
           host,
           port,
           tokenPath,
-          onShutdownRequested: () => { void shutdown() },
+          enableHookSocket: true,
+          logger: {
+            warn: msg => writeErr(`${msg}\n`),
+            info: msg => writeErr(`${msg}\n`),
+          },
+          onShutdownRequested: () => { void shutdown(0) },
         })
-        const addr = await server.start()
+
+        let addr: { host: string; port: number; url: string }
+        try {
+          addr = await server.start()
+        } catch (startErr: unknown) {
+          try { worker.stop() } catch { /* ignore */ }
+          try { await server.stop() } catch { /* ignore */ }
+          try { engine.dispose() } catch { /* ignore */ }
+          const code = typeof startErr === 'object' && startErr !== null ? (startErr as { code?: unknown }).code : undefined
+          if (code === 'EADDRINUSE') {
+            writeErr(
+              `Error: Port ${host}:${port} is already in use (another magic-memory daemon may be running). `
+              + 'Existing daemon.json left untouched.\n',
+            )
+            return 1
+          }
+          throw startErr
+        }
+
+        // Start background worker only AFTER HTTP server successfully bound its port.
         worker.start()
 
+        const workerHealth = server.getWorkerHealth()
+        if (!workerHealth.workerHealthy || workerHealth.workerWarnings.length > 0) {
+          for (const warning of workerHealth.workerWarnings) {
+            writeErr(`[magic-memory] worker health warning: ${warning}\n`)
+          }
+        }
+
         try {
-          mkdirSync(dirname(statePath), { recursive: true })
-          writeFileSync(
+          atomicWriteJson(
             statePath,
-            `${JSON.stringify({ pid: process.pid, host: addr.host, port: addr.port, dbPath: engine.storage.path, startedAt: Date.now() }, null, 2)}\n`,
-            { encoding: 'utf8', mode: 0o600 },
+            {
+              pid: process.pid,
+              host: addr.host,
+              port: addr.port,
+              dbPath: engine.storage.path,
+              hookSocketPath: server.hookSocketPath,
+              version: DAEMON_VERSION,
+              coreVersion: CORE_VERSION,
+              startedAt: Date.now(),
+            },
+            0o600,
           )
-        } catch { /* non-fatal */ }
+        } catch {
+          // Non-fatal state write error
+        }
 
         writeJson({
           ok: true,
           url: addr.url,
           mcpUrl: `${addr.url}/mcp`,
           healthUrl: `${addr.url}/health`,
+          hookSocketPath: server.hookSocketPath,
+          hookSocketError: server.hookSocketError,
           dbPath: engine.storage.path,
           tokenPath: server.tokenPath,
           pid: process.pid,
+          version: DAEMON_VERSION,
+          coreVersion: CORE_VERSION,
+          workerHealthy: workerHealth.workerHealthy,
+          workerWarnings: workerHealth.workerWarnings,
         })
 
-        process.once('SIGINT', () => void shutdown())
-        process.once('SIGTERM', () => void shutdown())
+        process.once('SIGINT', () => void shutdown(0))
+        process.once('SIGTERM', () => void shutdown(0))
         await new Promise<void>(() => { /* runs until shutdown */ })
         return 0
       }
 
       if (sub === 'status') {
         const url = `http://${host}:${port}/health`
+        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath()
+        const headers: Record<string, string> = {}
+        if (existsSync(tokenPath)) {
+          try {
+            const token = readFileSync(tokenPath, 'utf8').trim()
+            if (token.length >= 16) headers['authorization'] = `Bearer ${token}`
+          } catch {
+            // Fall back to unauthenticated health probe
+          }
+        }
         try {
-          const resp = await fetch(url, { signal: AbortSignal.timeout(3000) })
+          const resp = await fetch(url, { headers, signal: AbortSignal.timeout(3000) })
           writeJson({ running: resp.ok, url, health: await resp.json() })
           return resp.ok ? 0 : 1
         } catch (err: unknown) {
@@ -571,6 +736,41 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           return result.merged ? 0 : 1
         }
         writeErr(`Unknown project subcommand: ${String(sub)}\n`)
+        return 1
+      })
+    }
+
+    if (cmd === 'dream') {
+      return withEngine(dbPath, async engine => {
+        const rawProj = flagString(flags, 'project')
+        if (sub === 'status') {
+          const targets = !rawProj || rawProj === ALL_PROJECTS_SCOPE
+            ? engine.listProjects({ includeGlobal: true }).map(p => p.projectId)
+            : [rawProj]
+          const tasksByProject = targets.map(pid => ({
+            projectId: pid,
+            tasks: engine.getDreamTaskStatuses(pid),
+          }))
+          writeJson({ projects: tasksByProject })
+          return 0
+        }
+        if (sub === 'run') {
+          const rawTask = flagString(flags, 'task') ?? arg2
+          if (rawTask && !DREAM_TASK_NAMES.includes(rawTask as DreamTaskName)) {
+            writeErr(`Unknown dream task "${rawTask}". Valid tasks: ${DREAM_TASK_NAMES.join(', ')}\n`)
+            return 1
+          }
+          const worker = new QueueWorker(engine)
+          try {
+            const targetProject = rawProj ?? ALL_PROJECTS_SCOPE
+            const runs = await worker.runDream(targetProject, rawTask as DreamTaskName | undefined)
+            writeJson({ projectId: targetProject, task: rawTask ?? 'curate', runs })
+            return runs.some(r => r.status === 'failed') ? 1 : 0
+          } finally {
+            worker.stop()
+          }
+        }
+        writeErr(`Unknown dream subcommand: ${String(sub)}\n`)
         return 1
       })
     }

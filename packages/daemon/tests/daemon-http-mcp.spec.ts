@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   DEFAULT_LLM,
   HttpOpenAiLlmAdapter,
+  LATEST_SUPPORTED_VERSION,
   MemoryEngine,
   QUEUE_WORKER_LEASE_KEY,
   buildAndCommitBaseline,
@@ -331,7 +332,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
   // -- 1. Security & Auth (401 without token leakage + Host/Origin validation) -
 
   it('auto-generates 256-bit 0600 token and rejects unauthenticated GET /, POST /api/magic-memory, and /mcp with 401 and zero token leakage', async () => {
-    const { tokenPath, server, address } = await startTestDaemon()
+    const { dbPath, tokenPath, server, address } = await startTestDaemon()
 
     // Token file was created with 64-char hex (256 bits) and 0600 mode on POSIX
     expect(existsSync(tokenPath)).toBe(true)
@@ -343,15 +344,43 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     // Idempotent reload returns identical token
     expect(loadOrCreateDaemonToken(tokenPath)).toBe(server.token)
 
-    // GET /health succeeds without auth and never leaks token
+    // Unauthenticated GET /health returns minimal status without leaking dbPath, pid, hookSocketPath, or token
     const healthRes = await fetch(`${address.url}/health`)
     expect(healthRes.status).toBe(200)
     const healthText = await healthRes.text()
     expect(healthText).not.toContain(server.token)
-    const healthJson = JSON.parse(healthText) as { ok: boolean; schemaVersion: number; queuePending: number }
-    expect(healthJson.ok).toBe(true)
-    expect(healthJson.schemaVersion).toBe(4)
-    expect(healthJson.queuePending).toBe(0)
+    expect(healthText).not.toContain(dbPath)
+    const healthJson = JSON.parse(healthText) as Record<string, unknown>
+    expect(healthJson['ok']).toBe(true)
+    expect(healthJson['status']).toBe('ok')
+    expect(healthJson['schemaVersion']).toBe(LATEST_SUPPORTED_VERSION)
+    expect(typeof healthJson['version']).toBe('string')
+    expect(healthJson['dbPath']).toBeUndefined()
+    expect(healthJson['pid']).toBeUndefined()
+    expect(healthJson['hookSocketPath']).toBeUndefined()
+    expect(healthJson['queueStats']).toBeUndefined()
+
+    // Authenticated GET /health with valid Bearer token returns full diagnostic metadata
+    const authedHealthRes = await fetch(`${address.url}/health`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    })
+    expect(authedHealthRes.status).toBe(200)
+    const authedHealthJson = (await authedHealthRes.json()) as {
+      ok: boolean
+      status: string
+      schemaVersion: number
+      dbPath: string
+      pid: number
+      queuePending: number
+      version: string
+    }
+    expect(authedHealthJson.ok).toBe(true)
+    expect(authedHealthJson.status).toBe('ok')
+    expect(authedHealthJson.schemaVersion).toBe(LATEST_SUPPORTED_VERSION)
+    expect(authedHealthJson.dbPath).toBe(dbPath)
+    expect(authedHealthJson.pid).toBe(process.pid)
+    expect(authedHealthJson.queuePending).toBe(0)
+    expect(typeof authedHealthJson.version).toBe('string')
 
     // Unauthenticated GET / -> 401, zero token leakage in body or headers
     const rootUnauth = await fetch(`${address.url}/`)
@@ -397,10 +426,23 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     })
     expect(badOrigin.status).toBe(403)
 
-    // Authenticated GET / via ?token= serves single-file Web UI HTML & sets HttpOnly HMAC session cookie
+    // Authenticated GET / via ?token= serves single-file Web UI HTML with hardened CSP/headers & sets HttpOnly HMAC session cookie
     const authedHtmlRes = await fetch(`${address.url}/?token=${server.token}`)
     expect(authedHtmlRes.status).toBe(200)
     expect(authedHtmlRes.headers.get('content-type')).toContain('text/html')
+    expect(authedHtmlRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(authedHtmlRes.headers.get('x-frame-options')).toBe('DENY')
+    expect(authedHtmlRes.headers.get('referrer-policy')).toBe('no-referrer')
+    const csp = authedHtmlRes.headers.get('content-security-policy') ?? ''
+    expect(csp).toContain("default-src 'self'")
+    expect(csp).toContain("script-src 'self' 'unsafe-inline'")
+    expect(csp).toContain("style-src 'self' 'unsafe-inline'")
+    expect(csp).toContain("connect-src 'self'")
+    expect(csp).toContain("object-src 'none'")
+    expect(csp).toContain("base-uri 'none'")
+    expect(csp).toContain("frame-ancestors 'none'")
+    expect(csp).toContain("form-action 'self'")
+    expect(csp).not.toContain('unsafe-eval')
     const setCookie = authedHtmlRes.headers.get('set-cookie') ?? ''
     expect(setCookie).toContain('mm_ui_session=')
     expect(setCookie).toContain('HttpOnly')
@@ -1099,7 +1141,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect(dryJson.dryRun).toBe(true)
     expect(dryJson.sourceExists).toBe(true)
     expect(dryJson.sourceSchemaVersion).toBe(2)
-    expect(dryJson.upgradedSchemaVersion).toBe(4)
+    expect(dryJson.upgradedSchemaVersion).toBe(LATEST_SUPPORTED_VERSION)
     expect(dryJson.rowCounts?.projects).toBe(1)
     expect(dryJson.rowCounts?.memories).toBe(1)
     expect(dryJson.rowCounts?.highlights).toBe(1)
@@ -1116,7 +1158,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
       backupsDir,
     })
     expect(applied.dryRun).toBe(false)
-    expect(applied.upgradedSchemaVersion).toBe(4)
+    expect(applied.upgradedSchemaVersion).toBe(LATEST_SUPPORTED_VERSION)
     expect(applied.backupPath && existsSync(applied.backupPath)).toBe(true)
     expect(existsSync(targetPath)).toBe(true)
     expect(existsSync(configPath)).toBe(true)
@@ -1124,10 +1166,10 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     const cfgJson = JSON.parse(readFileSync(configPath, 'utf8')) as { dbPath?: string }
     expect(cfgJson.dbPath).toBe(targetPath)
 
-    // Verify upgraded DB opens cleanly as v4 and preserved legacy rows
+    // Verify upgraded DB opens cleanly at LATEST_SUPPORTED_VERSION and preserved legacy rows
     const migratedEngine = new MemoryEngine({ dbPath: targetPath })
     cleanupTasks.push(() => migratedEngine.dispose())
-    expect(migratedEngine.storage.schemaVersion).toBe(4)
+    expect(migratedEngine.storage.schemaVersion).toBe(LATEST_SUPPORTED_VERSION)
     const mems = migratedEngine.listMemories({ projectId: 'git:deadbeef12345678' })
     expect(mems).toHaveLength(1)
     expect(mems[0]?.content).toBe('Use strict TypeScript checks in CI')
@@ -1143,6 +1185,7 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     mkdirSync(fakeDshSrc, { recursive: true })
     writeFileSync(join(fakeAgySrc, 'plugin.json'), '{"name":"magic-memory"}\n', 'utf8')
     writeFileSync(join(fakeAgySrc, 'dist', 'hook-agy.mjs'), '// bundle\n', 'utf8')
+    writeFileSync(join(fakeAgySrc, 'dist', 'hook-agy-fast'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe]))
     writeFileSync(join(fakeAgySrc, 'rules', 'AGENTS.md'), '# rules\n', 'utf8')
     writeFileSync(join(fakeAgySrc, 'rules', '._AGENTS.md'), Buffer.from([0x00, 0x05, 0x16, 0x07, 0xff, 0xfe]))
     writeFileSync(join(fakeAgySrc, 'dist', '.DS_Store'), 'junk\n', 'utf8')
@@ -1150,24 +1193,31 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     writeFileSync(join(fakeAgySrc, 'tsconfig.json'), '{}\n', 'utf8')
     writeFileSync(join(fakeDshSrc, 'package.json'), '{"name":"dsh-magic-memory"}\n', 'utf8')
 
+    const fakeRuntimeDir = join(dir, 'runtime-stage')
     const agyDry = installAgyPlugin({
       dryRun: true,
       sourceDir: fakeAgySrc,
       targetDir: fakeAgyDst,
       backupsDir,
+      runtimeDir: fakeRuntimeDir,
     })
     expect(agyDry.dryRun).toBe(true)
     expect(existsSync(fakeAgyDst)).toBe(false)
+    expect(existsSync(join(fakeRuntimeDir, 'hook-agy-fast'))).toBe(false)
 
     const agyApplied = installAgyPlugin({
       dryRun: false,
       sourceDir: fakeAgySrc,
       targetDir: fakeAgyDst,
       backupsDir,
+      runtimeDir: fakeRuntimeDir,
     })
     expect(agyApplied.dryRun).toBe(false)
     expect(existsSync(join(fakeAgyDst, 'plugin.json'))).toBe(true)
     expect(existsSync(join(fakeAgyDst, 'dist', 'hook-agy.mjs'))).toBe(true)
+    // Native binary is staged to non-TCC runtimeDir and excluded from AGY plugin dir to keep plugin 100% UTF-8
+    expect(existsSync(join(fakeAgyDst, 'dist', 'hook-agy-fast'))).toBe(false)
+    expect(existsSync(join(fakeRuntimeDir, 'hook-agy-fast'))).toBe(true)
     expect(existsSync(join(fakeAgyDst, 'rules', 'AGENTS.md'))).toBe(true)
     expect(existsSync(join(fakeAgyDst, 'rules', '._AGENTS.md'))).toBe(false)
     expect(existsSync(join(fakeAgyDst, 'dist', '.DS_Store'))).toBe(false)
@@ -1564,5 +1614,26 @@ describe('@magic-memory/daemon -- HTTP, Auth, MCP, CLI Fallback, Worker, Launchd
     expect((await executeCtxBootstrap(engine, { project_id: 'proj-shared' })).ok).toBe(false)
     expect((await executeCtxExtract(engine, { project_id: 'proj-shared' })).ok).toBe(false)
     expect((await executeCtxDream(engine, { project_id: 'proj-shared' })).ok).toBe(false)
+
+    // 5. CLI `dream status` and `dream run --task housekeep --project *` work end-to-end
+    const cliDir = createTempDir('mm-cli-dream-')
+    try {
+      const cliDb = join(cliDir, 'memory.db')
+      let statusOut = ''
+      const statusCode = await runCli(['dream', 'status', '--db', cliDb], { stdout: s => { statusOut += s } })
+      expect(statusCode).toBe(0)
+      const statusJson = JSON.parse(statusOut) as { projects: Array<{ projectId: string; tasks: Array<{ taskName: string }> }> }
+      expect(statusJson.projects[0]?.tasks.map(t => t.taskName)).toEqual(['housekeep', 'curate', 'audit'])
+
+      let runOut = ''
+      const runCode = await runCli(['dream', 'run', '--task', 'housekeep', '--project', '*', '--db', cliDb], { stdout: s => { runOut += s } })
+      expect(runCode).toBe(0)
+      const runJson = JSON.parse(runOut) as { projectId: string; task: string; runs: Array<{ taskName: string }> }
+      expect(runJson.projectId).toBe('*')
+      expect(runJson.task).toBe('housekeep')
+      expect(runJson.runs.every(r => r.taskName === 'housekeep')).toBe(true)
+    } finally {
+      rmSync(cliDir, { recursive: true, force: true })
+    }
   })
 })

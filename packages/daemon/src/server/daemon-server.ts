@@ -1,12 +1,16 @@
 /**
- * Unified Magic Memory local HTTP + Streamable HTTP MCP daemon server.
+ * Unified Magic Memory local HTTP + Streamable HTTP MCP daemon server (Route A single-writer).
  *
- * Security invariants:
+ * Security & reliability invariants:
  * - Binds strictly to loopback (`127.0.0.1` by default).
  * - Enforces Host and Origin loopback validation (blocks DNS rebinding & cross-site CSRF).
  * - Auto-generates a 256-bit hex Bearer token in `~/.magic-memory/daemon.token` (`0600`).
  * - Returns HTTP 401 WITHOUT leaking or echoing the token on unauthenticated requests.
- * - Evicts idle Streamable HTTP MCP sessions after a configurable TTL (default 30 min).
+ * - Exposes single-writer tool proxy (`POST /api/magic-memory/tool`), RPC (`POST /api/magic-memory`),
+ *   lightweight SSE data-revision stream (`GET /api/magic-memory/events`), and authenticated
+ *   worker health diagnostics (`GET /health`).
+ * - Bounds concurrent MCP sessions (`MAX_MCP_SESSIONS = 64`), refreshes active sessions during
+ *   in-flight calls, and evicts idle sessions after TTL.
  */
 
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -17,22 +21,100 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   dispatchMagicMemoryAction,
+  executeCtxBootstrap,
+  executeCtxDream,
+  executeCtxExtract,
+  executeCtxMemory,
+  executeCtxSearch,
+  executeCtxStatus,
+  isPluginInstallRoot,
+  providerModelKey,
+  resolveAgyBinary,
+  resolveChatCompletionsEndpoint,
   resolveSharedHomeDir,
+  type CtxDreamInput,
+  type CtxExtractInput,
+  type CtxMemoryInput,
+  type CtxSearchInput,
+  type CtxStatusInput,
+  type HarnessId,
   type MemoryEngine,
   type QueueWorker,
+  type RpcDispatchResolvers,
+  type ToolExecutionOptions,
+  type ToolExecutionResult,
+  type ToolProjectParams,
 } from '@magic-memory/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { registerMemoryMcpTools } from '../mcp/tools.js'
+import {
+  HOOK_SOCKET_CORE_VERSION,
+  HookSocketServer,
+  type HookEventHandler,
+  type HookSocketLogger,
+} from './hook-socket-server.js'
 
 export const DEFAULT_DAEMON_HOST = '127.0.0.1'
 export const DEFAULT_DAEMON_PORT = 19456
 export const DAEMON_VERSION = '0.2.0'
+export const CORE_VERSION = HOOK_SOCKET_CORE_VERSION
 export const UI_SESSION_COOKIE_NAME = 'mm_ui_session'
 export const DEFAULT_MCP_SESSION_IDLE_TTL_MS = 30 * 60_000
+export const MAX_MCP_SESSIONS = 64
+export const MAX_SSE_CONNECTIONS = 16
+export const DEFAULT_SSE_POLL_INTERVAL_MS = 2_000
+export const DEFAULT_SSE_HEARTBEAT_INTERVAL_MS = 25_000
+
+export const WEB_UI_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ')
 
 const UI_SESSION_HMAC_CONTEXT = 'magic-memory-ui-session'
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB
+const DEFAULT_BUILT_IN_ADAPTER_NAMES = new Set<string>(['default-composite', 'http-openai', 'agy-acp', 'composite'])
+const VALID_HARNESS_IDS = new Set<string>(['dsh', 'agy', 'pi', 'mcp', 'cli', 'unknown'])
+const VALID_PROXY_TOOL_NAMES = new Set<string>([
+  'ctx_memory',
+  'ctx_search',
+  'ctx_bootstrap',
+  'ctx_status',
+  'ctx_extract',
+  'ctx_dream',
+])
+const VALID_CTX_MEMORY_ACTIONS = new Set<string>([
+  'write',
+  'update',
+  'archive',
+  'restore',
+  'merge',
+  'get',
+  'list',
+  'history',
+  'revert',
+])
+
+export type DaemonProxyToolName =
+  | 'ctx_memory'
+  | 'ctx_search'
+  | 'ctx_bootstrap'
+  | 'ctx_status'
+  | 'ctx_extract'
+  | 'ctx_dream'
+
+export interface WorkerHealthDiagnostics {
+  readonly workerHealthy: boolean
+  readonly workerWarnings: readonly string[]
+}
 
 export interface DaemonServerOptions {
   readonly engine: MemoryEngine
@@ -44,6 +126,17 @@ export interface DaemonServerOptions {
   readonly webUiHtmlPath?: string
   readonly defaultCwd?: string
   readonly mcpSessionIdleTtlMs?: number
+  readonly maxMcpSessions?: number
+  readonly maxSseConnections?: number
+  readonly ssePollIntervalMs?: number
+  readonly sseHeartbeatIntervalMs?: number
+  readonly enableHookSocket?: boolean
+  readonly hookSocketPath?: string
+  readonly hookTelemetryFlushIntervalMs?: number
+  readonly hookRequestTimeoutMs?: number
+  readonly hookHandler?: HookEventHandler
+  readonly env?: NodeJS.ProcessEnv
+  readonly logger?: HookSocketLogger
   readonly onShutdownRequested?: () => void
 }
 
@@ -54,9 +147,15 @@ export interface DaemonAddress {
 }
 
 interface ActiveMcpSession {
+  readonly id: string
   readonly server: McpServer
   readonly transport: StreamableHTTPServerTransport
   lastActivityAt: number
+  inFlightCount: number
+}
+
+interface ActiveSseClient {
+  readonly close: () => void
 }
 
 export function resolveDaemonTokenPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -136,6 +235,141 @@ export function isLoopbackOriginHeader(originHeader: string | undefined): boolea
   }
 }
 
+function isLocalNoAuthHttpEndpoint(rawEndpoint: string, apiKeyEnv: string): boolean {
+  try {
+    const parsed = new URL(rawEndpoint.trim())
+    if (!isLoopbackHostname(parsed.hostname)) return false
+    if (parsed.port === '11434') return true
+    return apiKeyEnv.trim().length === 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Evaluate whether the daemon background worker (extractor / dreamer) can resolve
+ * a usable LLM route and credentials in the daemon's own process environment.
+ */
+export function evaluateDaemonWorkerHealth(
+  engine: MemoryEngine,
+  worker?: QueueWorker,
+  env: NodeJS.ProcessEnv = process.env,
+): WorkerHealthDiagnostics {
+  if (engine.storage.isClosed()) {
+    return { workerHealthy: false, workerWarnings: ['Memory database handle is closed.'] }
+  }
+
+  const cfg = engine.getConfig()
+  if (!cfg.enabled) {
+    return { workerHealthy: true, workerWarnings: [] }
+  }
+
+  const warnings: string[] = []
+  let workerHealthy = true
+  const needsBackgroundLlm = cfg.extractor.enabled || cfg.dreamer.enabled
+
+  if (needsBackgroundLlm) {
+    const hasCustomAdapter = Boolean(
+      worker && !DEFAULT_BUILT_IN_ADAPTER_NAMES.has(worker.llmAdapter.name),
+    )
+
+    if (!hasCustomAdapter) {
+      const llm = cfg.llm
+      const checkHttp = (): { readonly configured: boolean; readonly usable: boolean; readonly warning?: string } => {
+        const endpoint = resolveChatCompletionsEndpoint(llm.endpoint)
+        const model = llm.model.trim()
+        if (!endpoint || !model) {
+          return {
+            configured: false,
+            usable: false,
+            warning: `HTTP LLM endpoint or model is not configured (mode=${llm.mode}).`,
+          }
+        }
+        const storedKey = llm.apiKey?.trim() ?? ''
+        const envName = llm.apiKeyEnv?.trim() ?? ''
+        const envKey = envName ? (env[envName] ?? '').trim() : ''
+        if (storedKey.length > 0 || envKey.length > 0 || isLocalNoAuthHttpEndpoint(llm.endpoint, envName)) {
+          return { configured: true, usable: true }
+        }
+        const detail = envName
+          ? `stored apiKey is empty and env var "${envName}" is unset/empty in the daemon process`
+          : 'both apiKey and apiKeyEnv are empty'
+        return {
+          configured: true,
+          usable: false,
+          warning: `HTTP LLM endpoint (${llm.endpoint}) cannot authenticate: ${detail}. Set an explicit apiKey or export ${envName || 'the API key'} in the daemon environment.`,
+        }
+      }
+
+      const checkAcp = (): { readonly usable: boolean; readonly warning?: string } => {
+        const bin = resolveAgyBinary(llm.acpBinaryPath, env)
+        if (bin) return { usable: true }
+        return {
+          usable: false,
+          warning: 'Antigravity CLI ("agy") binary not found for agy-acp mode in daemon PATH or llm.acpBinaryPath.',
+        }
+      }
+
+      if (llm.mode === 'agy-acp') {
+        const acp = checkAcp()
+        if (!acp.usable) {
+          workerHealthy = false
+          if (acp.warning) warnings.push(acp.warning)
+        }
+      } else if (llm.mode === 'http-only') {
+        const http = checkHttp()
+        if (!http.usable) {
+          workerHealthy = false
+          if (http.warning) warnings.push(http.warning)
+        }
+      } else {
+        const http = checkHttp()
+        if (http.configured) {
+          if (!http.usable) {
+            workerHealthy = false
+            if (http.warning) warnings.push(http.warning)
+          }
+        } else {
+          const explicitAcp = cfg.extractor.provider === 'agy-acp' || cfg.dreamer.provider === 'agy-acp'
+          if (explicitAcp) {
+            const acp = checkAcp()
+            if (!acp.usable) {
+              workerHealthy = false
+              if (acp.warning) warnings.push(acp.warning)
+            }
+          } else {
+            workerHealthy = false
+            warnings.push(
+              'Background extractor/dreamer is enabled, but no auxiliary LLM route is configured for the headless daemon (llm.mode="host-or-http" with empty HTTP endpoint/model). Configure llm.mode="agy-acp" or set an HTTP endpoint, model, and API key.',
+            )
+          }
+        }
+      }
+    }
+  }
+
+  return { workerHealthy, workerWarnings: warnings }
+}
+
+function readCurrentDataRevision(engine: MemoryEngine): number {
+  if (engine.storage.isClosed()) return 0
+  const storageLike = engine.storage as unknown as {
+    getDataRevision?: () => number
+    getMutationEpoch?: () => number
+    getDataVersion?: () => number
+  }
+  if (typeof storageLike.getDataRevision === 'function') {
+    try {
+      return storageLike.getDataRevision()
+    } catch {
+      // Fall through to legacy revision calculation
+    }
+  }
+  const epoch = typeof storageLike.getMutationEpoch === 'function' ? storageLike.getMutationEpoch() : 0
+  const dataVer = typeof storageLike.getDataVersion === 'function' ? storageLike.getDataVersion() : 0
+  return epoch + dataVer
+}
+
 function extractBearerToken(req: IncomingMessage): string | null {
   const raw = req.headers['authorization']
   if (typeof raw !== 'string') return null
@@ -162,6 +396,10 @@ function extractCookieValue(req: IncomingMessage, name: string): string | null {
 
 function headerAsString(value: string | string[] | undefined): string | undefined {
   return typeof value === 'string' ? value : Array.isArray(value) && value.length > 0 ? value[0] : undefined
+}
+
+function parseHarnessId(value: unknown): HarnessId | undefined {
+  return typeof value === 'string' && VALID_HARNESS_IDS.has(value) ? (value as HarnessId) : undefined
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
@@ -266,30 +504,62 @@ export class DaemonServer {
   readonly tokenPath: string | null
 
   private readonly engine: MemoryEngine
+  private readonly worker?: QueueWorker
   private readonly webUiHtmlPath?: string
   private readonly defaultCwd?: string
   private readonly mcpSessionIdleTtlMs: number
+  private readonly maxMcpSessions: number
+  private readonly maxSseConnections: number
+  private readonly ssePollIntervalMs: number
+  private readonly sseHeartbeatIntervalMs: number
+  private readonly env: NodeJS.ProcessEnv
+  private readonly logger?: HookSocketLogger
   private readonly onShutdownRequested?: () => void
   private readonly startedAt = Date.now()
   private readonly mcpSessions = new Map<string, ActiveMcpSession>()
+  private readonly sseClients = new Set<ActiveSseClient>()
+  private readonly hookSocketServer: HookSocketServer | null
   private httpServer: Server | null = null
   private listeningAddress: DaemonAddress | null = null
+  private activeHookSocketPath: string | null = null
+  private lastHookSocketError: string | null = null
   private sessionReaperTimer: ReturnType<typeof setInterval> | null = null
+  private warmupTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(options: DaemonServerOptions) {
     this.engine = options.engine
+    this.worker = options.worker
     this.host = options.host?.trim() || DEFAULT_DAEMON_HOST
     this.requestedPort = options.port ?? DEFAULT_DAEMON_PORT
     this.webUiHtmlPath = options.webUiHtmlPath
     this.defaultCwd = options.defaultCwd
     this.mcpSessionIdleTtlMs = Math.max(50, options.mcpSessionIdleTtlMs ?? DEFAULT_MCP_SESSION_IDLE_TTL_MS)
+    this.maxMcpSessions = Math.max(1, options.maxMcpSessions ?? MAX_MCP_SESSIONS)
+    this.maxSseConnections = Math.max(1, options.maxSseConnections ?? MAX_SSE_CONNECTIONS)
+    this.ssePollIntervalMs = Math.max(50, options.ssePollIntervalMs ?? DEFAULT_SSE_POLL_INTERVAL_MS)
+    this.sseHeartbeatIntervalMs = Math.max(100, options.sseHeartbeatIntervalMs ?? DEFAULT_SSE_HEARTBEAT_INTERVAL_MS)
+    this.env = options.env ?? process.env
+    this.logger = options.logger
     this.onShutdownRequested = options.onShutdownRequested
+    this.hookSocketServer =
+      options.enableHookSocket === true || Boolean(options.hookSocketPath?.trim())
+        ? new HookSocketServer({
+            engine: options.engine,
+            socketPath: options.hookSocketPath,
+            env: this.env,
+            telemetryFlushIntervalMs: options.hookTelemetryFlushIntervalMs,
+            requestTimeoutMs: options.hookRequestTimeoutMs,
+            coreVersion: CORE_VERSION,
+            logger: options.logger,
+            hookHandler: options.hookHandler,
+          })
+        : null
 
     if (options.token?.trim()) {
       this.token = options.token.trim()
       this.tokenPath = options.tokenPath ?? null
     } else {
-      const targetTokenPath = options.tokenPath ?? resolveDaemonTokenPath()
+      const targetTokenPath = options.tokenPath ?? resolveDaemonTokenPath(this.env)
       this.token = loadOrCreateDaemonToken(targetTokenPath)
       this.tokenPath = targetTokenPath
     }
@@ -303,10 +573,42 @@ export class DaemonServer {
     return this.mcpSessions.size
   }
 
-  /** Close and evict MCP sessions idle for at least `mcpSessionIdleTtlMs`. */
+  get activeSseClientCount(): number {
+    return this.sseClients.size
+  }
+
+  get hookSocketPath(): string | null {
+    return this.activeHookSocketPath
+  }
+
+  get hookSocketError(): string | null {
+    return this.lastHookSocketError
+  }
+
+  getWorkerHealth(): WorkerHealthDiagnostics {
+    return evaluateDaemonWorkerHealth(this.engine, this.worker, this.env)
+  }
+
+  flushHookTelemetry(): void {
+    this.hookSocketServer?.flushTelemetry()
+  }
+
+  private logWarn(message: string): void {
+    if (this.logger?.warn) {
+      this.logger.warn(message)
+    } else {
+      process.stderr.write(`${message}\n`)
+    }
+  }
+
+  /** Close and evict idle MCP sessions that have no active in-flight requests. */
   async evictIdleMcpSessions(now: number = Date.now()): Promise<number> {
     const expired: ActiveMcpSession[] = []
     for (const [sid, session] of this.mcpSessions.entries()) {
+      if (session.inFlightCount > 0) {
+        session.lastActivityAt = now
+        continue
+      }
       if (now - session.lastActivityAt >= this.mcpSessionIdleTtlMs) {
         this.mcpSessions.delete(sid)
         expired.push(session)
@@ -316,6 +618,30 @@ export class DaemonServer {
       await Promise.allSettled(expired.map(closeMcpSession))
     }
     return expired.length
+  }
+
+  private async enforceMcpSessionCapacity(): Promise<void> {
+    if (this.mcpSessions.size < this.maxMcpSessions) return
+    await this.evictIdleMcpSessions()
+    while (this.mcpSessions.size >= this.maxMcpSessions) {
+      let victim: ActiveMcpSession | null = null
+      for (const session of this.mcpSessions.values()) {
+        if (session.inFlightCount > 0) continue
+        if (!victim || session.lastActivityAt < victim.lastActivityAt) {
+          victim = session
+        }
+      }
+      if (!victim) {
+        for (const session of this.mcpSessions.values()) {
+          if (!victim || session.lastActivityAt < victim.lastActivityAt) {
+            victim = session
+          }
+        }
+      }
+      if (!victim) break
+      this.mcpSessions.delete(victim.id)
+      await closeMcpSession(victim)
+    }
   }
 
   async start(): Promise<DaemonAddress> {
@@ -349,13 +675,53 @@ export class DaemonServer {
     }, reapIntervalMs)
     this.sessionReaperTimer.unref?.()
 
+    if (this.hookSocketServer) {
+      this.activeHookSocketPath = await this.hookSocketServer.start()
+      this.lastHookSocketError = this.activeHookSocketPath
+        ? null
+        : (this.hookSocketServer.lastError ?? `Hook socket server failed to bind ${this.hookSocketServer.socketPath}`)
+      if (this.lastHookSocketError) {
+        this.logWarn(`[magic-memory] hook socket startup error: ${this.lastHookSocketError}`)
+      }
+      // Schedule non-blocking pre-warmup of in-memory vector slabs after startup.
+      this.warmupTimer = setTimeout(() => {
+        this.warmupTimer = null
+        if (this.engine.storage.isClosed()) return
+        try {
+          const cfg = this.engine.getConfig()
+          if (this.engine.embeddings.isConfigured(cfg.embedding)) {
+            const key = providerModelKey(cfg.embedding)
+            this.engine.embeddings.vectorIndex.getSlab('memory', key)
+            this.engine.embeddings.vectorIndex.getSlab('episode', key)
+          }
+        } catch {
+          // Non-fatal warmup error
+        }
+      }, 50)
+      this.warmupTimer.unref?.()
+    }
+
     return this.listeningAddress
   }
 
   async stop(): Promise<void> {
+    if (this.warmupTimer) {
+      clearTimeout(this.warmupTimer)
+      this.warmupTimer = null
+    }
     if (this.sessionReaperTimer) {
       clearInterval(this.sessionReaperTimer)
       this.sessionReaperTimer = null
+    }
+
+    for (const client of Array.from(this.sseClients)) {
+      try { client.close() } catch { /* ignore */ }
+    }
+    this.sseClients.clear()
+
+    if (this.hookSocketServer) {
+      await this.hookSocketServer.stop()
+      this.activeHookSocketPath = null
     }
 
     const sessions = Array.from(this.mcpSessions.values())
@@ -409,15 +775,31 @@ export class DaemonServer {
     const pathname = url.pathname
 
     if (pathname === '/health' && method === 'GET') {
-      const stats = this.engine.turnQueue.getQueueStats()
+      if (this.isAuthorized(req, false, url)) {
+        const stats = this.engine.turnQueue.getQueueStats()
+        const workerHealth = this.getWorkerHealth()
+        sendJson(res, 200, {
+          ok: true,
+          status: 'ok',
+          schemaVersion: this.engine.storage.schemaVersion,
+          version: DAEMON_VERSION,
+          coreVersion: CORE_VERSION,
+          pid: process.pid,
+          dbPath: this.engine.storage.path,
+          hookSocketPath: this.activeHookSocketPath,
+          hookSocketError: this.lastHookSocketError,
+          workerHealthy: workerHealth.workerHealthy,
+          workerWarnings: workerHealth.workerWarnings,
+          queuePending: stats.pending,
+          queueStats: stats,
+          uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+        })
+        return
+      }
       sendJson(res, 200, {
         ok: true,
+        status: 'ok',
         schemaVersion: this.engine.storage.schemaVersion,
-        dbPath: this.engine.storage.path,
-        queuePending: stats.pending,
-        queueStats: stats,
-        uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
-        pid: process.pid,
         version: DAEMON_VERSION,
       })
       return
@@ -438,7 +820,9 @@ export class DaemonServer {
       const headers: Record<string, string> = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
+        'content-security-policy': WEB_UI_CONTENT_SECURITY_POLICY,
         'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
         'referrer-policy': 'no-referrer',
       }
       if (authedByToken) {
@@ -446,6 +830,20 @@ export class DaemonServer {
       }
       res.writeHead(200, headers)
       res.end(this.loadWebUiHtml())
+      return
+    }
+
+    if (pathname === '/api/magic-memory/events') {
+      if (method !== 'GET') return sendApiError(res, 405, 'http/method-not-allowed', 'Method not allowed')
+      if (!this.isAuthorized(req, false, url) && !this.hasValidUiSessionCookie(req)) return sendUnauthorized(res)
+      this.handleSseEventsRequest(req, res)
+      return
+    }
+
+    if (pathname === '/api/magic-memory/tool') {
+      if (method !== 'POST') return sendApiError(res, 405, 'http/method-not-allowed', 'Method not allowed')
+      if (!this.isAuthorized(req, false, url)) return sendUnauthorized(res)
+      await this.handleToolProxyRequest(req, res)
       return
     }
 
@@ -459,7 +857,11 @@ export class DaemonServer {
       const bodyObj = typeof parsed.value === 'object' && parsed.value !== null && !Array.isArray(parsed.value)
         ? (parsed.value as Record<string, unknown>)
         : {}
-      const op = typeof bodyObj['op'] === 'string' ? bodyObj['op'].trim() : ''
+      const op = typeof bodyObj['op'] === 'string'
+        ? bodyObj['op'].trim()
+        : typeof bodyObj['action'] === 'string'
+          ? bodyObj['action'].trim()
+          : ''
       if (!op) return sendApiError(res, 400, 'magic-memory/missing-op', 'Missing required RPC "op" string')
 
       const reqAbort = new AbortController()
@@ -468,8 +870,18 @@ export class DaemonServer {
       }
       res.once('close', onClose)
       try {
+        const fallbackProjectId =
+          typeof bodyObj['fallbackProjectId'] === 'string' && bodyObj['fallbackProjectId'].trim().length > 0
+            ? bodyObj['fallbackProjectId'].trim()
+            : undefined
+        const resolvers: RpcDispatchResolvers = {
+          defaultHarness: parseHarnessId(bodyObj['defaultHarness']) ?? 'cli',
+          allowAdminRpc: bodyObj['allowAdminRpc'] === false ? false : true,
+          isIgnoredProjectDir: dirPath => isPluginInstallRoot(dirPath, this.env),
+          ...(fallbackProjectId ? { fallbackProjectId } : {}),
+        }
         const envelope = await dispatchMagicMemoryAction(
-          this.engine, op, bodyObj['payload'] ?? {}, reqAbort.signal, { defaultHarness: 'cli' },
+          this.engine, op, bodyObj['payload'] ?? {}, reqAbort.signal, resolvers,
         )
         sendJson(res, 200, envelope)
       } finally {
@@ -497,6 +909,182 @@ export class DaemonServer {
     sendApiError(res, 404, 'http/not-found', `Route not found: ${method} ${pathname}`)
   }
 
+  private async handleToolProxyRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const parsed = await readJsonBodyBounded(req)
+    if (!parsed.ok) return sendApiError(res, parsed.status, 'http/bad-request', parsed.message)
+
+    if (typeof parsed.value !== 'object' || parsed.value === null || Array.isArray(parsed.value)) {
+      return sendApiError(res, 400, 'magic-memory/invalid-body', 'Request body must be a JSON object')
+    }
+    const bodyObj = parsed.value as Record<string, unknown>
+    const tool = typeof bodyObj['tool'] === 'string' ? bodyObj['tool'].trim() : ''
+    if (!VALID_PROXY_TOOL_NAMES.has(tool)) {
+      return sendApiError(
+        res,
+        400,
+        'magic-memory/invalid-tool',
+        `Unknown or missing tool "${tool}". Expected one of: ${Array.from(VALID_PROXY_TOOL_NAMES).join(', ')}`,
+      )
+    }
+
+    const rawArgs = bodyObj['args']
+    if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) {
+      return sendApiError(res, 400, 'magic-memory/invalid-args', 'Tool "args" must be a JSON object')
+    }
+    const args = (rawArgs as Record<string, unknown> | undefined) ?? {}
+
+    if (tool === 'ctx_memory') {
+      const action = typeof args['action'] === 'string' ? args['action'].trim() : ''
+      if (!VALID_CTX_MEMORY_ACTIONS.has(action)) {
+        return sendApiError(
+          res,
+          400,
+          'magic-memory/invalid-action',
+          `Invalid ctx_memory action "${action}". Expected one of: ${Array.from(VALID_CTX_MEMORY_ACTIONS).join(', ')}`,
+        )
+      }
+    } else if (tool === 'ctx_search' && typeof args['query'] !== 'string') {
+      return sendApiError(res, 400, 'magic-memory/invalid-args', 'ctx_search requires a string "query" in args')
+    }
+
+    const fallbackHarnessSession = parseHarnessId(bodyObj['fallbackHarnessSession'])
+    const hasDefaultCwdField = Object.prototype.hasOwnProperty.call(bodyObj, 'defaultCwd')
+    const resolvedDefaultCwd = hasDefaultCwdField
+      ? (typeof bodyObj['defaultCwd'] === 'string' && bodyObj['defaultCwd'].trim().length > 0
+          ? bodyObj['defaultCwd'].trim()
+          : undefined)
+      : (fallbackHarnessSession ? undefined : this.defaultCwd)
+
+    const execOpts: ToolExecutionOptions = {
+      sourceHarness: parseHarnessId(bodyObj['sourceHarness']) ?? 'mcp',
+      isSubagent: bodyObj['isSubagent'] === true,
+      defaultCwd: resolvedDefaultCwd,
+      isIgnoredDir: dirPath => isPluginInstallRoot(dirPath, this.env),
+      fallbackHarnessSession,
+      preferLatestProject: bodyObj['preferLatestProject'] === true,
+    }
+
+    const reqAbort = new AbortController()
+    const onClose = () => {
+      if (!res.writableEnded) reqAbort.abort(new Error('HTTP client disconnected'))
+    }
+    res.once('close', onClose)
+    try {
+      let result: ToolExecutionResult
+      switch (tool as DaemonProxyToolName) {
+        case 'ctx_memory':
+          result = await executeCtxMemory(this.engine, args as unknown as CtxMemoryInput, execOpts, reqAbort.signal)
+          break
+        case 'ctx_search':
+          result = await executeCtxSearch(this.engine, args as unknown as CtxSearchInput, execOpts, reqAbort.signal)
+          break
+        case 'ctx_bootstrap':
+          result = await executeCtxBootstrap(this.engine, args as ToolProjectParams, execOpts)
+          break
+        case 'ctx_status':
+          result = await executeCtxStatus(this.engine, args as CtxStatusInput, execOpts)
+          break
+        case 'ctx_extract':
+          result = await executeCtxExtract(this.engine, args as CtxExtractInput, execOpts, reqAbort.signal)
+          break
+        case 'ctx_dream':
+          result = await executeCtxDream(this.engine, args as CtxDreamInput, execOpts, reqAbort.signal)
+          break
+      }
+      sendJson(res, 200, { ok: true, result })
+    } finally {
+      res.off('close', onClose)
+    }
+  }
+
+  private handleSseEventsRequest(req: IncomingMessage, res: ServerResponse): void {
+    if (this.sseClients.size >= this.maxSseConnections) {
+      sendApiError(
+        res,
+        503,
+        'sse/too-many-connections',
+        `Maximum concurrent SSE connections (${this.maxSseConnections}) reached`,
+      )
+      return
+    }
+
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+      'x-content-type-options': 'nosniff',
+    })
+    res.flushHeaders?.()
+
+    let closed = false
+    let lastRevision = readCurrentDataRevision(this.engine)
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+
+    const safeWrite = (chunk: string): boolean => {
+      if (closed || res.writableEnded || res.destroyed) return false
+      try {
+        res.write(chunk)
+        return true
+      } catch {
+        cleanup()
+        return false
+      }
+    }
+
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      if (pollTimer) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
+      req.off('close', cleanup)
+      res.off('close', cleanup)
+      res.off('error', cleanup)
+      this.sseClients.delete(client)
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.end() } catch { /* ignore */ }
+      }
+    }
+
+    const client: ActiveSseClient = { close: cleanup }
+    this.sseClients.add(client)
+
+    req.once('close', cleanup)
+    res.once('close', cleanup)
+    res.once('error', cleanup)
+
+    if (!safeWrite(`data: ${JSON.stringify({ type: 'connected', revision: lastRevision, ts: Date.now() })}\n\n`)) {
+      return
+    }
+
+    pollTimer = setInterval(() => {
+      if (closed) return
+      if (this.engine.storage.isClosed()) {
+        cleanup()
+        return
+      }
+      const nextRevision = readCurrentDataRevision(this.engine)
+      if (nextRevision !== lastRevision) {
+        lastRevision = nextRevision
+        safeWrite(`event: change\ndata: ${JSON.stringify({ type: 'change', revision: nextRevision, ts: Date.now() })}\n\n`)
+      }
+    }, this.ssePollIntervalMs)
+    pollTimer.unref?.()
+
+    heartbeatTimer = setInterval(() => {
+      if (closed) return
+      safeWrite(`: heartbeat ${Date.now()}\n\n`)
+    }, this.sseHeartbeatIntervalMs)
+    heartbeatTimer.unref?.()
+  }
+
   private async handleMcpRequest(req: IncomingMessage, res: ServerResponse, method: string): Promise<void> {
     if (method !== 'POST' && method !== 'GET' && method !== 'DELETE') {
       return sendRpcError(res, 405, -32000, 'Method not allowed')
@@ -509,8 +1097,14 @@ export class DaemonServer {
       if (!sessionId) return sendRpcError(res, 400, -32000, 'Missing mcp-session-id header')
       const existing = this.mcpSessions.get(sessionId)
       if (!existing) return sendRpcError(res, 404, -32001, 'MCP session not found')
+      existing.inFlightCount += 1
       existing.lastActivityAt = Date.now()
-      await existing.transport.handleRequest(req, res)
+      try {
+        await existing.transport.handleRequest(req, res)
+      } finally {
+        existing.inFlightCount = Math.max(0, existing.inFlightCount - 1)
+        existing.lastActivityAt = Date.now()
+      }
       return
     }
 
@@ -520,14 +1114,22 @@ export class DaemonServer {
     if (sessionId) {
       const existing = this.mcpSessions.get(sessionId)
       if (!existing) return sendRpcError(res, 404, -32001, 'MCP session not found')
+      existing.inFlightCount += 1
       existing.lastActivityAt = Date.now()
-      await existing.transport.handleRequest(req, res, parsed.value)
+      try {
+        await existing.transport.handleRequest(req, res, parsed.value)
+      } finally {
+        existing.inFlightCount = Math.max(0, existing.inFlightCount - 1)
+        existing.lastActivityAt = Date.now()
+      }
       return
     }
 
     if (!isInitializeJsonRpc(parsed.value)) {
       return sendRpcError(res, 400, -32000, 'Bad Request: No valid mcp-session-id provided for non-initialize request')
     }
+
+    await this.enforceMcpSessionCapacity()
 
     const mcpServer = new McpServer({ name: 'magic-memory-daemon', version: DAEMON_VERSION })
     registerMemoryMcpTools(mcpServer, this.engine, {
@@ -540,7 +1142,13 @@ export class DaemonServer {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: sid => {
-        this.mcpSessions.set(sid, { server: mcpServer, transport, lastActivityAt: Date.now() })
+        this.mcpSessions.set(sid, {
+          id: sid,
+          server: mcpServer,
+          transport,
+          lastActivityAt: Date.now(),
+          inFlightCount: 0,
+        })
       },
       onsessionclosed: sid => {
         this.mcpSessions.delete(sid)
