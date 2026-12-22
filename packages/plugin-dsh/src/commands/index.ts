@@ -87,15 +87,26 @@ export function registerMagicMemoryCommands(ctx: Context, service: MagicMemorySe
 
     reg({
       name: 'ctx-dream',
-      description: 'Run Dreamer background maintenance now (optional task name: housekeep | curate).',
-      input: { hint: '[housekeep|curate]' },
+      description: 'Run Dreamer background maintenance now (optional task: housekeep | curate | audit, optional scope: all).',
+      input: { hint: '[housekeep|curate|audit] [all]' },
       async handler(inv): Promise<CommandResult> {
         const { projectId } = await resolveCommandScope(ctx, service, inv)
-        const arg = inv.rawInput.trim()
+        const parts = inv.rawInput.trim().split(/\s+/).filter(Boolean)
+        const arg = parts[0] ?? ''
+        const allFlag = parts[1] === 'all' || parts[1] === '*'
         if (arg && !VALID_DREAM_TASKS.has(arg)) {
           return { kind: 'error', text: `Unknown Dreamer task "${arg}". Valid tasks: ${DREAM_TASK_NAMES.join(', ')}` }
         }
-        const res = await executeCtxDream(service.engine, { project_id: projectId, task: arg ? (arg as DreamTaskName) : undefined }, { sourceHarness: 'dsh' }, inv.signal)
+        const res = await executeCtxDream(
+          service.engine,
+          {
+            project_id: allFlag ? '*' : projectId,
+            ...(allFlag ? { all_projects: true } : {}),
+            task: arg ? (arg as DreamTaskName) : undefined,
+          },
+          { sourceHarness: 'dsh' },
+          inv.signal,
+        )
         return { kind: res.ok ? 'success' : 'error', text: res.text }
       },
     })

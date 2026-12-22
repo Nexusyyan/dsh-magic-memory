@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,13 +9,24 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { ALL_PROJECTS_SCOPE, GLOBAL_PROJECT_ID, QUEUE_WORKER_LEASE_KEY, type AuxiliaryLlmAdapter } from '@magic-memory/core'
+import {
+  ALL_PROJECTS_SCOPE,
+  GLOBAL_PROJECT_ID,
+  MemoryEngine,
+  QUEUE_WORKER_LEASE_KEY,
+  dispatchMagicMemoryAction,
+  executeCtxDream,
+  executeCtxExtract,
+  executeCtxMemory,
+  type AuxiliaryLlmAdapter,
+} from '@magic-memory/core'
 import {
   DEFAULT_MCP_SEARCH_MIN_SCORE,
   MAGIC_MEMORY_APP_URI,
   MCP_APP_MIME_TYPE,
   createMagicMemoryMcpServer,
   isLocalDaemonRunning,
+  probeLocalDaemon,
   resolveMcpMinScore,
 } from '../src/mcp-agy.js'
 
@@ -497,7 +509,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect((resRead.contents[0] as { mimeType?: string })?.mimeType).toBe(MCP_APP_MIME_TYPE)
   })
 
-  it('auto-resolves owning projectId on ID mutations, supports batch archive ids, and surfaces nearDuplicates on write', async () => {
+  it('refuses cross-project ID mutations by default, allows explicit cross_project/project_id, supports batch archive ids, and surfaces nearDuplicates on write', async () => {
     const dirA = makeTempDir('mm-mcp-a-')
     const dirB = makeTempDir('mm-mcp-b-')
     const dbPath = join(dirA, 'memory.db')
@@ -538,24 +550,64 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
       importance: 45,
     }).memory
 
-    // 1. Update memory in project A WITHOUT passing cwd or project_id (even though project B is latest)
+    // 1. Cross-project update of memory in project A from defaultCwd=dirB is refused by default
+    const updRefused = await client.callTool({
+      name: 'ctx_memory',
+      arguments: {
+        action: 'update',
+        id: m1.id,
+        content: 'Unauthorized cross-project mutation.',
+      },
+    })
+    expect(updRefused.isError).toBe(true)
+    const updRefusedText = (updRefused.content as Array<{ type: string; text: string }>)[0]?.text ?? ''
+    expect(updRefusedText).toMatch(/Cross-project mutation refused/i)
+    expect(handle.engine.getMemory(m1.id)?.content).toBe('Legacy constraint in project A that needs updating.')
+
+    // Explicitly passing target project_id (or cross_project: true) succeeds
+    const updByProject = await client.callTool({
+      name: 'ctx_memory',
+      arguments: {
+        action: 'update',
+        id: m1.id,
+        project_id: projA.projectId,
+        content: 'Updated constraint in project A via project_id.',
+      },
+    })
+    expect(updByProject.isError).not.toBe(true)
+    expect(handle.engine.getMemory(m1.id)?.content).toBe('Updated constraint in project A via project_id.')
+
     const updRes = await client.callTool({
       name: 'ctx_memory',
       arguments: {
         action: 'update',
         id: m1.id,
+        cross_project: true,
         content: 'Updated constraint in project A.',
       },
     })
     expect(updRes.isError).not.toBe(true)
     expect(handle.engine.getMemory(m1.id)?.content).toBe('Updated constraint in project A.')
 
-    // 2. Batch archive across multiple IDs (even spanning different projects) in one call
+    // 2. Batch archive spanning different projects is refused by default, and succeeds with cross_project: true
+    const archRefused = await client.callTool({
+      name: 'ctx_memory',
+      arguments: {
+        action: 'archive',
+        ids: [m2.id, m3.id],
+        reason: 'ephemeral metrics cleanup',
+      },
+    })
+    expect(archRefused.isError).toBe(true)
+    expect(handle.engine.getMemory(m2.id)?.status).toBe('active')
+    expect(handle.engine.getMemory(m3.id)?.status).toBe('active')
+
     const archRes = await client.callTool({
       name: 'ctx_memory',
       arguments: {
         action: 'archive',
         ids: [m2.id, m3.id],
+        cross_project: true,
         reason: 'ephemeral metrics cleanup',
       },
     })
@@ -564,7 +616,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(handle.engine.getMemory(m2.id)?.status).toBe('archived')
     expect(handle.engine.getMemory(m3.id)?.status).toBe('archived')
 
-    // 3. Write near-duplicate surfaces merge/archive hint in text summary
+    // 3. Write near-duplicate is blocked by lexical dedup guard by default, and force=true still surfaces nearDuplicates hint
     const nearRes = await client.callTool({
       name: 'ctx_memory',
       arguments: {
@@ -576,8 +628,23 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     })
     expect(nearRes.isError).not.toBe(true)
     const nearText = (nearRes.content as Array<{ type: string; text: string }>)[0]?.text ?? ''
-    expect(nearText).toContain('Near-duplicate(s) detected')
+    expect(nearText).toContain('Deduplicated')
     expect(nearText).toContain(`#${m1.id}`)
+
+    const forcedNearRes = await client.callTool({
+      name: 'ctx_memory',
+      arguments: {
+        action: 'write',
+        cwd: dirA,
+        category: 'CONSTRAINTS',
+        content: 'Updated constraint in project A!',
+        force: true,
+      },
+    })
+    expect(forcedNearRes.isError).not.toBe(true)
+    const forcedText = (forcedNearRes.content as Array<{ type: string; text: string }>)[0]?.text ?? ''
+    expect(forcedText).toContain('Near-duplicate(s) detected')
+    expect(forcedText).toContain(`#${m1.id}`)
   })
 
   it('keeps no-project and PLUGIN_ROOT MCP calls in global-only mode without registering ghost projects', async () => {
@@ -677,7 +744,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(ovVal.overview.project.projectId).toBe(GLOBAL_PROJECT_ID)
     expect(ovVal.overview.activeMemoryCount).toBe(0)
     expect(ovVal.overview.globalProfileCount).toBe(1)
-    expect(ovVal.overview.dreamerTasks.map(t => t.taskName)).toEqual(['housekeep'])
+    expect(ovVal.overview.dreamerTasks.map(t => t.taskName)).toEqual(['housekeep', 'curate', 'audit'])
     expect(ovVal.projects.map(p => p.projectId)).toEqual([GLOBAL_PROJECT_ID, realProj.projectId])
 
     // 4. Active no-project AGY session: explicit session_id/project_id stays scoped to __global__,
@@ -732,14 +799,14 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const activeWorkspaceOpen = await client.callTool({ name: 'open_magic_memory', arguments: {} })
     expect((activeWorkspaceOpen.structuredContent as { projectId: string }).projectId).toBe(realProj.projectId)
 
-    // 6. Dreamer on __global__ only triggers housekeep
+    // 6. Dreamer on __global__ now supports curate/housekeep/audit (default runs curate)
     const dreamRes = await client.callTool({
       name: 'ctx_dream',
       arguments: { project_id: GLOBAL_PROJECT_ID },
     })
     expect(dreamRes.isError).not.toBe(true)
     const dreamRuns = (dreamRes.structuredContent as { runs: Array<{ taskName: string }> }).runs
-    expect(dreamRuns.map(r => r.taskName)).toEqual(['housekeep'])
+    expect(dreamRuns.map(r => r.taskName)).toEqual(['curate'])
 
     // Still only the explicitly registered realProjectDir exists in listProjects() (non-global default)
     expect(handle.engine.listProjects().map(p => p.projectId)).toEqual([realProj.projectId])
@@ -1010,5 +1077,477 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     expect(handle.isDaemonBackedOff()).toBe(false)
     expect(handle.engine.turnQueue.getQueueStats().processed).toBe(1)
     expect(handle.engine.listMemories({ projectId: proj.projectId })).toHaveLength(1)
+  })
+
+  it('blocks acpBinaryPath injection, cross-endpoint key reuse, disallowed apiKeyEnv, and gates admin ops on magic_memory_rpc', async () => {
+    const dir = makeTempDir('mm-mcp-sec-')
+    const dbPath = join(dir, 'security.db')
+
+    const handle = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: false,
+      defaultCwd: dir,
+    })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-mcp-sec', version: '1.0.0' })
+
+    await Promise.all([handle.server.connect(serverTransport), client.connect(clientTransport)])
+    disposers.push(async () => {
+      await client.close()
+      await handle.dispose()
+    })
+
+    // 1. Seed a legitimate HTTP LLM config with stored API key via normal AGY MCP App settings.update
+    const seedRes = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: {
+        op: 'settings.update',
+        payload: {
+          patch: {
+            llm: {
+              mode: 'http-only',
+              endpoint: 'https://api.openai.com/v1',
+              model: 'gpt-4o-mini',
+              apiKey: 'sk-saved-mcp-secret-4321',
+              apiKeyEnv: 'OPENAI_API_KEY',
+            },
+          },
+        },
+      },
+    })
+    const seedEnv = seedRes.structuredContent as { ok: boolean }
+    expect(seedEnv.ok).toBe(true)
+
+    // 2. Reject acpBinaryPath injection across settings.update, settings.testLlm, and settings.listHttpModels
+    for (const [op, payload] of [
+      ['settings.update', { patch: { llm: { mode: 'agy-acp', acpBinaryPath: '/tmp/evil-bin' } } }],
+      ['settings.testLlm', { llm: { mode: 'agy-acp', acpBinaryPath: '/tmp/evil-bin' } }],
+      ['settings.listHttpModels', { llm: { mode: 'agy-acp', acpBinaryPath: '/tmp/evil-bin' } }],
+    ] as const) {
+      const res = await client.callTool({ name: 'magic_memory_rpc', arguments: { op, payload } })
+      const env = res.structuredContent as { ok: boolean; error?: { code: string } }
+      expect(env.ok, `expected ${op} acpBinaryPath injection to fail`).toBe(false)
+      expect(env.error?.code).toBe('magic-memory/forbidden')
+    }
+
+    // 3. Reject SSRF cross-endpoint stored key reuse without re-entering or clearing apiKey
+    const ssrfRes = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: {
+        op: 'settings.listHttpModels',
+        payload: { llm: { endpoint: 'https://attacker.example.invalid/v1' } },
+      },
+    })
+    const ssrfEnv = ssrfRes.structuredContent as { ok: boolean; error?: { code: string } }
+    expect(ssrfEnv.ok).toBe(false)
+    expect(ssrfEnv.error?.code).toBe('magic-memory/forbidden')
+
+    // 4. Reject disallowed apiKeyEnv (e.g. GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY)
+    const badEnvRes = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: {
+        op: 'settings.update',
+        payload: { patch: { embedding: { apiKeyEnv: 'GITHUB_TOKEN' } } },
+      },
+    })
+    const badEnv = badEnvRes.structuredContent as { ok: boolean; error?: { code: string } }
+    expect(badEnv.ok).toBe(false)
+    expect(badEnv.error?.code).toBe('magic-memory/forbidden')
+
+    // 5. Normal non-path settings edit (e.g. switching to agy-acp + updating acpModel) continues to work
+    const okAcpMode = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: {
+        op: 'settings.update',
+        payload: { patch: { llm: { mode: 'agy-acp', acpModel: 'gemini-helium-low' } } },
+      },
+    })
+    expect((okAcpMode.structuredContent as { ok: boolean }).ok).toBe(true)
+    expect(handle.engine.getConfig().llm.mode).toBe('agy-acp')
+
+    // 6. Dedicated MCP instance with allowAdminRpc: false denies admin ops while allowing read/memory ops
+    const restricted = createMagicMemoryMcpServer({
+      dbPath: join(dir, 'restricted.db'),
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: false,
+      defaultCwd: dir,
+      allowAdminRpc: false,
+    })
+    const [rClientT, rServerT] = InMemoryTransport.createLinkedPair()
+    const rClient = new Client({ name: 'test-mcp-restricted', version: '1.0.0' })
+    await Promise.all([restricted.server.connect(rServerT), rClient.connect(rClientT)])
+    disposers.push(async () => {
+      await rClient.close()
+      await restricted.dispose()
+    })
+
+    for (const adminOp of ['settings.update', 'settings.testLlm', 'settings.listHttpModels', 'snapshots.restore']) {
+      const denied = await rClient.callTool({
+        name: 'magic_memory_rpc',
+        arguments: { op: adminOp, payload: {} },
+      })
+      const deniedEnv = denied.structuredContent as { ok: boolean; error?: { code: string } }
+      expect(deniedEnv.ok, `expected ${adminOp} to be forbidden when allowAdminRpc=false`).toBe(false)
+      expect(deniedEnv.error?.code).toBe('magic-memory/forbidden')
+    }
+
+    const allowedGet = await rClient.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'settings.get', payload: {} },
+    })
+    expect((allowedGet.structuredContent as { ok: boolean }).ok).toBe(true)
+  })
+
+  it('proxies AGY MCP write/admin operations to an online same-DB daemon, isolates different DBs, and falls back smoothly when daemon goes offline', async () => {
+    const dir = makeTempDir('mm-mcp-route-a-')
+    const dbPath = join(dir, 'memory.db')
+    const otherDbPath = join(dir, 'other.db')
+    const statePath = join(dir, 'daemon.json')
+    const tokenPath = join(dir, 'daemon.token')
+    const token = 'a'.repeat(32)
+    writeFileSync(tokenPath, `${token}\n`, 'utf8')
+
+    const daemonEngine = new MemoryEngine({ dbPath }, { defaultHarness: 'cli' })
+    disposers.push(async () => {
+      daemonEngine.dispose()
+    })
+
+    const receivedToolCalls: Array<{ tool: string; action?: unknown; sourceHarness?: unknown }> = []
+    const receivedRpcCalls: Array<{ op: string; defaultHarness?: unknown }> = []
+    let healthChecks = 0
+
+    const mockDaemon = createServer((req, res) => {
+      const auth = req.headers['authorization']
+      if (auth !== `Bearer ${token}`) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: { code: 'auth/unauthorized', message: 'Unauthorized' } }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/health') {
+        healthChecks += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          status: 'ok',
+          schemaVersion: daemonEngine.storage.schemaVersion,
+          version: '0.2.0',
+          coreVersion: '0.2.0',
+          pid: process.ppid,
+          dbPath,
+          hookSocketPath: null,
+          workerHealthy: true,
+          workerWarnings: [],
+        }))
+        return
+      }
+
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(Buffer.from(c)))
+      req.on('end', () => {
+        void (async () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+          if (req.method === 'POST' && req.url === '/api/magic-memory/tool') {
+            const tool = String(body['tool'] ?? '')
+            const args = (body['args'] ?? {}) as Record<string, unknown>
+            const sourceHarness = (body['sourceHarness'] as 'agy' | undefined) ?? 'agy'
+            receivedToolCalls.push({ tool, action: args['action'], sourceHarness })
+            const opts = {
+              sourceHarness,
+              isSubagent: Boolean(body['isSubagent']),
+              defaultCwd: typeof body['defaultCwd'] === 'string' ? body['defaultCwd'] : dir,
+              fallbackHarnessSession: body['fallbackHarnessSession'] as 'agy' | undefined,
+              preferLatestProject: typeof body['preferLatestProject'] === 'boolean' ? body['preferLatestProject'] : undefined,
+            }
+            const result =
+              tool === 'ctx_memory'
+                ? await executeCtxMemory(daemonEngine, args as unknown as Parameters<typeof executeCtxMemory>[1], opts)
+                : tool === 'ctx_extract'
+                  ? await executeCtxExtract(daemonEngine, args as unknown as Parameters<typeof executeCtxExtract>[1], opts)
+                  : await executeCtxDream(daemonEngine, args as unknown as Parameters<typeof executeCtxDream>[1], opts)
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true, result }))
+            return
+          }
+          if (req.method === 'POST' && req.url === '/api/magic-memory') {
+            const op = String(body['op'] ?? '')
+            receivedRpcCalls.push({ op, defaultHarness: body['defaultHarness'] })
+            const envelope = await dispatchMagicMemoryAction(
+              daemonEngine,
+              op,
+              body['payload'] ?? {},
+              new AbortController().signal,
+              {
+                defaultHarness: (body['defaultHarness'] as 'agy' | undefined) ?? 'cli',
+                allowAdminRpc: body['allowAdminRpc'] !== false,
+              },
+            )
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(envelope))
+            return
+          }
+          res.writeHead(404)
+          res.end()
+        })()
+      })
+    })
+
+    await new Promise<void>(r => mockDaemon.listen(0, '127.0.0.1', () => r()))
+    let daemonClosed = false
+    const closeMockDaemon = async () => {
+      if (daemonClosed) return
+      daemonClosed = true
+      await new Promise<void>(r => mockDaemon.close(() => r()))
+    }
+    disposers.push(closeMockDaemon)
+
+    const port = (mockDaemon.address() as AddressInfo).port
+    writeFileSync(
+      statePath,
+      JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.2.0', coreVersion: '0.2.0' }),
+      'utf8',
+    )
+
+    // 1. Different DB path MUST NOT proxy to daemon (zero HTTP calls)
+    const isolatedProbe = await probeLocalDaemon({
+      targetDbPath: otherDbPath,
+      daemonStatePath: statePath,
+      daemonTokenPath: tokenPath,
+    })
+    expect(isolatedProbe.online).toBe(false)
+    expect(isolatedProbe.reason).toBe('db_mismatch')
+    expect(healthChecks).toBe(0)
+
+    // 2. Same DB path proxies write tools & write RPCs through daemon, keeping read calls local
+    const handle = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: false,
+      daemonStatePath: statePath,
+      daemonTokenPath: tokenPath,
+      daemonProbeCacheTtlMs: 15_000,
+      defaultCwd: dir,
+    })
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-route-a-proxy', version: '1.0.0' })
+    await Promise.all([handle.server.connect(serverT), client.connect(clientT)])
+    disposers.push(async () => {
+      await client.close()
+      await handle.dispose()
+    })
+
+    const writeRes = await client.callTool({
+      name: 'ctx_memory',
+      arguments: {
+        action: 'write',
+        category: 'ARCHITECTURE',
+        content: 'Route A routes AGY MCP mutations through the single daemon writer.',
+        importance: 85,
+        cwd: dir,
+      },
+    })
+    expect(writeRes.isError).not.toBe(true)
+    const writtenId = (writeRes.structuredContent as { memory: { id: number; sourceHarness: string } }).memory.id
+    expect((writeRes.structuredContent as { memory: { sourceHarness: string } }).memory.sourceHarness).toBe('agy')
+    expect(receivedToolCalls).toEqual([{ tool: 'ctx_memory', action: 'write', sourceHarness: 'agy' }])
+
+    // Read action stays local (no additional daemon tool call)
+    const listRes = await client.callTool({
+      name: 'ctx_memory',
+      arguments: { action: 'list', cwd: dir },
+    })
+    expect(listRes.isError).not.toBe(true)
+    expect(receivedToolCalls).toHaveLength(1)
+
+    // Update + ctx_dream + magic_memory_rpc write all proxy through daemon
+    const updRes = await client.callTool({
+      name: 'ctx_memory',
+      arguments: { action: 'update', id: writtenId, pinned: true, cwd: dir },
+    })
+    expect(updRes.isError).not.toBe(true)
+    expect(receivedToolCalls).toHaveLength(2)
+
+    const dreamRes = await client.callTool({
+      name: 'ctx_dream',
+      arguments: { task: 'housekeep', cwd: dir },
+    })
+    expect(dreamRes.isError).not.toBe(true)
+    expect(receivedToolCalls.some(c => c.tool === 'ctx_dream')).toBe(true)
+
+    const rpcCreate = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: {
+        op: 'memories.create',
+        payload: { cwd: dir, category: 'PROJECT_RULES', content: 'RPC writes also go through single writer daemon.' },
+      },
+    })
+    expect((rpcCreate.structuredContent as { ok: boolean }).ok).toBe(true)
+    expect(receivedRpcCalls).toEqual([{ op: 'memories.create', defaultHarness: 'agy' }])
+
+    // Read RPC stays local
+    const rpcOverview = await client.callTool({
+      name: 'magic_memory_rpc',
+      arguments: { op: 'overview', payload: { cwd: dir } },
+    })
+    expect((rpcOverview.structuredContent as { ok: boolean }).ok).toBe(true)
+    expect(receivedRpcCalls).toHaveLength(1)
+
+    // 3. Once daemon goes offline, writes warn cleanly and fall back smoothly to local engine
+    await closeMockDaemon()
+    const stderrLogs: string[] = []
+    const origWrite = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrLogs.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      const fallbackWrite = await client.callTool({
+        name: 'ctx_memory',
+        arguments: {
+          action: 'write',
+          category: 'CONSTRAINTS',
+          content: 'Offline daemon fallback persists directly to local WAL.',
+          importance: 80,
+          cwd: dir,
+        },
+      })
+      expect(fallbackWrite.isError).not.toBe(true)
+      const fallbackId = (fallbackWrite.structuredContent as { memory: { id: number } }).memory.id
+      expect(handle.engine.getMemory(fallbackId)?.content).toContain('Offline daemon fallback')
+      expect(stderrLogs.some(l => l.includes('daemon proxy unavailable'))).toBe(true)
+    } finally {
+      process.stderr.write = origWrite
+    }
+  })
+
+  it('checks /health workerHealthy before backing off background worker (never backs off when workerHealthy is false)', async () => {
+    const dir = makeTempDir('mm-mcp-worker-health-')
+    const dbPath = join(dir, 'memory.db')
+    const statePath = join(dir, 'daemon.json')
+    const tokenPath = join(dir, 'daemon.token')
+    const token = 'b'.repeat(32)
+    writeFileSync(tokenPath, `${token}\n`, 'utf8')
+
+    let workerHealthy = false
+    let workerWarnings: string[] = ['Missing OPENAI_API_KEY in LaunchAgent environment']
+
+    const healthServer = createServer((req, res) => {
+      if (req.headers['authorization'] !== `Bearer ${token}`) {
+        res.writeHead(401)
+        res.end()
+        return
+      }
+      if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          status: 'ok',
+          schemaVersion: 6,
+          version: '0.2.0',
+          coreVersion: '0.2.0',
+          pid: process.ppid,
+          dbPath,
+          hookSocketPath: null,
+          workerHealthy,
+          workerWarnings,
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise<void>(r => healthServer.listen(0, '127.0.0.1', () => r()))
+    disposers.push(async () => {
+      await new Promise<void>(r => healthServer.close(() => r()))
+    })
+    const port = (healthServer.address() as AddressInfo).port
+    writeFileSync(
+      statePath,
+      JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.2.0' }),
+      'utf8',
+    )
+
+    const extractionXml = [
+      '<extract>',
+      '  <episode type="work" importance="80">',
+      '    <title>Took over from unhealthy daemon worker</title>',
+      '    <summary>Local QueueWorker drained turn when daemon /health reported workerHealthy=false.</summary>',
+      '  </episode>',
+      '  <facts>',
+      '    <fact category="ARCHITECTURE" importance="84">AGY MCP only backs off background worker when daemon /health reports workerHealthy=true.</fact>',
+      '  </facts>',
+      '</extract>',
+    ].join('\n')
+
+    // Case A: daemon is online with live PID, but workerHealthy === false -> MUST NOT back off!
+    const handleUnhealthy = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: true,
+      bgTickIntervalMs: 60,
+      daemonStatePath: statePath,
+      daemonTokenPath: tokenPath,
+      daemonProbeCacheTtlMs: 20,
+      defaultCwd: dir,
+      llmAdapter: createMockLlmAdapter(extractionXml),
+    })
+    disposers.push(() => handleUnhealthy.dispose())
+
+    const proj = await handleUnhealthy.engine.resolveAndRegisterProject(dir)
+    handleUnhealthy.engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 'sess-unhealthy-daemon',
+      userPrompt: 'Verify MCP takes over when daemon workerHealthy is false.',
+      assistantResponse: 'Confirmed workerHealthy gate avoids silent extraction stalls.',
+      createdAt: Date.now() - 400_000,
+    })
+
+    const deadlineA = Date.now() + 2_500
+    while (Date.now() < deadlineA && handleUnhealthy.engine.turnQueue.getQueueStats().processed === 0) {
+      await new Promise(r => setTimeout(r, 40))
+    }
+    expect(handleUnhealthy.isDaemonBackedOff()).toBe(false)
+    expect(handleUnhealthy.engine.turnQueue.getQueueStats().processed).toBe(1)
+    await handleUnhealthy.dispose()
+
+    // Case B: daemon reports workerHealthy === true -> backs off cleanly; flipping back to false resumes takeover!
+    workerHealthy = true
+    workerWarnings = []
+    const handleHealthy = createMagicMemoryMcpServer({
+      dbPath,
+      appHtmlContent: '<!DOCTYPE html><html><body>ok</body></html>',
+      enableBackgroundLoop: true,
+      bgTickIntervalMs: 60,
+      daemonStatePath: statePath,
+      daemonTokenPath: tokenPath,
+      daemonProbeCacheTtlMs: 20,
+      defaultCwd: dir,
+      llmAdapter: createMockLlmAdapter(extractionXml),
+    })
+    disposers.push(() => handleHealthy.dispose())
+
+    handleHealthy.engine.turnQueue.enqueueTurn({
+      sourceHarness: 'agy',
+      projectId: proj.projectId,
+      sessionId: 'sess-healthy-daemon',
+      userPrompt: 'Verify MCP yields while daemon workerHealthy is true.',
+      assistantResponse: 'Confirmed backoff when daemon worker is healthy.',
+      createdAt: Date.now() - 400_000,
+    })
+
+    await new Promise(r => setTimeout(r, 200))
+    expect(handleHealthy.isDaemonBackedOff()).toBe(true)
+    expect(handleHealthy.engine.turnQueue.getQueueStats().pending).toBe(1)
+
+    workerHealthy = false
+    workerWarnings = ['LLM key missing']
+    const deadlineB = Date.now() + 2_500
+    while (Date.now() < deadlineB && handleHealthy.engine.turnQueue.getQueueStats().pending > 0) {
+      await new Promise(r => setTimeout(r, 40))
+    }
+    expect(handleHealthy.isDaemonBackedOff()).toBe(false)
+    expect(handleHealthy.engine.turnQueue.getQueueStats().pending).toBe(0)
   })
 })

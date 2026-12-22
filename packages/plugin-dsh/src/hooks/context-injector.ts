@@ -101,72 +101,80 @@ export function registerContextInjector(ctx: Context, service: MagicMemoryServic
 
   ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next): Promise<PreStepDecision> => {
     const decision = await next()
-    const cfg = service.getConfig()
-    if (!cfg.enabled || decision.kind === 'reject') return decision
-    if (step === 1 && decision.messages.length === 0) return decision
+    try {
+      const cfg = service.getConfig()
+      if (!cfg.enabled || decision.kind === 'reject' || service.storage.isClosed()) return decision
+      if (step === 1 && decision.messages.length === 0) return decision
 
-    const isSubagent = agent.session.header.origin === 'subagent'
-    if (isSubagent && cfg.subagentPolicy !== 'full') return decision
+      const isSubagent = agent.session.header.origin === 'subagent'
+      if (isSubagent && cfg.subagentPolicy !== 'full') return decision
 
-    const cwd = await resolveAgentCwd(ctx, agent, signal)
-    const project = await service.resolveAndRegisterProject(cwd)
-    const effectiveContainerDir = isEffectiveContainerDir(service.engine, project)
-    const sessionId = String(agent.session.id)
-    const state = service.ensureSessionState(sessionId, project.projectId, isSubagent, 'dsh')
+      const cwd = await resolveAgentCwd(ctx, agent, signal)
+      const project = await service.resolveAndRegisterProject(cwd)
+      const effectiveContainerDir = isEffectiveContainerDir(service.engine, project)
+      const sessionId = String(agent.session.id)
+      const state = service.ensureSessionState(sessionId, project.projectId, isSubagent, 'dsh')
 
-    const latestCompactionSeq = findLatestCompactionSummarySeq(agent.session)
-    const manualReanchor = pendingReanchorSessions.delete(sessionId)
-    const needsFirstBaseline = cfg.injectOnStart && state.baselineInjectedAt === null
-    const needsPostCompactionReanchor =
-      cfg.reanchorAfterCompaction && state.baselineInjectedAt !== null && latestCompactionSeq > state.lastCompactionSeq
-    const isReanchor = manualReanchor || needsPostCompactionReanchor
+      const latestCompactionSeq = findLatestCompactionSummarySeq(agent.session)
+      const manualReanchor = pendingReanchorSessions.has(sessionId)
+      const needsFirstBaseline = cfg.injectOnStart && state.baselineInjectedAt === null
+      const needsPostCompactionReanchor =
+        cfg.reanchorAfterCompaction && state.baselineInjectedAt !== null && latestCompactionSeq > state.lastCompactionSeq
+      const isReanchor = manualReanchor || needsPostCompactionReanchor
 
-    let workingMessages = [...decision.messages]
-    let mutated = false
+      let workingMessages = [...decision.messages]
+      let mutated = false
 
-    if (needsFirstBaseline || isReanchor) {
-      const baseline = buildAndCommitBaseline(service.engine, {
-        sessionId,
-        projectId: project.projectId,
-        displayName: project.displayName,
-        sourceHarness: 'dsh',
-        isSubagent,
-        isContainerDir: effectiveContainerDir,
-        isReanchor,
-        lastCompactionSeq: Math.max(state.lastCompactionSeq, latestCompactionSeq),
-        incTotalSteps: 1,
-      })
-      if (baseline.rendered) {
-        workingMessages = [toMemoryMessage(project.projectId, 'baseline', baseline.rendered.text, baseline.rendered.sections), ...workingMessages]
-        mutated = true
+      if (needsFirstBaseline || isReanchor) {
+        const baseline = buildAndCommitBaseline(service.engine, {
+          sessionId,
+          projectId: project.projectId,
+          displayName: project.displayName,
+          sourceHarness: 'dsh',
+          isSubagent,
+          isContainerDir: effectiveContainerDir,
+          isReanchor,
+          lastCompactionSeq: Math.max(state.lastCompactionSeq, latestCompactionSeq),
+          incTotalSteps: 1,
+        })
+        if (manualReanchor) pendingReanchorSessions.delete(sessionId)
+        if (baseline.rendered) {
+          workingMessages = [toMemoryMessage(project.projectId, 'baseline', baseline.rendered.text, baseline.rendered.sections), ...workingMessages]
+          mutated = true
+        } else {
+          service.updateSessionState(sessionId, project.projectId, isSubagent, { sourceHarness: 'dsh', incDeferSteps: 1 })
+        }
       } else {
-        service.updateSessionState(sessionId, project.projectId, isSubagent, { sourceHarness: 'dsh', incDeferSteps: 1 })
+        service.updateSessionState(sessionId, project.projectId, isSubagent, { sourceHarness: 'dsh', incTotalSteps: 1, incDeferSteps: 1 })
       }
-    } else {
-      service.updateSessionState(sessionId, project.projectId, isSubagent, { sourceHarness: 'dsh', incTotalSteps: 1, incDeferSteps: 1 })
-    }
 
-    if (cfg.autoSearch.enabled && !isSubagent) {
-      const rawPrompt = extractHumanUserPrompt(messages)
-      if (rawPrompt) {
-        try {
-          const recall = await runAutoSearchRecall(service.engine, {
-            sessionId,
-            projectId: project.projectId,
-            sourceHarness: 'dsh',
-            rawPrompt,
-            isSubagent,
-            isContainerDir: effectiveContainerDir,
-            signal,
-          })
-          if (recall) {
-            workingMessages = [...workingMessages, toMemoryMessage(project.projectId, 'auto-search', recall.hint.text)]
-            mutated = true
+      if (cfg.autoSearch.enabled && !isSubagent) {
+        const rawPrompt = extractHumanUserPrompt(messages)
+        if (rawPrompt) {
+          try {
+            const recall = await runAutoSearchRecall(service.engine, {
+              sessionId,
+              projectId: project.projectId,
+              sourceHarness: 'dsh',
+              rawPrompt,
+              isSubagent,
+              isContainerDir: effectiveContainerDir,
+              signal,
+            })
+            if (recall) {
+              workingMessages = [...workingMessages, toMemoryMessage(project.projectId, 'auto-search', recall.hint.text)]
+              mutated = true
+            }
+          } catch (err: unknown) {
+            ctx.logger?.warn?.('[dsh-magic-memory] auto-search recall failed open: %o', err)
           }
-        } catch { /* fail open: auto-search never blocks a turn */ }
+        }
       }
-    }
 
-    return mutated ? { ...decision, messages: workingMessages } : decision
+      return mutated ? { ...decision, messages: workingMessages } : decision
+    } catch (err: unknown) {
+      ctx.logger?.warn?.('[dsh-magic-memory] agent/pre-step failed open: %o', err)
+      return decision
+    }
   })
 }

@@ -125,7 +125,7 @@ export const Config = z.object({
         ] as const)
         .default(DEFAULT_LLM.mode),
       acpBinaryPath: z.string().default(DEFAULT_LLM.acpBinaryPath ?? ''),
-      acpModel: z.string().default(DEFAULT_LLM.acpModel ?? 'gemini-4-hydrogen-low'),
+      acpModel: z.string().default(DEFAULT_LLM.acpModel ?? 'gemini-helium-low'),
       endpoint: z.string().default(DEFAULT_LLM.endpoint),
       model: z.string().default(DEFAULT_LLM.model),
       apiKey: z.string().role('secret').default(''),
@@ -149,8 +149,12 @@ export const Config = z.object({
       enabled: z.boolean().default(DEFAULT_DREAMER.enabled),
       provider: z.string().default(DEFAULT_DREAMER.provider),
       model: z.string().default(DEFAULT_DREAMER.model),
+      auditEnabled: z.boolean().default(DEFAULT_DREAMER.auditEnabled),
+      auditProvider: z.string().default(DEFAULT_DREAMER.auditProvider),
+      auditModel: z.string().default(DEFAULT_DREAMER.auditModel),
+      auditEffort: z.union(['low', 'medium', 'high', 'xhigh'] as const).default(DEFAULT_DREAMER.auditEffort),
     })
     .default(DEFAULT_DREAMER)
     .volatile()
-    .description('Scheduled background Dreamer self-maintenance loop (housekeep + curate).'),
+    .description('Scheduled background Dreamer self-maintenance loop (housekeep + curate + full audit).'),
 })

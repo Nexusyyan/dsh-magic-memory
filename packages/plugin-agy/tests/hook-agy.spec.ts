@@ -1,15 +1,18 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type AddressInfo } from 'node:http'
+import { createServer as createNetServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GLOBAL_PROJECT_ID, MemoryEngine } from '@magic-memory/core'
+import { DaemonServer } from '@magic-memory/daemon'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const pkgRoot = resolve(__dirname, '..')
 const hookBundlePath = resolve(pkgRoot, 'dist/hook-agy.mjs')
+const nativeHookBinPath = resolve(pkgRoot, 'dist/hook-agy-fast')
 
 const tempDirs: string[] = []
 
@@ -148,14 +151,15 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       Record<string, unknown>
     >
     expect(hooksJson['magic-memory']?.['enabled']).toBe(true)
+    const expectedHookCmd = '~/.magic-memory/runtime/hook-agy-fast || node ./dist/hook-agy.mjs'
     expect(hooksJson['magic-memory']?.['SessionStart']).toEqual([
-      { type: 'command', command: 'node ./dist/hook-agy.mjs', timeout: 10 },
+      { type: 'command', command: expectedHookCmd, timeout: 10 },
     ])
     expect(hooksJson['magic-memory']?.['PreInvocation']).toEqual([
-      { type: 'command', command: 'node ./dist/hook-agy.mjs', timeout: 10 },
+      { type: 'command', command: expectedHookCmd, timeout: 10 },
     ])
     expect(hooksJson['magic-memory']?.['Stop']).toEqual([
-      { type: 'command', command: 'node ./dist/hook-agy.mjs', timeout: 10 },
+      { type: 'command', command: expectedHookCmd, timeout: 10 },
     ])
 
     const mcpConfig = JSON.parse(readFileSync(resolve(pkgRoot, 'mcp_config.json'), 'utf8')) as {
@@ -1438,7 +1442,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     await seed.updateSettings({
       autoSearch: {
         enabled: true,
-        scoreThreshold: 0.58,
+        scoreThreshold: 0.70,
         maxHints: 4,
         minPromptChars: 13,
       },
@@ -1462,7 +1466,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       sourceSessionId: 'conv-prior-cjk',
     }).memory
 
-    // 2. Identical-strength memories for post-compaction same-session penalty (0.62 vs 0.55 around 0.58 threshold)
+    // 2. Identical-strength memories for post-compaction same-session penalty (~0.73 vs ~0.66 around 0.70 threshold)
     const preCompactSameMem = seed.writeMemory({
       projectId: proj.projectId,
       category: 'CONFIG_VALUES',
@@ -1631,7 +1635,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(epMsg).toContain(`episode #${epOtherSess.id}`)
 
     // C. Post-compaction sameSessionBeforeVisiblePenalty=0.07 penalizes pre-compaction same-session hit
-    //    (0.62 - 0.07 = 0.55 < 0.58) while peer hit from another session (0.62 >= 0.58) still surfaces!
+    //    (~0.73 - 0.07 = ~0.66 < 0.70) while peer hit from another session (~0.73 >= 0.70) still surfaces!
     await new Promise(r => setTimeout(r, 20))
     const compactLine = JSON.stringify({
       step_index: 1,
@@ -1660,5 +1664,319 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     expect(postCompactMsg).toContain('<memory-recall-hint>')
     expect(postCompactMsg).toContain(`memory #${preCompactOtherMem.id}`)
     expect(postCompactMsg).not.toContain(`memory #${preCompactSameMem.id}`)
+  })
+
+  it('executes ultra-fast native hook-agy-fast via Daemon Unix socket with recursion guard, telemetry coalescing, and fail-open fallback', async () => {
+    if (process.platform === 'win32' || !existsSync(nativeHookBinPath)) return
+
+    const repo = makeTempGitRepo()
+    const dbDir = makeTempDir('mm-fast-sock-')
+    const dbPath = join(dbDir, 'memory.db')
+    const sockPath = join('/tmp', `mm-test-hook-${process.pid}-${Date.now()}.sock`)
+    const transcriptPath = join(dbDir, 'transcript.jsonl')
+    const transcriptFullPath = join(dbDir, 'transcript_full.jsonl')
+
+    const engine = new MemoryEngine({ dbPath }, { defaultHarness: 'agy' })
+    const proj = await engine.resolveAndRegisterProject(repo)
+    engine.writeMemory({
+      projectId: proj.projectId,
+      category: 'PROJECT_RULES',
+      content: 'Always use WASM SIMD pre-normalized slabs for vector ranking.',
+      importance: 92,
+      sourceHarness: 'agy',
+    })
+    engine.writeMemory({
+      projectId: proj.projectId,
+      category: 'CONFIG_VALUES',
+      content: 'Cobalt telemetry sink runs on loopback port 19888 with zstd framing.',
+      importance: 86,
+      sourceHarness: 'agy',
+    })
+
+    const server = new DaemonServer({
+      engine,
+      port: 0,
+      token: 'test-hook-socket-token',
+      hookSocketPath: sockPath,
+      hookTelemetryFlushIntervalMs: 5_000,
+    })
+
+    const runNative = (
+      payload: unknown,
+      envOverrides: Record<string, string | undefined> = {},
+    ): Promise<{ status: number | null; json: Record<string, unknown>; elapsedMs: number }> => {
+      const stdinStr = typeof payload === 'string' ? payload : JSON.stringify(payload)
+      const env: NodeJS.ProcessEnv = { ...process.env, MAGIC_MEMORY_HOME: dbDir }
+      delete env['AGY_INTERNAL_INVOCATION']
+      delete env['MAGIC_MEMORY_INTERNAL']
+      delete env['MAGIC_MEMORY_DB']
+      for (const [k, v] of Object.entries(envOverrides)) {
+        if (v === undefined) delete env[k]
+        else env[k] = v
+      }
+      return new Promise((resolvePromise, rejectPromise) => {
+        const t0 = performance.now()
+        const child = spawn(nativeHookBinPath, [], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+        let stdout = ''
+        child.stdout.on('data', d => { stdout += String(d) })
+        child.on('error', rejectPromise)
+        child.on('close', code => {
+          resolvePromise({
+            status: code,
+            json: JSON.parse(stdout.trim()) as Record<string, unknown>,
+            elapsedMs: performance.now() - t0,
+          })
+        })
+        child.stdin.end(stdinStr)
+      })
+    }
+
+    try {
+      await server.start()
+      expect(server.hookSocketPath).toBe(sockPath)
+
+      writeFileSync(
+        transcriptFullPath,
+        `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Check cobalt telemetry sink</USER_REQUEST>' })}\n`,
+        'utf8',
+      )
+
+      // 1. Instant recursion guard (never touches socket)
+      const guardRes = await runNative(
+        { hookEventName: 'SessionStart', conversationId: 'conv-fast-guard', cwd: repo },
+        { MAGIC_MEMORY_HOOK_SOCK: sockPath, AGY_INTERNAL_INVOCATION: '1' },
+      )
+      expect(guardRes.status).toBe(0)
+      expect(guardRes.json).toEqual({})
+
+      // 2. SessionStart via live Daemon Unix socket injects baseline
+      const startRes = await runNative(
+        {
+          hookEventName: 'SessionStart',
+          conversationId: 'conv-fast-1',
+          cwd: repo,
+          transcriptPath,
+          lastUserInput: 'Check cobalt telemetry sink',
+        },
+        { MAGIC_MEMORY_HOOK_SOCK: sockPath },
+      )
+      expect(startRes.status).toBe(0)
+      const startText = ((startRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+        .map(s => s.systemMessage.systemMessage)
+        .join('\n')
+      expect(startText).toContain('Always use WASM SIMD pre-normalized slabs')
+
+      // 3. PreInvocation with new prompt triggers Auto-Search recall
+      const recallRes = await runNative(
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-fast-1',
+          cwd: repo,
+          transcriptPath,
+          lastUserInput: 'Where is the cobalt telemetry sink port configured?',
+          invocationNum: 0,
+        },
+        { MAGIC_MEMORY_HOOK_SOCK: sockPath },
+      )
+      expect(recallRes.status).toBe(0)
+      const recallText = ((recallRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+        .map(s => s.systemMessage.systemMessage)
+        .join('\n')
+      expect(recallText).toContain('19888')
+
+      // 4. PreInvocation tool-loop defer hits zero-SQL coalesced fast path and returns {}
+      const defer1 = await runNative(
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-fast-1',
+          cwd: repo,
+          transcriptPath,
+          lastUserInput: 'Where is the cobalt telemetry sink port configured?',
+          invocationNum: 1,
+        },
+        { MAGIC_MEMORY_HOOK_SOCK: sockPath },
+      )
+      const defer2 = await runNative(
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-fast-1',
+          cwd: repo,
+          transcriptPath,
+          lastUserInput: 'Where is the cobalt telemetry sink port configured?',
+          invocationNum: 2,
+        },
+        { MAGIC_MEMORY_HOOK_SOCK: sockPath },
+      )
+      expect(defer1.status).toBe(0)
+      expect(defer1.json).toEqual({})
+      expect(defer2.status).toBe(0)
+      expect(defer2.json).toEqual({})
+
+      // Coalesced telemetry flushes cleanly on Stop (and explicit flush)
+      server.flushHookTelemetry()
+      const sessState = engine.getSessionState('conv-fast-1')
+      expect(sessState?.deferSteps).toBe(2)
+      expect(sessState?.totalSteps).toBe(4)
+
+      // 5. DB mismatch isolation: passing a different MAGIC_MEMORY_DB falls back cleanly to standalone Node
+      const otherDb = join(makeTempDir('mm-other-db-'), 'other.db')
+      const otherEngine = new MemoryEngine({ dbPath: otherDb }, { defaultHarness: 'agy' })
+      const otherProj = await otherEngine.resolveAndRegisterProject(repo)
+      otherEngine.writeMemory({
+        projectId: otherProj.projectId,
+        category: 'PROJECT_RULES',
+        content: 'ISOLATED_OTHER_DB_RULE_MARKER',
+        importance: 95,
+        sourceHarness: 'agy',
+      })
+      otherEngine.dispose()
+
+      const mismatchRes = await runNative(
+        {
+          hookEventName: 'SessionStart',
+          conversationId: 'conv-fast-mismatch',
+          cwd: repo,
+          transcriptPath,
+          lastUserInput: 'Check isolated DB',
+        },
+        { MAGIC_MEMORY_HOOK_SOCK: sockPath, MAGIC_MEMORY_DB: otherDb },
+      )
+      expect(mismatchRes.status).toBe(0)
+      const mismatchText = ((mismatchRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+        .map(s => s.systemMessage.systemMessage)
+        .join('\n')
+      expect(mismatchText).toContain('ISOLATED_OTHER_DB_RULE_MARKER')
+
+      // 6. Offline daemon socket falls back seamlessly to standalone Node hook-agy.mjs
+      await server.stop()
+      const offlineRes = await runNative(
+        {
+          hookEventName: 'SessionStart',
+          conversationId: 'conv-fast-offline',
+          cwd: repo,
+          transcriptPath,
+          lastUserInput: 'Check offline fallback',
+        },
+        { MAGIC_MEMORY_HOOK_SOCK: join(dbDir, 'nonexistent.sock'), MAGIC_MEMORY_DB: dbPath },
+      )
+      expect(offlineRes.status).toBe(0)
+      const offlineText = ((offlineRes.json['injectSteps'] ?? []) as Array<{ systemMessage: { systemMessage: string } }>)
+        .map(s => s.systemMessage.systemMessage)
+        .join('\n')
+      expect(offlineText).toContain('Always use WASM SIMD pre-normalized slabs')
+    } finally {
+      await server.stop()
+      engine.dispose()
+      try { if (existsSync(sockPath)) rmSync(sockPath, { force: true }) } catch { /* ignore */ }
+    }
+  })
+
+  it('compiles native hook-agy-fast.c cleanly and enforces 3s read timeout + POSIX >=96-byte FNV-1a socket path fallback', async () => {
+    if (process.platform === 'win32') return
+
+    const ccCheck = spawnSync('cc', ['--version'], { stdio: 'pipe' })
+    if (ccCheck.status !== 0) return
+
+    const buildDir = makeTempDir('mm-fast-c-check-')
+    const compiledBin = join(buildDir, 'hook-agy-fast-test')
+    const cSrcPath = resolve(pkgRoot, 'native/hook-agy-fast.c')
+    execFileSync('cc', ['-O3', '-Wall', '-Wextra', '-Werror', '-o', compiledBin, cSrcPath], { stdio: 'pipe' })
+
+    // 1. Verify POSIX >=96-byte MAGIC_MEMORY_HOME resolves to /tmp/mm-<uid>/mm-<fnv1a8>.sock
+    const longHome = join(
+      buildDir,
+      'very-long-home-directory-segment-for-unix-sun-path-fallback-alignment-1234567890-abcdef',
+    )
+    mkdirSync(longHome, { recursive: true })
+    expect(Buffer.byteLength(`${longHome}/hook.sock`, 'utf8')).toBeGreaterThanOrEqual(96)
+
+    const fnv1aHex = (text: string): string => {
+      let h = 2166136261 >>> 0
+      for (const b of Buffer.from(text, 'utf8')) {
+        h ^= b
+        h = Math.imul(h, 16777619) >>> 0
+      }
+      return h.toString(16).padStart(8, '0')
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+    const fallbackDir = `/tmp/mm-${uid}`
+    const fallbackSock = join(fallbackDir, `mm-${fnv1aHex(longHome)}.sock`)
+    mkdirSync(fallbackDir, { recursive: true, mode: 0o700 })
+    if (existsSync(fallbackSock)) rmSync(fallbackSock, { force: true })
+
+    let sawFallbackSocketHit = false
+    const fallbackServer = createNetServer(sock => {
+      sawFallbackSocketHit = true
+      sock.on('data', () => { /* consume */ })
+      sock.on('end', () => {
+        sock.end('{"injectSteps":[{"systemMessage":{"systemMessage":"FNV1A_FALLBACK_OK"}}]}\n')
+      })
+    })
+    await new Promise<void>(r => fallbackServer.listen(fallbackSock, () => r()))
+
+    // 2. Verify hanging daemon socket times out around 3s (leaving >=6s budget under 10s host cap) and fails open
+    const hangSock = join(fallbackDir, `mm-hang-${process.pid}-${Date.now()}.sock`)
+    const heldSockets: Socket[] = []
+    const hangServer = createNetServer(sock => {
+      heldSockets.push(sock)
+      // Intentionally never reply to trigger client 3s read timeout
+    })
+    await new Promise<void>(r => hangServer.listen(hangSock, () => r()))
+
+    try {
+      const longPathRes = await new Promise<{ status: number | null; stdout: string }>((resolveP, rejectP) => {
+        const child = spawn(compiledBin, [], {
+          env: {
+            ...process.env,
+            MAGIC_MEMORY_HOME: longHome,
+            MAGIC_MEMORY_HOOK_SOCK: '',
+            MAGIC_MEMORY_DB: '',
+            AGY_INTERNAL_INVOCATION: '',
+            MAGIC_MEMORY_INTERNAL: '',
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        child.stdout.on('data', d => { stdout += String(d) })
+        child.on('error', rejectP)
+        child.on('close', status => resolveP({ status, stdout: stdout.trim() }))
+        child.stdin.end(JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'conv-fnv1a' }))
+      })
+      expect(sawFallbackSocketHit).toBe(true)
+      expect(longPathRes.status).toBe(0)
+      expect(longPathRes.stdout).toContain('FNV1A_FALLBACK_OK')
+
+      const t0 = performance.now()
+      const timeoutRes = await new Promise<{ status: number | null; stdout: string }>((resolveP, rejectP) => {
+        const child = spawn(compiledBin, [], {
+          env: {
+            ...process.env,
+            MAGIC_MEMORY_HOME: buildDir,
+            MAGIC_MEMORY_HOOK_SOCK: hangSock,
+            MAGIC_MEMORY_DB: join(buildDir, 'fallback-timeout.db'),
+            PLUGIN_ROOT: pkgRoot,
+            AGY_INTERNAL_INVOCATION: '',
+            MAGIC_MEMORY_INTERNAL: '',
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        child.stdout.on('data', d => { stdout += String(d) })
+        child.on('error', rejectP)
+        child.on('close', status => resolveP({ status, stdout: stdout.trim() }))
+        child.stdin.end(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-hang-timeout' }))
+      })
+      const elapsedMs = performance.now() - t0
+      expect(timeoutRes.status).toBe(0)
+      expect(JSON.parse(timeoutRes.stdout)).toEqual({})
+      expect(elapsedMs).toBeGreaterThanOrEqual(2_800)
+      expect(elapsedMs).toBeLessThan(7_000)
+    } finally {
+      for (const s of heldSockets) s.destroy()
+      await new Promise<void>(r => fallbackServer.close(() => r()))
+      await new Promise<void>(r => hangServer.close(() => r()))
+      try { if (existsSync(fallbackSock)) rmSync(fallbackSock, { force: true }) } catch { /* ignore */ }
+      try { if (existsSync(hangSock)) rmSync(hangSock, { force: true }) } catch { /* ignore */ }
+    }
   })
 })

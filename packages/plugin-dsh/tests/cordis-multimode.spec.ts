@@ -1,12 +1,15 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
-import { afterEach, describe, expect, it } from 'vitest'
+import { MemoryEngine, dispatchMagicMemoryAction } from '@magic-memory/core'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as magicMemoryPlugin from '../src/index.js'
-import { resolveDshDbPath } from '../src/service/memory-service.js'
+import { dispatchMagicMemoryRpc } from '../src/rpc/bridge.js'
+import { detectLegacyDshDbWarning, resolveDshDbPath } from '../src/service/memory-service.js'
 
 const contexts: Context[] = []
 const tempDirs: string[] = []
@@ -87,12 +90,25 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(searchRes.hits.length).toBeGreaterThanOrEqual(1)
     expect(searchRes.hits.every(h => h.score >= 0.34)).toBe(true)
 
-    // resolveMutationProjectId allows updating by id even without specifying project_id
+    // Cross-project update without matching project_id or cross_project=true is refused by default
+    const blockedUpdateRes = (await memTool.execute(
+      {
+        action: 'update',
+        id: writeRes.memory.id,
+        importance: 95,
+      },
+      execCtx,
+    )) as { ok: boolean; error?: string }
+    expect(blockedUpdateRes.ok).toBe(false)
+    expect(blockedUpdateRes.error).toMatch(/Cross-project mutation refused/i)
+
+    // Explicit cross_project=true authorizes updating the memory owned by another project
     const updateRes = (await memTool.execute(
       {
         action: 'update',
         id: writeRes.memory.id,
         importance: 95,
+        cross_project: true,
       },
       execCtx,
     )) as { ok: boolean; memory: { id: number; importance: number; projectId: string } }
@@ -308,11 +324,12 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
     expect(liveService.getConfig().enabled).toBe(false)
   })
 
-  it('resolves shared DB path seamlessly across MAGIC_MEMORY_DB, ~/.magic-memory/config.json, and $DSH_HOME fallback', () => {
+  it('converges default DSH DB path onto shared ~/.magic-memory/memory.db and warns when legacy $DSH_HOME DB coexists', () => {
     const sharedHome = makeTempDir('dmm-shared-home-')
     const dshHome = makeTempDir('dmm-dsh-home-')
     const customDb = join(makeTempDir('dmm-custom-'), 'custom.db')
     const sharedDb = join(sharedHome, 'memory.db')
+    const legacyDshDb = join(dshHome, 'magic-memory', 'memory.db')
 
     // 1. Explicit :memory: always stays :memory:
     expect(
@@ -324,29 +341,180 @@ describe('Cordis Multi-Mode Integration (Full Web/Desktop vs Minimal Headless/AC
       resolveDshDbPath('', { MAGIC_MEMORY_DB: sharedDb, MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome }),
     ).toBe(resolve(sharedDb))
     expect(
-      resolveDshDbPath(join(dshHome, 'magic-memory', 'memory.db'), {
+      resolveDshDbPath(legacyDshDb, {
         MAGIC_MEMORY_DB: sharedDb,
         MAGIC_MEMORY_HOME: sharedHome,
         DSH_HOME: dshHome,
       }),
     ).toBe(resolve(sharedDb))
 
-    // 3. When shared config is absent and config.dbPath is empty -> falls back to $DSH_HOME/magic-memory/memory.db
-    expect(resolveDshDbPath('', { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(
-      join(resolve(dshHome), 'magic-memory', 'memory.db'),
-    )
-
-    // 4. When ~/.magic-memory/config.json defines dbPath -> empty config.dbPath & default cordis.patch.yml path both follow shared DB,
-    //    while explicit custom paths remain untouched
-    writeFileSync(join(sharedHome, 'config.json'), JSON.stringify({ dbPath: sharedDb }), 'utf8')
+    // 3. Even when shared config and shared DB file do NOT exist yet, empty & default DSH paths converge to shared DB
     expect(resolveDshDbPath('', { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(resolve(sharedDb))
-    expect(
-      resolveDshDbPath(join(dshHome, 'magic-memory', 'memory.db'), {
-        MAGIC_MEMORY_HOME: sharedHome,
-        DSH_HOME: dshHome,
-      }),
-    ).toBe(resolve(sharedDb))
+    expect(resolveDshDbPath(legacyDshDb, { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(resolve(sharedDb))
     expect(resolveDshDbPath(customDb, { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(resolve(customDb))
+
+    // 4. When legacy $DSH_HOME/magic-memory/memory.db does not exist -> no legacy warning
+    expect(detectLegacyDshDbWarning('', sharedDb, { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBeNull()
+
+    // 5. When legacy $DSH_HOME/magic-memory/memory.db exists alongside shared DB -> emits prominent migration warning
+    mkdirSync(join(dshHome, 'magic-memory'), { recursive: true })
+    writeFileSync(legacyDshDb, 'legacy-placeholder', 'utf8')
+    const warning = detectLegacyDshDbWarning('', sharedDb, { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })
+    expect(warning).toContain('pnpm migrate:dsh-db')
+    expect(warning).toContain(legacyDshDb)
+
+    // Mounting MagicMemoryService auto-creates the shared DB and logs the legacy warning via ctx.logger.warn
+    const warnSpy = vi.fn()
+    const ctx = new Context()
+    contexts.push(ctx)
+    ;(ctx as unknown as { logger: { warn: (...args: unknown[]) => void } }).logger = { warn: warnSpy }
+
+    const sharedSubHome = join(makeTempDir('dmm-auto-create-'), 'nested-mm-home')
+    const svc = new magicMemoryPlugin.MagicMemoryService(
+      ctx,
+      { dbPath: '' },
+      { env: { MAGIC_MEMORY_HOME: sharedSubHome, DSH_HOME: dshHome }, enableDaemonProxy: false },
+    )
+    expect(svc.storage.path).toBe(join(sharedSubHome, 'memory.db'))
+    expect(existsSync(svc.storage.path)).toBe(true)
+    expect(svc.legacyDbWarning).toContain('pnpm migrate:dsh-db')
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('pnpm migrate:dsh-db'))
+
+    // 6. Explicit shared ~/.magic-memory/config.json#dbPath continues to be respected
+    const altSharedDb = join(makeTempDir('dmm-alt-shared-'), 'alt-shared.db')
+    writeFileSync(join(sharedHome, 'config.json'), JSON.stringify({ dbPath: altSharedDb }), 'utf8')
+    expect(resolveDshDbPath('', { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(resolve(altSharedDb))
+    expect(resolveDshDbPath(legacyDshDb, { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(resolve(altSharedDb))
+    expect(resolveDshDbPath(customDb, { MAGIC_MEMORY_HOME: sharedHome, DSH_HOME: dshHome })).toBe(resolve(customDb))
+  })
+
+  it('proxies DSH write RPCs to an online same-DB daemon and falls back cleanly when daemon is offline', async () => {
+    const dir = makeTempDir('dmm-dsh-route-a-')
+    const dbPath = join(dir, 'memory.db')
+    const statePath = join(dir, 'daemon.json')
+    const tokenPath = join(dir, 'daemon.token')
+    const token = 'c'.repeat(32)
+    writeFileSync(tokenPath, `${token}\n`, 'utf8')
+
+    const daemonEngine = new MemoryEngine({ dbPath }, { defaultHarness: 'cli' })
+    const proxiedOps: Array<{ op: string; defaultHarness?: unknown }> = []
+
+    const mockDaemon = createServer((req, res) => {
+      if (req.headers['authorization'] !== `Bearer ${token}`) {
+        res.writeHead(401)
+        res.end()
+        return
+      }
+      if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          status: 'ok',
+          schemaVersion: daemonEngine.storage.schemaVersion,
+          version: '0.2.0',
+          coreVersion: '0.2.0',
+          pid: process.ppid,
+          dbPath,
+          workerHealthy: true,
+          workerWarnings: [],
+        }))
+        return
+      }
+      if (req.method === 'POST' && req.url === '/api/magic-memory') {
+        const chunks: Buffer[] = []
+        req.on('data', c => chunks.push(Buffer.from(c)))
+        req.on('end', () => {
+          void (async () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+            const op = String(body['op'] ?? '')
+            proxiedOps.push({ op, defaultHarness: body['defaultHarness'] })
+            const envelope = await dispatchMagicMemoryAction(
+              daemonEngine,
+              op,
+              body['payload'] ?? {},
+              new AbortController().signal,
+              { defaultHarness: (body['defaultHarness'] as 'dsh' | undefined) ?? 'dsh' },
+            )
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(envelope))
+          })()
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise<void>(r => mockDaemon.listen(0, '127.0.0.1', () => r()))
+    let daemonClosed = false
+    const closeDaemon = async () => {
+      if (daemonClosed) return
+      daemonClosed = true
+      await new Promise<void>(r => mockDaemon.close(() => r()))
+    }
+
+    try {
+      const port = (mockDaemon.address() as AddressInfo).port
+      writeFileSync(
+        statePath,
+        JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.2.0' }),
+        'utf8',
+      )
+
+      const warnSpy = vi.fn()
+      const ctx = new Context()
+      contexts.push(ctx)
+      ;(ctx as unknown as { logger: { warn: (...args: unknown[]) => void } }).logger = { warn: warnSpy }
+
+      const service = new magicMemoryPlugin.MagicMemoryService(
+        ctx,
+        { dbPath },
+        { daemonStatePath: statePath, daemonTokenPath: tokenPath, daemonProbeCacheTtlMs: 20 },
+      )
+      const proj = await service.resolveAndRegisterProject(dir)
+
+      // Write RPC routes through daemon single writer
+      const createRes = await dispatchMagicMemoryRpc(
+        ctx,
+        service,
+        'memories.create',
+        { projectId: proj.projectId, category: 'ARCHITECTURE', content: 'DSH write proxied via daemon single writer.' },
+        new AbortController().signal,
+      )
+      expect(createRes.ok).toBe(true)
+      expect(proxiedOps).toEqual([{ op: 'memories.create', defaultHarness: 'dsh' }])
+
+      // Read RPC stays local (not sent to daemon)
+      const overviewRes = await dispatchMagicMemoryRpc(
+        ctx,
+        service,
+        'overview',
+        { projectId: proj.projectId },
+        new AbortController().signal,
+      )
+      expect(overviewRes.ok).toBe(true)
+      expect(proxiedOps).toHaveLength(1)
+
+      // Daemon stops -> next write RPC warns and falls back smoothly to local engine
+      await closeDaemon()
+      const fallbackRes = await dispatchMagicMemoryRpc(
+        ctx,
+        service,
+        'memories.create',
+        { projectId: proj.projectId, category: 'CONSTRAINTS', content: 'DSH offline fallback write succeeds locally.' },
+        new AbortController().signal,
+      )
+      expect(fallbackRes.ok).toBe(true)
+      expect(service.listMemories({ projectId: proj.projectId })).toHaveLength(2)
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('daemon proxy unavailable'),
+        'memories.create',
+        expect.any(String),
+      )
+    } finally {
+      await closeDaemon()
+      daemonEngine.dispose()
+    }
   })
 
   it('falls back to HttpOpenAiLlmAdapter when ctx.llm is absent and standalone HTTP LLM is configured', async () => {

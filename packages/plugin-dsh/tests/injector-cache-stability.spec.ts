@@ -2,16 +2,18 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import { extractTextContent } from '@magic-memory/core'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SessionExtractor } from '../src/background/extractor.js'
 import {
   STATIC_MEMORY_SYSTEM_PROMPT,
   registerContextInjector,
   requestBaselineReanchor,
 } from '../src/hooks/context-injector.js'
+import { registerSessionObserver } from '../src/hooks/session-observer.js'
 import { MagicMemoryService } from '../src/service/memory-service.js'
 
 const contexts: Context[] = []
@@ -276,5 +278,99 @@ describe('Context Injector: KV-cache stability, Re-Anchor, Tail Auto-Search, Con
         expect(injected.length).toBe(mode === 'full' ? 1 : 0)
       }
     }
+  })
+
+  it('fails open across agent/pre-step and session/event when SQLite throws SQLITE_BUSY without interrupting the conversation', async () => {
+    const warnSpy = vi.fn()
+    const ctx = new Context()
+    contexts.push(ctx)
+    ;(ctx as unknown as { logger: { warn: (...args: unknown[]) => void } }).logger = { warn: warnSpy }
+
+    const service = new MagicMemoryService(ctx, { dbPath: ':memory:' })
+    const extractor = new SessionExtractor(ctx, service)
+    registerContextInjector(ctx, service)
+    registerSessionObserver(ctx, service, extractor)
+
+    const cwd = makeTempDir('dmm-busy-')
+    const fake = createFakeAgent('sess-busy-1', cwd)
+    const busyErr = Object.assign(new Error('SQLITE_BUSY: database is locked'), { code: 'SQLITE_BUSY' })
+
+    // 1. resolveAndRegisterProject throws SQLITE_BUSY -> agent/pre-step returns original decision intact
+    const origResolve = service.resolveAndRegisterProject.bind(service)
+    vi.spyOn(service, 'resolveAndRegisterProject').mockRejectedValueOnce(busyErr)
+    const dec1 = await fake.runStep(ctx, 1, 'Continue debugging despite SQLITE_BUSY.')
+    expect(dec1.kind).toBe('continue')
+    if (dec1.kind !== 'continue') throw new Error('expected continue')
+    expect(dec1.messages).toHaveLength(1)
+    expect(extractTextContent(dec1.messages[0]!.content)).toBe('Continue debugging despite SQLITE_BUSY.')
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('agent/pre-step failed open'), busyErr)
+
+    // 2. ensureSessionState throws SQLITE_BUSY -> agent/pre-step still returns original decision intact
+    vi.spyOn(service, 'resolveAndRegisterProject').mockImplementationOnce(origResolve)
+    vi.spyOn(service, 'ensureSessionState').mockImplementationOnce(() => {
+      throw busyErr
+    })
+    const dec2 = await fake.runStep(ctx, 2, 'Second turn during transient lock.')
+    expect(dec2.kind).toBe('continue')
+    if (dec2.kind !== 'continue') throw new Error('expected continue')
+    expect(dec2.messages).toHaveLength(1)
+    expect(extractTextContent(dec2.messages[0]!.content)).toBe('Second turn during transient lock.')
+
+    // 3. session/event highlight recording throws SQLITE_BUSY inside microtask -> never throws to caller
+    const recSpy = vi.spyOn(service, 'recordSessionHighlight').mockImplementationOnce(() => {
+      throw busyErr
+    })
+    expect(() => {
+      ctx.emit('session/event' as never, fake.session, {
+        type: 'user/message',
+        seq: 1,
+        timestamp: Date.now(),
+        data: {
+          content: [{ type: 'text', text: 'A real user prompt triggering highlight recording.' }],
+          source: { kind: 'user' },
+        },
+      })
+    }).not.toThrow()
+    await new Promise(r => setTimeout(r, 20))
+    expect(recSpy).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('highlight recording failed open'), busyErr)
+
+    // 4. turn/end enqueues completed turn into Calm-Memory turn_queue even when no host LLM is attached
+    const turnSession = {
+      id: 'sess-queue-dsh',
+      header: { id: 'sess-queue-dsh', cwd, origin: 'user', createdAt: Date.now() },
+      snapshotEvents: () => [
+        {
+          type: 'user/message',
+          seq: 1,
+          timestamp: Date.now(),
+          data: {
+            content: [{ type: 'text', text: 'Remember we use pnpm workspace scripts for builds.' }],
+            source: { kind: 'user' },
+          },
+        },
+        {
+          type: 'assistant/message',
+          seq: 2,
+          timestamp: Date.now(),
+          data: {
+            message: createAssistantMessage({
+              content: [{ type: 'text', text: 'Noted: workspace builds run through pnpm.' }],
+              source: { provider: 'mock', model: 'mock-main' },
+            }),
+          },
+        },
+      ],
+    } as unknown as Session
+
+    ctx.emit('session/event' as never, turnSession, {
+      type: 'turn/end',
+      seq: 3,
+      timestamp: Date.now(),
+      data: {},
+    })
+    await new Promise(r => setTimeout(r, 40))
+    const queued = service.turnQueue.getRecentTurns(10)
+    expect(queued.some(item => item.sourceHarness === 'dsh' && item.sessionId === 'sess-queue-dsh')).toBe(true)
   })
 })
