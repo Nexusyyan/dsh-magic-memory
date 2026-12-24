@@ -34,16 +34,32 @@ import { parseArgs } from 'node:util'
 import {
   ALL_PROJECTS_SCOPE,
   DREAM_TASK_NAMES,
+  MEMORY_CATEGORIES,
   MemoryEngine,
   QueueWorker,
   backupCorruptFile,
+  classifyError,
+  createAppError,
+  defaultHintForCode,
+  emitAuditEvent,
+  executeCtxMemory,
+  executeCtxSearch,
+  formatCliErrorEnvelope,
+  formatCliSuccessEnvelope,
+  readRecentStructuredLogs,
+  resolveEngineLogsDir,
+  resolveSharedDbPath,
   resolveSharedHomeDir,
+  writeStructuredLog,
+  type AppErrorCode,
   type DreamTaskName,
   type HarnessId,
+  type LogLevel,
+  type MemoryCategory,
 } from '@magic-memory/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { registerMemoryMcpTools } from '../mcp/tools.js'
+import { MAGIC_MEMORY_MCP_INSTRUCTIONS, registerMemoryMcpTools } from '../mcp/tools.js'
 import {
   CORE_VERSION,
   DAEMON_VERSION,
@@ -54,6 +70,8 @@ import {
   resolveDaemonStatePath,
   resolveDaemonTokenPath,
 } from '../server/daemon-server.js'
+import { createDebugBundle } from './debug-bundle.js'
+import { collectRuntimeStatus, runFullDoctor } from './diagnostics.js'
 
 export const LAUNCHD_LABEL = 'local.magic-memory.daemon'
 export const LAUNCHD_PLIST_FILENAME = `${LAUNCHD_LABEL}.plist`
@@ -380,17 +398,34 @@ export function uninstallLaunchdAgent(options: {
 // -- CLI Argument Parsing & Command Dispatcher --------------------------------
 
 const CLI_PARSE_OPTIONS = {
+  profile: { type: 'string' },
   db: { type: 'string' },
   host: { type: 'string' },
   port: { type: 'string' },
   'token-file': { type: 'string' },
   'output-dir': { type: 'string' },
+  out: { type: 'string' },
   cwd: { type: 'string' },
   limit: { type: 'string' },
+  lines: { type: 'string' },
+  level: { type: 'string' },
+  target: { type: 'string' },
   project: { type: 'string' },
   task: { type: 'string' },
+  category: { type: 'string' },
+  scope: { type: 'string' },
+  status: { type: 'string' },
+  content: { type: 'string' },
+  importance: { type: 'string' },
+  reason: { type: 'string' },
   apply: { type: 'boolean', default: false },
   force: { type: 'boolean', default: false },
+  repair: { type: 'boolean', default: false },
+  pinned: { type: 'boolean', default: false },
+  'all-projects': { type: 'boolean', default: false },
+  'dry-run': { type: 'boolean', default: false },
+  confirm: { type: 'boolean', default: false },
+  'print-config': { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
   json: { type: 'boolean', default: false },
 } as const
@@ -414,12 +449,38 @@ function flagBool(values: CliFlagValues, key: string): boolean {
   return v === true || v === 'true' || v === '1'
 }
 
+function buildIsolatedCliEnv(profileFlag: string | undefined, dbFlag: string | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  const profileDir = profileFlag?.trim()
+  if (profileDir) {
+    const resolvedProfile = resolve(profileDir)
+    env['MAGIC_MEMORY_PROFILE'] = resolvedProfile
+    env['MAGIC_MEMORY_HOME'] = resolvedProfile
+    if (!dbFlag) {
+      delete env['MAGIC_MEMORY_DB']
+    }
+    delete env['MAGIC_MEMORY_HOOK_SOCK']
+  } else if (env['MAGIC_MEMORY_PROFILE']?.trim()) {
+    const resolvedProfile = resolve(env['MAGIC_MEMORY_PROFILE'].trim())
+    env['MAGIC_MEMORY_PROFILE'] = resolvedProfile
+    env['MAGIC_MEMORY_HOME'] = resolvedProfile
+  }
+  return env
+}
+
+function resolveEffectiveDbPath(dbFlag: string | undefined, cliEnv: NodeJS.ProcessEnv): string {
+  if (dbFlag && dbFlag.trim().length > 0) {
+    return dbFlag.trim() === ':memory:' ? ':memory:' : resolve(dbFlag.trim())
+  }
+  return resolveSharedDbPath(cliEnv)
+}
+
 async function withEngine<T>(
-  dbPath: string | undefined,
+  dbPath: string,
   fn: (engine: MemoryEngine) => Promise<T> | T,
   defaultHarness: HarnessId = 'cli',
 ): Promise<T> {
-  const engine = new MemoryEngine(dbPath ? { dbPath } : {}, { defaultHarness })
+  const engine = new MemoryEngine({ dbPath }, { defaultHarness })
   try {
     return await fn(engine)
   } finally {
@@ -427,29 +488,49 @@ async function withEngine<T>(
   }
 }
 
+function formatHumanError(code: AppErrorCode, message: string, hint: string): string {
+  return `error [${code}]: ${message}\nhint: ${hint}\n`
+}
+
 function printHelp(writeOut: (s: string) => void): void {
   writeOut(
     [
       `magic-memory v${DAEMON_VERSION} -- Cross-Agent Shared Memory Daemon & CLI`,
       '',
+      'Global options:',
+      '  --profile <dir>     Isolate DB, config, token, daemon.json, logs, and hook socket in <dir>',
+      '                      (also honors MAGIC_MEMORY_PROFILE env var)',
+      '  --db <path>         Explicit SQLite DB path override',
+      '  --json              Emit a single structured JSON envelope on stdout',
+      '                      ({"ok":true,"data":...} or {"ok":false,"error":{"code","message","hint"}})',
+      '',
       'Usage:',
-      '  magic-memory daemon start [--host 127.0.0.1] [--port 19456] [--db <path>]',
-      '  magic-memory daemon status [--host 127.0.0.1] [--port 19456]',
-      '  magic-memory daemon stop [--host 127.0.0.1] [--port 19456]',
-      '  magic-memory daemon install-launchd [--apply] [--output-dir <dir>] [--host <h>] [--port <p>] [--db <path>]',
-      '  magic-memory daemon uninstall-launchd [--apply] [--output-dir <dir>]',
-      '  magic-memory mcp-stdio [--db <path>] [--cwd <dir>]',
-      '  magic-memory queue status [--db <path>] [--limit <n>] [--project <id>]',
-      '  magic-memory queue drain [--force] [--db <path>]',
-      '  magic-memory queue requeue [--db <path>] [--project <id>]',
-      '  magic-memory snapshot create [tag] [--db <path>]',
-      '  magic-memory snapshot list [--db <path>]',
-      '  magic-memory snapshot restore <filename> [--db <path>]',
-      '  magic-memory project list [--db <path>]',
-      '  magic-memory project merge <from-id> <to-id> [--db <path>]',
-      '  magic-memory dream status [--project <id>] [--db <path>]',
-      '  magic-memory dream run [--task housekeep|curate|audit] [--project <id>|*] [--db <path>]',
-      '  magic-memory doctor [--db <path>]',
+      '  magic-memory status [--profile <dir>] [--host <h>] [--port <p>] [--json]',
+      '  magic-memory doctor [--profile <dir>] [--repair] [--json]',
+      '  magic-memory logs [--lines <n>] [--level trace|debug|info|warn|error] [--target <name>] [--profile <dir>] [--json]',
+      '  magic-memory debug-bundle --out <path.zip> [--lines <n>] [--profile <dir>] [--json]',
+      '  magic-memory mcp [--print-config] [--profile <dir>] [--cwd <dir>] [--json]',
+      '  magic-memory mcp-stdio [--profile <dir>] [--db <path>] [--cwd <dir>]',
+      '  magic-memory memory list [--project <id>] [--scope project|global|all] [--status active|archived|superseded|all] [--category <cat>] [--limit <n>] [--json]',
+      '  magic-memory memory get <id> [--json]',
+      '  magic-memory memory write --content <text> [--category <cat>] [--scope project|global] [--project <id>] [--cwd <dir>] [--importance <n>] [--pinned] [--dry-run] [--json]',
+      '  magic-memory memory archive <id> [--reason <text>] [--dry-run] [--json]',
+      '  magic-memory search <query> [--project <id>] [--cwd <dir>] [--all-projects] [--limit <n>] [--json]',
+      '  magic-memory daemon start [--host 127.0.0.1] [--port 19456] [--profile <dir>] [--db <path>]',
+      '  magic-memory daemon status [--host 127.0.0.1] [--port 19456] [--profile <dir>] [--json]',
+      '  magic-memory daemon stop [--host 127.0.0.1] [--port 19456] [--profile <dir>] [--json]',
+      '  magic-memory daemon install-launchd [--apply] [--output-dir <dir>] [--host <h>] [--port <p>] [--db <path>] [--json]',
+      '  magic-memory daemon uninstall-launchd [--apply] [--output-dir <dir>] [--json]',
+      '  magic-memory queue status [--limit <n>] [--project <id>] [--json]',
+      '  magic-memory queue drain [--force] [--json]',
+      '  magic-memory queue requeue [--project <id>] [--json]',
+      '  magic-memory snapshot create [tag] [--json]',
+      '  magic-memory snapshot list [--json]',
+      '  magic-memory snapshot restore <filename> [--dry-run] [--json]',
+      '  magic-memory project list [--json]',
+      '  magic-memory project merge <from-id> <to-id> [--dry-run] [--json]',
+      '  magic-memory dream status [--project <id>] [--json]',
+      '  magic-memory dream run [--task housekeep|curate|audit] [--project <id>|*] [--dry-run] [--json]',
       '',
     ].join('\n'),
   )
@@ -458,25 +539,380 @@ function printHelp(writeOut: (s: string) => void): void {
 export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<number> {
   const writeOut = io.stdout ?? (s => process.stdout.write(s))
   const writeErr = io.stderr ?? (s => process.stderr.write(s))
-  const writeJson = (obj: unknown) => writeOut(`${JSON.stringify(obj, null, 2)}\n`)
+  const requestedJsonEarly = argv.includes('--json')
 
-  const { positionals, values } = parseArgs({
-    args: [...argv],
-    options: CLI_PARSE_OPTIONS,
-    allowPositionals: true,
-    strict: false,
-  })
-  const flags = values as CliFlagValues
+  const emitSuccess = (data: unknown, humanText?: string): void => {
+    if (jsonMode) {
+      writeOut(`${JSON.stringify(formatCliSuccessEnvelope(data))}\n`)
+    } else if (humanText !== undefined) {
+      writeOut(humanText.endsWith('\n') ? humanText : `${humanText}\n`)
+    } else {
+      writeOut(`${JSON.stringify(data, null, 2)}\n`)
+    }
+  }
+
+  const emitError = (
+    code: AppErrorCode,
+    message: string,
+    hint: string = defaultHintForCode(code),
+    exitCode: 1 | 2 = code === 'INVALID_ARGUMENT' ? 2 : 1,
+    logEnv?: NodeJS.ProcessEnv,
+    logDbPath?: string,
+  ): number => {
+    if (logEnv && logDbPath) {
+      const logsDir = resolveEngineLogsDir(logDbPath, logEnv)
+      if (logsDir) {
+        writeStructuredLog(
+          { level: 'error', component: 'cli', target: 'cli', message, code, hint },
+          { env: logEnv, logsDir, emitStderr: false },
+        )
+      }
+    }
+    if (jsonMode) {
+      writeOut(`${JSON.stringify(formatCliErrorEnvelope({ code, message, hint }))}\n`)
+    } else {
+      writeErr(formatHumanError(code, message, hint))
+    }
+    return exitCode
+  }
+
+  let jsonMode = requestedJsonEarly
+  let positionals: string[]
+  let flags: CliFlagValues
+
+  try {
+    const parsed = parseArgs({
+      args: [...argv],
+      options: CLI_PARSE_OPTIONS,
+      allowPositionals: true,
+      strict: true,
+    })
+    positionals = parsed.positionals
+    flags = parsed.values as CliFlagValues
+    jsonMode = flagBool(flags, 'json')
+  } catch (parseErr: unknown) {
+    const classified = classifyError(parseErr)
+    return emitError('INVALID_ARGUMENT', classified.message, classified.hint, 2)
+  }
 
   if (positionals.length === 0 || flagBool(flags, 'help') || positionals[0] === 'help') {
-    printHelp(writeOut)
+    if (jsonMode) {
+      emitSuccess({
+        version: DAEMON_VERSION,
+        commands: [
+          'status', 'doctor', 'logs', 'debug-bundle', 'mcp', 'mcp-stdio',
+          'memory', 'search', 'daemon', 'queue', 'snapshot', 'project', 'dream',
+        ],
+      })
+    } else {
+      printHelp(writeOut)
+    }
     return 0
   }
 
   const [cmd, sub, arg2, arg3] = positionals
-  const dbPath = flagString(flags, 'db')
+  const profileFlag = flagString(flags, 'profile')
+  const dbFlag = flagString(flags, 'db')
+  const cliEnv = buildIsolatedCliEnv(profileFlag, dbFlag)
+  const effectiveDbPath = resolveEffectiveDbPath(dbFlag, cliEnv)
 
   try {
+    if (cmd === 'status') {
+      return await withEngine(effectiveDbPath, async engine => {
+        const snapshot = await collectRuntimeStatus(engine, {
+          env: cliEnv,
+          host: flagString(flags, 'host'),
+          port: flags['port'] !== undefined ? flagNumber(flags, 'port', DEFAULT_DAEMON_PORT) : undefined,
+          tokenPath: flagString(flags, 'token-file'),
+        })
+        const human = [
+          `Magic Memory v${snapshot.version} (core v${snapshot.coreVersion})`,
+          `  Profile:  ${snapshot.profileDir}`,
+          `  Database: ${snapshot.dbPath} (schema v${snapshot.storage.schemaVersion}, ${snapshot.storage.dbSizeBytes} bytes)`,
+          `  Data:     ${snapshot.storage.projectsCount} projects, ${snapshot.storage.activeMemories} memories, ${snapshot.storage.globalProfileCount} global, ${snapshot.storage.episodesCount} episodes`,
+          `  Queue:    pending=${snapshot.queue.pending}, claimed=${snapshot.queue.claimed}, processed=${snapshot.queue.processed}, failed=${snapshot.queue.failed}`,
+          `  Daemon:   ${snapshot.daemon.running ? `running (${snapshot.daemon.url}, pid=${snapshot.daemon.pid})` : `offline (${snapshot.daemon.reason})`}`,
+          `  Logs:     ${snapshot.logsDir}`,
+          snapshot.lastError ? `  LastErr:  [${snapshot.lastError.ts}] ${snapshot.lastError.message}` : null,
+        ].filter(Boolean).join('\n')
+        emitSuccess(snapshot, human)
+        return 0
+      })
+    }
+
+    if (cmd === 'doctor') {
+      return await withEngine(effectiveDbPath, async engine => {
+        const repair = flagBool(flags, 'repair')
+        const result = await runFullDoctor(engine, {
+          env: cliEnv,
+          repair,
+          tokenPath: flagString(flags, 'token-file'),
+        })
+        if (repair) {
+          emitAuditEvent({
+            source: 'cli',
+            action: 'doctor.repair',
+            objectId: engine.storage.path,
+            detail: { healthy: result.healthy, staleLeasesCleaned: result.staleLeasesCleaned },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+        }
+        emitSuccess(result)
+        return result.healthy ? 0 : 1
+      })
+    }
+
+    if (cmd === 'logs') {
+      const rawLevel = flagString(flags, 'level')?.toLowerCase()
+      const validLevels = new Set<string>(['trace', 'debug', 'info', 'warn', 'error'])
+      if (rawLevel && !validLevels.has(rawLevel)) {
+        return emitError(
+          'INVALID_ARGUMENT',
+          `Invalid log level "${rawLevel}". Expected one of: trace, debug, info, warn, error.`,
+          'Example: magic-memory logs --lines 50 --level warn --json',
+          2,
+        )
+      }
+      const linesCount = flagNumber(flags, 'lines', flagNumber(flags, 'limit', 100))
+      const logsDir = resolveEngineLogsDir(effectiveDbPath, cliEnv) ?? undefined
+      const logResult = readRecentStructuredLogs({
+        lines: Math.max(1, linesCount),
+        level: rawLevel as LogLevel | undefined,
+        target: flagString(flags, 'target'),
+        env: cliEnv,
+        logsDir,
+      })
+      const human = logResult.count === 0
+        ? `No structured log entries in ${logResult.logDir}.`
+        : logResult.lines
+            .map(l => `[${l.ts}] ${l.level.toUpperCase()} (${l.target}): ${l.message}`)
+            .join('\n')
+      emitSuccess(logResult, human)
+      return 0
+    }
+
+    if (cmd === 'debug-bundle') {
+      const outPath = flagString(flags, 'out') ?? sub
+      if (!outPath) {
+        return emitError(
+          'INVALID_ARGUMENT',
+          'Missing required output zip path (--out <path.zip>).',
+          'Usage: magic-memory debug-bundle --out /tmp/magic-memory-debug.zip [--profile <dir>] [--json]',
+          2,
+        )
+      }
+      return await withEngine(effectiveDbPath, async engine => {
+        const bundle = await createDebugBundle(engine, {
+          outPath,
+          env: cliEnv,
+          lines: flagNumber(flags, 'lines', 200),
+          host: flagString(flags, 'host'),
+          port: flags['port'] !== undefined ? flagNumber(flags, 'port', DEFAULT_DAEMON_PORT) : undefined,
+          tokenPath: flagString(flags, 'token-file'),
+        })
+        emitSuccess(bundle, `Wrote debug bundle to ${bundle.outPath} (${bundle.sizeBytes} bytes, ${bundle.entries.length} entries).`)
+        return 0
+      })
+    }
+
+    if (cmd === 'mcp' || cmd === 'mcp-stdio') {
+      if (flagBool(flags, 'print-config')) {
+        const cliScript = resolveCurrentCliScriptPath()
+        const mcpArgs = [cliScript, 'mcp']
+        if (profileFlag) mcpArgs.push('--profile', resolve(profileFlag))
+        else if (dbFlag) mcpArgs.push('--db', resolve(dbFlag))
+        const configSnippet = {
+          mcpServers: {
+            'magic-memory': {
+              command: process.execPath,
+              args: mcpArgs,
+            },
+          },
+        }
+        emitSuccess(configSnippet)
+        return 0
+      }
+
+      const engine = new MemoryEngine({ dbPath: effectiveDbPath }, { defaultHarness: 'mcp' })
+      const mcpServer = new McpServer(
+        { name: 'magic-memory-mcp', version: DAEMON_VERSION },
+        { instructions: MAGIC_MEMORY_MCP_INSTRUCTIONS },
+      )
+      registerMemoryMcpTools(mcpServer, engine, {
+        defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
+        sourceHarness: 'mcp',
+        includeBootstrap: true,
+        formatMode: 'json',
+        env: cliEnv,
+      })
+      await mcpServer.connect(new StdioServerTransport())
+
+      let cleaned = false
+      const cleanup = async () => {
+        if (cleaned) return
+        cleaned = true
+        try { await mcpServer.close() } catch { /* ignore */ }
+        engine.dispose()
+      }
+      process.once('SIGINT', () => void cleanup().finally(() => process.exit(0)))
+      process.once('SIGTERM', () => void cleanup().finally(() => process.exit(0)))
+      process.stdin.once('close', () => void cleanup().finally(() => process.exit(0)))
+      return 0
+    }
+
+    if (cmd === 'memory') {
+      return await withEngine(effectiveDbPath, async engine => {
+        const execOpts = {
+          defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
+          sourceHarness: 'cli' as const,
+          env: cliEnv,
+          auditSource: 'cli' as const,
+        }
+        if (sub === 'list') {
+          const category = flagString(flags, 'category') as MemoryCategory | undefined
+          if (category && !MEMORY_CATEGORIES.includes(category)) {
+            return emitError(
+              'INVALID_ARGUMENT',
+              `Invalid category "${category}". Expected one of: ${MEMORY_CATEGORIES.join(', ')}`,
+              defaultHintForCode('INVALID_ARGUMENT'),
+              2,
+            )
+          }
+          const res = await executeCtxMemory(engine, {
+            action: 'list',
+            project_id: flagString(flags, 'project'),
+            cwd: flagString(flags, 'cwd'),
+            scope: (flagString(flags, 'scope') as 'project' | 'global' | 'all' | undefined) ?? 'all',
+            status: (flagString(flags, 'status') as 'active' | 'archived' | 'superseded' | 'all' | undefined) ?? 'active',
+            category,
+            limit: flagNumber(flags, 'limit', 50),
+          }, execOpts)
+          if (!res.ok) {
+            const errObj = res.data['error'] as { code?: AppErrorCode; message?: string; hint?: string } | undefined
+            return emitError(errObj?.code ?? 'INTERNAL_ERROR', errObj?.message ?? res.text, errObj?.hint, 1, cliEnv, effectiveDbPath)
+          }
+          emitSuccess(res.data, res.text)
+          return 0
+        }
+        if (sub === 'get') {
+          const id = Number(arg2)
+          if (!Number.isInteger(id) || id <= 0) {
+            return emitError('INVALID_ARGUMENT', 'Usage: magic-memory memory get <id> [--json]', defaultHintForCode('INVALID_ARGUMENT'), 2)
+          }
+          const res = await executeCtxMemory(engine, { action: 'get', id }, execOpts)
+          if (!res.ok) {
+            const errObj = res.data['error'] as { code?: AppErrorCode; message?: string; hint?: string } | undefined
+            return emitError(errObj?.code ?? 'NOT_FOUND', errObj?.message ?? res.text, errObj?.hint, 1, cliEnv, effectiveDbPath)
+          }
+          emitSuccess(res.data, res.text)
+          return 0
+        }
+        if (sub === 'write') {
+          const content = flagString(flags, 'content') ?? arg2
+          if (!content) {
+            return emitError(
+              'INVALID_ARGUMENT',
+              'Content is required for `memory write`. Pass `--content <text>` or a positional argument.',
+              'Example: magic-memory memory write --content "Use strict TS" --category PROJECT_RULES --json',
+              2,
+            )
+          }
+          const category = flagString(flags, 'category') as MemoryCategory | undefined
+          if (category && !MEMORY_CATEGORIES.includes(category)) {
+            return emitError(
+              'INVALID_ARGUMENT',
+              `Invalid category "${category}". Expected one of: ${MEMORY_CATEGORIES.join(', ')}`,
+              defaultHintForCode('INVALID_ARGUMENT'),
+              2,
+            )
+          }
+          const res = await executeCtxMemory(engine, {
+            action: 'write',
+            content,
+            category,
+            scope: (flagString(flags, 'scope') as 'project' | 'global' | undefined),
+            project_id: flagString(flags, 'project'),
+            cwd: flagString(flags, 'cwd'),
+            importance: flags['importance'] !== undefined ? flagNumber(flags, 'importance', 60) : undefined,
+            pinned: flagBool(flags, 'pinned'),
+            force: flagBool(flags, 'force'),
+            dry_run: flagBool(flags, 'dry-run'),
+          }, execOpts)
+          if (!res.ok) {
+            const errObj = res.data['error'] as { code?: AppErrorCode; message?: string; hint?: string } | undefined
+            return emitError(errObj?.code ?? 'INTERNAL_ERROR', errObj?.message ?? res.text, errObj?.hint, 1, cliEnv, effectiveDbPath)
+          }
+          emitSuccess(res.data, res.text)
+          return 0
+        }
+        if (sub === 'archive') {
+          const id = Number(arg2)
+          if (!Number.isInteger(id) || id <= 0) {
+            return emitError('INVALID_ARGUMENT', 'Usage: magic-memory memory archive <id> [--reason <text>] [--dry-run] [--json]', defaultHintForCode('INVALID_ARGUMENT'), 2)
+          }
+          const res = await executeCtxMemory(engine, {
+            action: 'archive',
+            id,
+            project_id: flagString(flags, 'project'),
+            cwd: flagString(flags, 'cwd'),
+            reason: flagString(flags, 'reason'),
+            dry_run: flagBool(flags, 'dry-run'),
+            confirm: flagBool(flags, 'confirm') ? true : undefined,
+            cross_project: flagBool(flags, 'force'),
+          }, execOpts)
+          if (!res.ok) {
+            const errObj = res.data['error'] as { code?: AppErrorCode; message?: string; hint?: string } | undefined
+            return emitError(errObj?.code ?? 'INTERNAL_ERROR', errObj?.message ?? res.text, errObj?.hint, 1, cliEnv, effectiveDbPath)
+          }
+          emitSuccess(res.data, res.text)
+          return 0
+        }
+        return emitError(
+          'INVALID_ARGUMENT',
+          `Unknown memory subcommand: ${String(sub ?? '(none)')}`,
+          'Valid subcommands: list, get, write, archive.',
+          2,
+        )
+      })
+    }
+
+    if (cmd === 'search') {
+      const query = sub
+      if (!query) {
+        return emitError(
+          'INVALID_ARGUMENT',
+          'Missing required search query.',
+          'Usage: magic-memory search <query> [--project <id>] [--all-projects] [--limit <n>] [--json]',
+          2,
+        )
+      }
+      return await withEngine(effectiveDbPath, async engine => {
+        const res = await executeCtxSearch(
+          engine,
+          {
+            query,
+            project_id: flagString(flags, 'project'),
+            cwd: flagString(flags, 'cwd'),
+            all_projects: flagBool(flags, 'all-projects'),
+            limit: flagNumber(flags, 'limit', 10),
+          },
+          {
+            defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
+            sourceHarness: 'cli',
+            env: cliEnv,
+            auditSource: 'cli',
+          },
+        )
+        if (!res.ok) {
+          const errObj = res.data['error'] as { code?: AppErrorCode; message?: string; hint?: string } | undefined
+          return emitError(errObj?.code ?? 'INTERNAL_ERROR', errObj?.message ?? res.text, errObj?.hint, 1, cliEnv, effectiveDbPath)
+        }
+        emitSuccess(res.data, res.text)
+        return 0
+      })
+    }
+
     if (cmd === 'daemon') {
       const host = flagString(flags, 'host') ?? DEFAULT_DAEMON_HOST
       const port = flagNumber(flags, 'port', DEFAULT_DAEMON_PORT)
@@ -488,20 +924,24 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         } catch (bindErr: unknown) {
           const code = typeof bindErr === 'object' && bindErr !== null ? (bindErr as { code?: unknown }).code : undefined
           if (code === 'EADDRINUSE') {
-            writeErr(
-              `Error: Port ${host}:${port} is already in use (another magic-memory daemon may be running). `
-              + 'Existing daemon.json left untouched.\n',
+            return emitError(
+              'PORT_IN_USE',
+              `Port ${host}:${port} is already in use (another magic-memory daemon may be running). Existing daemon.json left untouched.`,
+              defaultHintForCode('PORT_IN_USE'),
+              1,
+              cliEnv,
+              effectiveDbPath,
             )
-            return 1
           }
           throw bindErr
         }
 
-        const engine = new MemoryEngine(dbPath ? { dbPath } : {}, { defaultHarness: 'cli' })
+        const engine = new MemoryEngine({ dbPath: effectiveDbPath }, { defaultHarness: 'cli' })
         const worker = new QueueWorker(engine)
-        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath()
+        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath(cliEnv)
         let stopping = false
-        const statePath = resolveDaemonStatePath()
+        const statePath = resolveDaemonStatePath(cliEnv)
+        const logsDir = resolveEngineLogsDir(engine.storage.path, cliEnv) ?? undefined
 
         let server!: DaemonServer
         const shutdown = async (exitCode = 0) => {
@@ -536,9 +976,20 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           port,
           tokenPath,
           enableHookSocket: true,
+          env: cliEnv,
           logger: {
-            warn: msg => writeErr(`${msg}\n`),
-            info: msg => writeErr(`${msg}\n`),
+            warn: msg => {
+              if (logsDir) {
+                writeStructuredLog({ level: 'warn', component: 'daemon', target: 'daemon', message: msg }, { env: cliEnv, logsDir, emitStderr: false })
+              }
+              writeErr(`${msg}\n`)
+            },
+            info: msg => {
+              if (logsDir) {
+                writeStructuredLog({ level: 'info', component: 'daemon', target: 'daemon', message: msg }, { env: cliEnv, logsDir, emitStderr: false })
+              }
+              writeErr(`${msg}\n`)
+            },
           },
           onShutdownRequested: () => { void shutdown(0) },
         })
@@ -552,11 +1003,14 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           try { engine.dispose() } catch { /* ignore */ }
           const code = typeof startErr === 'object' && startErr !== null ? (startErr as { code?: unknown }).code : undefined
           if (code === 'EADDRINUSE') {
-            writeErr(
-              `Error: Port ${host}:${port} is already in use (another magic-memory daemon may be running). `
-              + 'Existing daemon.json left untouched.\n',
+            return emitError(
+              'PORT_IN_USE',
+              `Port ${host}:${port} is already in use (another magic-memory daemon may be running). Existing daemon.json left untouched.`,
+              defaultHintForCode('PORT_IN_USE'),
+              1,
+              cliEnv,
+              effectiveDbPath,
             )
-            return 1
           }
           throw startErr
         }
@@ -594,7 +1048,20 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           )
         }
 
-        writeJson({
+        if (logsDir) {
+          writeStructuredLog(
+            {
+              level: 'info',
+              component: 'daemon',
+              target: 'daemon',
+              message: `Daemon started at ${addr.url}`,
+              data: { pid: process.pid, host: addr.host, port: addr.port, dbPath: engine.storage.path },
+            },
+            { env: cliEnv, logsDir, emitStderr: false },
+          )
+        }
+
+        const startPayload = {
           ok: true,
           url: addr.url,
           mcpUrl: `${addr.url}/mcp`,
@@ -608,7 +1075,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           coreVersion: CORE_VERSION,
           workerHealthy: workerHealth.workerHealthy,
           workerWarnings: workerHealth.workerWarnings,
-        })
+        }
+        emitSuccess(startPayload)
 
         process.once('SIGINT', () => void shutdown(0))
         process.once('SIGTERM', () => void shutdown(0))
@@ -618,7 +1086,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
 
       if (sub === 'status') {
         const url = `http://${host}:${port}/health`
-        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath()
+        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath(cliEnv)
         const headers: Record<string, string> = {}
         if (existsSync(tokenPath)) {
           try {
@@ -630,19 +1098,35 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         }
         try {
           const resp = await fetch(url, { headers, signal: AbortSignal.timeout(3000) })
-          writeJson({ running: resp.ok, url, health: await resp.json() })
-          return resp.ok ? 0 : 1
+          const health = await resp.json()
+          if (resp.ok) {
+            emitSuccess({ running: true, url, health })
+            return 0
+          }
+          if (jsonMode) {
+            return emitError('DAEMON_UNAVAILABLE', `Daemon health check returned HTTP ${resp.status}`, defaultHintForCode('DAEMON_UNAVAILABLE'), 1)
+          }
+          emitSuccess({ running: false, url, health })
+          return 1
         } catch (err: unknown) {
-          writeJson({ running: false, url, error: err instanceof Error ? err.message : String(err) })
+          const msg = err instanceof Error ? err.message : String(err)
+          if (jsonMode) {
+            return emitError('DAEMON_UNAVAILABLE', `Daemon at ${url} is unreachable: ${msg}`, defaultHintForCode('DAEMON_UNAVAILABLE'), 1)
+          }
+          emitSuccess({ running: false, url, error: msg })
           return 1
         }
       }
 
       if (sub === 'stop') {
-        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath()
+        const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath(cliEnv)
         if (!existsSync(tokenPath)) {
-          writeErr(`Daemon token not found at ${tokenPath}; cannot authenticate shutdown request.\n`)
-          return 1
+          return emitError(
+            'NOT_FOUND',
+            `Daemon token not found at ${tokenPath}; cannot authenticate shutdown request.`,
+            'Verify the active --profile or start the daemon first.',
+            1,
+          )
         }
         const url = `http://${host}:${port}/admin/shutdown`
         try {
@@ -651,11 +1135,20 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
             headers: { authorization: `Bearer ${loadOrCreateDaemonToken(tokenPath)}` },
             signal: AbortSignal.timeout(5000),
           })
-          writeJson(await resp.json())
-          return resp.ok ? 0 : 1
+          const body = await resp.json()
+          if (resp.ok) {
+            emitAuditEvent({ source: 'cli', action: 'daemon.stop', objectId: url, env: cliEnv, dbPath: effectiveDbPath })
+            emitSuccess(body)
+            return 0
+          }
+          return emitError('DAEMON_UNAVAILABLE', `Failed to stop daemon at ${url} (HTTP ${resp.status})`, defaultHintForCode('DAEMON_UNAVAILABLE'), 1)
         } catch (err: unknown) {
-          writeErr(`Failed to stop daemon at ${url}: ${err instanceof Error ? err.message : String(err)}\n`)
-          return 1
+          return emitError(
+            'DAEMON_UNAVAILABLE',
+            `Failed to stop daemon at ${url}: ${err instanceof Error ? err.message : String(err)}`,
+            defaultHintForCode('DAEMON_UNAVAILABLE'),
+            1,
+          )
         }
       }
 
@@ -665,109 +1158,172 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           outputDir: flagString(flags, 'output-dir'),
           host,
           port,
-          dbPath,
+          dbPath: dbFlag,
+          homeDir: profileFlag ? resolveSharedHomeDir(cliEnv) : undefined,
         })
-        writeJson(res)
+        if (res.applied) {
+          emitAuditEvent({ source: 'cli', action: 'daemon.install-launchd', objectId: res.plistPath, env: cliEnv, dbPath: effectiveDbPath })
+        }
+        emitSuccess(res)
         return 0
       }
 
       if (sub === 'uninstall-launchd') {
-        writeJson(uninstallLaunchdAgent({ apply: flagBool(flags, 'apply'), outputDir: flagString(flags, 'output-dir') }))
+        const res = uninstallLaunchdAgent({ apply: flagBool(flags, 'apply'), outputDir: flagString(flags, 'output-dir') })
+        if (res.applied) {
+          emitAuditEvent({ source: 'cli', action: 'daemon.uninstall-launchd', objectId: res.plistPath, env: cliEnv, dbPath: effectiveDbPath })
+        }
+        emitSuccess(res)
         return 0
       }
 
-      writeErr(`Unknown daemon subcommand: ${String(sub)}\n`)
-      return 1
-    }
-
-    if (cmd === 'mcp-stdio') {
-      const engine = new MemoryEngine(dbPath ? { dbPath } : {}, { defaultHarness: 'mcp' })
-      const mcpServer = new McpServer({ name: 'magic-memory-mcp', version: DAEMON_VERSION })
-      registerMemoryMcpTools(mcpServer, engine, {
-        defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
-        sourceHarness: 'mcp',
-        includeBootstrap: true,
-        formatMode: 'json',
-      })
-      await mcpServer.connect(new StdioServerTransport())
-
-      const cleanup = async () => {
-        try { await mcpServer.close() } catch { /* ignore */ }
-        engine.dispose()
-      }
-      process.once('SIGINT', () => void cleanup().finally(() => process.exit(0)))
-      process.once('SIGTERM', () => void cleanup().finally(() => process.exit(0)))
-      return 0
+      return emitError(
+        'INVALID_ARGUMENT',
+        `Unknown daemon subcommand: ${String(sub ?? '(none)')}`,
+        'Valid subcommands: start, status, stop, install-launchd, uninstall-launchd.',
+        2,
+      )
     }
 
     if (cmd === 'queue') {
-      return withEngine(dbPath, async engine => {
+      return await withEngine(effectiveDbPath, async engine => {
         if (sub === 'status') {
-          writeJson({
+          emitSuccess({
             stats: engine.turnQueue.getQueueStats(),
             recent: engine.turnQueue.getRecentTurns(flagNumber(flags, 'limit', 20), flagString(flags, 'project')),
           })
           return 0
         }
         if (sub === 'drain') {
+          if (flagBool(flags, 'dry-run')) {
+            emitSuccess({ dryRun: true, stats: engine.turnQueue.getQueueStats() })
+            return 0
+          }
           const result = await new QueueWorker(engine).drain({ force: flagBool(flags, 'force') })
-          writeJson(result)
+          emitAuditEvent({
+            source: 'cli',
+            action: 'queue.drain',
+            detail: { turnsProcessed: result.turnsProcessed, turnsFailed: result.turnsFailed },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess(result)
           return result.errors.length > 0 && result.turnsProcessed === 0 ? 1 : 0
         }
         if (sub === 'requeue') {
-          writeJson({ requeued: engine.turnQueue.requeueFailedTurns(flagString(flags, 'project')) })
+          const requeued = engine.turnQueue.requeueFailedTurns(flagString(flags, 'project'))
+          emitAuditEvent({
+            source: 'cli',
+            action: 'queue.requeue',
+            detail: { requeued, project: flagString(flags, 'project') ?? null },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess({ requeued })
           return 0
         }
-        writeErr(`Unknown queue subcommand: ${String(sub)}\n`)
-        return 1
+        return emitError('INVALID_ARGUMENT', `Unknown queue subcommand: ${String(sub ?? '(none)')}`, 'Valid subcommands: status, drain, requeue.', 2)
       })
     }
 
     if (cmd === 'snapshot') {
-      return withEngine(dbPath, engine => {
+      return await withEngine(effectiveDbPath, engine => {
         if (sub === 'create') {
-          writeJson({ snapshot: engine.snapshots.createSnapshot(arg2 ?? 'manual') })
+          const tag = arg2 ?? 'manual'
+          const snapshot = engine.snapshots.createSnapshot(tag)
+          emitAuditEvent({
+            source: 'cli',
+            action: 'snapshot.create',
+            objectId: snapshot.filename,
+            detail: { tag },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess({ snapshot })
           return 0
         }
         if (sub === 'list') {
-          writeJson({ snapshots: engine.snapshots.listSnapshots() })
+          emitSuccess({ snapshots: engine.snapshots.listSnapshots() })
           return 0
         }
         if (sub === 'restore') {
           if (!arg2) {
-            writeErr('Usage: magic-memory snapshot restore <filename> [--db <path>]\n')
-            return 1
+            return emitError(
+              'INVALID_ARGUMENT',
+              'Missing required snapshot filename.',
+              'Usage: magic-memory snapshot restore <filename> [--dry-run] [--json]',
+              2,
+            )
           }
-          writeJson(engine.snapshots.restoreSnapshot(arg2))
+          if (flagBool(flags, 'dry-run')) {
+            const match = engine.snapshots.listSnapshots().find(s => s.filename === arg2)
+            if (!match) {
+              return emitError('NOT_FOUND', `Snapshot "${arg2}" not found.`, 'Run `magic-memory snapshot list --json` to view available snapshots.', 1)
+            }
+            emitSuccess({ dryRun: true, targetSnapshot: match })
+            return 0
+          }
+          const restored = engine.snapshots.restoreSnapshot(arg2)
+          emitAuditEvent({
+            source: 'cli',
+            action: 'snapshot.restore',
+            objectId: arg2,
+            detail: { safetyBackup: restored.safetyBackup.filename },
+            env: cliEnv,
+            dbPath: engine.storage.path,
+          })
+          emitSuccess(restored)
           return 0
         }
-        writeErr(`Unknown snapshot subcommand: ${String(sub)}\n`)
-        return 1
+        return emitError('INVALID_ARGUMENT', `Unknown snapshot subcommand: ${String(sub ?? '(none)')}`, 'Valid subcommands: create, list, restore.', 2)
       })
     }
 
     if (cmd === 'project') {
-      return withEngine(dbPath, engine => {
+      return await withEngine(effectiveDbPath, engine => {
         if (sub === 'list') {
-          writeJson({ projects: engine.listProjects({ includeGlobal: true }) })
+          emitSuccess({ projects: engine.listProjects({ includeGlobal: true }) })
           return 0
         }
         if (sub === 'merge') {
           if (!arg2 || !arg3) {
-            writeErr('Usage: magic-memory project merge <from-id> <to-id> [--db <path>]\n')
-            return 1
+            return emitError(
+              'INVALID_ARGUMENT',
+              'Missing required source and target project IDs.',
+              'Usage: magic-memory project merge <from-id> <to-id> [--dry-run] [--json]',
+              2,
+            )
+          }
+          if (flagBool(flags, 'dry-run')) {
+            emitSuccess({
+              dryRun: true,
+              fromProjectId: arg2,
+              toProjectId: arg3,
+              fromExists: Boolean(engine.getProject(arg2)),
+              toExists: Boolean(engine.getProject(arg3)),
+            })
+            return 0
           }
           const result = engine.mergeProject(arg2, arg3)
-          writeJson(result)
+          if (result.merged) {
+            emitAuditEvent({
+              source: 'cli',
+              action: 'project.merge',
+              objectId: `${arg2}->${arg3}`,
+              detail: { memoriesMoved: result.memoriesMoved, episodesMoved: result.episodesMoved },
+              env: cliEnv,
+              dbPath: engine.storage.path,
+            })
+          }
+          emitSuccess(result)
           return result.merged ? 0 : 1
         }
-        writeErr(`Unknown project subcommand: ${String(sub)}\n`)
-        return 1
+        return emitError('INVALID_ARGUMENT', `Unknown project subcommand: ${String(sub ?? '(none)')}`, 'Valid subcommands: list, merge.', 2)
       })
     }
 
     if (cmd === 'dream') {
-      return withEngine(dbPath, async engine => {
+      return await withEngine(effectiveDbPath, async engine => {
         const rawProj = flagString(flags, 'project')
         if (sub === 'status') {
           const targets = !rawProj || rawProj === ALL_PROJECTS_SCOPE
@@ -777,46 +1333,67 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
             projectId: pid,
             tasks: engine.getDreamTaskStatuses(pid),
           }))
-          writeJson({ projects: tasksByProject })
+          emitSuccess({ projects: tasksByProject })
           return 0
         }
         if (sub === 'run') {
           const rawTask = flagString(flags, 'task') ?? arg2
           if (rawTask && !DREAM_TASK_NAMES.includes(rawTask as DreamTaskName)) {
-            writeErr(`Unknown dream task "${rawTask}". Valid tasks: ${DREAM_TASK_NAMES.join(', ')}\n`)
-            return 1
+            return emitError(
+              'INVALID_ARGUMENT',
+              `Unknown dream task "${rawTask}". Valid tasks: ${DREAM_TASK_NAMES.join(', ')}`,
+              'Example: magic-memory dream run --task housekeep --json',
+              2,
+            )
+          }
+          const taskName = (rawTask as DreamTaskName | undefined) ?? 'curate'
+          const targetProject = rawProj ?? ALL_PROJECTS_SCOPE
+          if (flagBool(flags, 'dry-run')) {
+            const targets = targetProject === ALL_PROJECTS_SCOPE
+              ? engine.listProjects({ includeGlobal: true }).map(p => p.projectId)
+              : [targetProject]
+            emitSuccess({
+              dryRun: true,
+              projectId: targetProject,
+              task: taskName,
+              plan: targets.map(pid => ({ projectId: pid, backlogCount: engine.computeTaskBacklog(pid, taskName) })),
+            })
+            return 0
           }
           const worker = new QueueWorker(engine)
           try {
-            const targetProject = rawProj ?? ALL_PROJECTS_SCOPE
             const runs = await worker.runDream(targetProject, rawTask as DreamTaskName | undefined)
-            writeJson({ projectId: targetProject, task: rawTask ?? 'curate', runs })
+            emitAuditEvent({
+              source: 'cli',
+              action: 'dream.run',
+              objectId: targetProject,
+              detail: { task: taskName, runCount: runs.length },
+              env: cliEnv,
+              dbPath: engine.storage.path,
+            })
+            emitSuccess({ projectId: targetProject, task: taskName, runs })
             return runs.some(r => r.status === 'failed') ? 1 : 0
           } finally {
             worker.stop()
           }
         }
-        writeErr(`Unknown dream subcommand: ${String(sub)}\n`)
-        return 1
+        return emitError('INVALID_ARGUMENT', `Unknown dream subcommand: ${String(sub ?? '(none)')}`, 'Valid subcommands: status, run.', 2)
       })
     }
 
-    if (cmd === 'doctor') {
-      return withEngine(dbPath, engine => {
-        const result = engine.runDoctor()
-        writeJson(result)
-        return result.ok ? 0 : 1
-      })
-    }
-
-    writeErr(`Unknown command: ${String(cmd)}\n`)
-    printHelp(writeErr)
-    return 1
+    return emitError(
+      'INVALID_ARGUMENT',
+      `Unknown command: ${String(cmd)}`,
+      'Run `magic-memory --help` to list valid commands.',
+      2,
+    )
   } catch (err: unknown) {
-    writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`)
-    return 1
+    const classified = classifyError(err)
+    return emitError(classified.code, classified.message, classified.hint, classified.exitCode, cliEnv, effectiveDbPath)
   }
 }
+
+export { createAppError }
 
 function isDirectExecution(): boolean {
   const argv1 = process.argv[1]

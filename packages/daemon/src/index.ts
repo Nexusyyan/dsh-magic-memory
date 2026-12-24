@@ -15,6 +15,7 @@ export {
 
 export {
   DEFAULT_MCP_SEARCH_MIN_SCORE,
+  MAGIC_MEMORY_MCP_INSTRUCTIONS,
   registerMemoryMcpTools,
   resolveMcpMinScore,
   type RegisterMcpToolsOptions,
@@ -88,3 +89,17 @@ export {
   type LaunchdInstallResult,
   type LaunchdRenderOptions,
 } from './cli/index.js'
+
+export {
+  collectRuntimeStatus,
+  runFullDoctor,
+  type FullDoctorOptions,
+  type RuntimeStatusSnapshot,
+} from './cli/diagnostics.js'
+
+export {
+  buildZipBuffer,
+  createDebugBundle,
+  type DebugBundleResult,
+  type ZipEntryInput,
+} from './cli/debug-bundle.js'

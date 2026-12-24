@@ -3,7 +3,9 @@
  */
 
 export * from './shared/types.js'
+export * from './errors.js'
 export * from './config.js'
+export * from './logging.js'
 export * from './storage/migrations.js'
 export * from './storage/database.js'
 export * from './storage/leases.js'

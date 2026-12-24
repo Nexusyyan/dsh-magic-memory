@@ -36,7 +36,7 @@ import {
   type RpcResponseEnvelope,
   type ToolExecutionResult,
 } from '@magic-memory/core'
-import { registerMemoryMcpTools } from '@magic-memory/daemon'
+import { MAGIC_MEMORY_MCP_INSTRUCTIONS, registerMemoryMcpTools } from '@magic-memory/daemon'
 import { isPluginInstallRoot } from './project-context.js'
 
 export const DEFAULT_MCP_SEARCH_MIN_SCORE = DEFAULT_SEARCH_MIN_SCORE
@@ -1025,7 +1025,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
 
   const server = new McpServer(
     { name: MAGIC_MEMORY_SERVER_NAME, version: MAGIC_MEMORY_SERVER_VERSION },
-    { capabilities: { tools: {}, resources: {} } },
+    { capabilities: { tools: {}, resources: {} }, instructions: MAGIC_MEMORY_MCP_INSTRUCTIONS },
   )
 
   const toolProjectOpts = {
@@ -1126,12 +1126,13 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
     },
   })
 
-  // Register unified model tools (`ctx_memory`, `ctx_search`, `ctx_status`, `ctx_extract`, `ctx_dream`)
+  // Register unified model tools (`ctx_memory`, `ctx_search`, `ctx_status`, `ctx_extract`, `ctx_dream`, `tail_logs`)
   registerMemoryMcpTools(proxiedServer, engine, {
     ...toolProjectOpts,
     sourceHarness: 'agy',
     includeBootstrap: false,
     formatMode: 'summary',
+    env,
   })
 
   // -- AGY MCP App Entrypoint Tool: open_magic_memory --------------------------
@@ -1141,6 +1142,12 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
       title: 'Magic Memory',
       description:
         'Open the interactive Magic Memory MCP App dashboard in the side pane or global sidebar to inspect and manage memories, episodes, Dreamer tasks, turn queue, WAL snapshots, and settings.',
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         project_id: z.string().optional(),
         cwd: z.string().optional(),
@@ -1200,6 +1207,12 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
     {
       title: 'Magic Memory UI RPC',
       description: 'Internal app-only JSON RPC endpoint used by the Magic Memory MCP App UI.',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       inputSchema: {
         op: z.string().min(1),
         payload: z.record(z.string(), z.unknown()).optional(),
@@ -1250,6 +1263,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
           fallbackProjectId: isIgnoredDir(defaultCwd) ? GLOBAL_PROJECT_ID : undefined,
           isIgnoredProjectDir: isIgnoredDir,
           allowAdminRpc,
+          env,
         }
         const envelope = await dispatchMagicMemoryAction(engine, args.op, guard.payload, controller.signal, resolvers)
         return {

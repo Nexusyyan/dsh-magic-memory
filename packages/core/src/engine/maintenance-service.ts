@@ -11,6 +11,7 @@ import {
   DREAM_TASK_NAMES,
   GLOBAL_PROJECT_ID,
   MEMORY_CATEGORIES,
+  type DoctorCheckItem,
   type DoctorCheckResult,
   type DreamRunRecord,
   type DreamTaskName,
@@ -159,8 +160,20 @@ export class MaintenanceService {
   runDoctor(options: RunDoctorOptions = {}): DoctorCheckResult {
     const repair = options.repair === true && !this.storage.readOnly
     const warnings: string[] = []
+    const checks: DoctorCheckItem[] = []
     let active = 0
     let cleaned = 0
+    let staleCount = 0
+
+    const schemaVersion = this.storage.getCurrentSchemaVersion()
+    const journalMode = this.storage.getJournalMode()
+    const dbSizeBytes = this.storage.getFileSizeBytes()
+    checks.push({
+      id: 'storage.sqlite',
+      ok: !this.storage.isClosed() && schemaVersion > 0,
+      detail: `SQLite schema v${schemaVersion}, journal=${journalMode}, size=${dbSizeBytes} bytes`,
+      hint: 'Ensure the database file is readable and not locked by an incompatible SQLite build.',
+    })
 
     if (repair) {
       const leaseRes = this.deps.leases.cleanupStaleLeases()
@@ -171,7 +184,6 @@ export class MaintenanceService {
       const leaseRows = this.storage.db
         .prepare('SELECT lease_key, owner_pid, expires_at FROM leases')
         .all() as { lease_key: string; owner_pid: number; expires_at: number }[]
-      let staleCount = 0
       for (const row of leaseRows) {
         if (row.expires_at <= now || isPidDefinitelyDead(row.owner_pid)) {
           staleCount += 1
@@ -183,6 +195,14 @@ export class MaintenanceService {
         warnings.push(`Found ${staleCount} stale lease(s) (read-only check; run doctor with repair=true to clean up).`)
       }
     }
+    checks.push({
+      id: 'storage.leases',
+      ok: staleCount === 0,
+      detail: staleCount > 0
+        ? `${staleCount} stale lease(s) detected (${active} active)`
+        : `${active} active lease(s), 0 stale${cleaned > 0 ? ` (${cleaned} cleaned)` : ''}`,
+      hint: staleCount > 0 ? 'Run `magic-memory doctor --repair` to release expired leases.' : '',
+    })
 
     const activeMemCount = this.countQuery("SELECT COUNT(*) AS cnt FROM memories WHERE status = 'active'")
     const ftsCount = this.countQuery('SELECT COUNT(*) AS cnt FROM memory_fts')
@@ -199,18 +219,41 @@ export class MaintenanceService {
         )
       }
     }
+    checks.push({
+      id: 'storage.fts5',
+      ok: ftsConsistent,
+      detail: ftsConsistent
+        ? `memory_fts synced (${activeMemCount} active memories indexed)`
+        : `memory_fts mismatch (indexed ${ftsCount}, expected ${activeMemCount})`,
+      hint: ftsConsistent ? '' : 'Run `magic-memory doctor --repair` to rebuild the FTS5 index.',
+    })
 
     const cfg = this.deps.settings.getConfig()
-    if (cfg.embedding.provider !== 'off' && !this.deps.embeddings.isConfigured(cfg.embedding)) {
+    const embeddingOk = cfg.embedding.provider === 'off' || this.deps.embeddings.isConfigured(cfg.embedding)
+    if (!embeddingOk) {
       warnings.push(`Embedding provider is set to ${cfg.embedding.provider} but endpoint or model is empty.`)
     }
+    checks.push({
+      id: 'config.embedding',
+      ok: embeddingOk,
+      detail: cfg.embedding.provider === 'off'
+        ? 'Offline FTS5 + N-gram mode (remote embedding disabled)'
+        : embeddingOk
+          ? `Provider "${cfg.embedding.provider}" configured (model=${cfg.embedding.model})`
+          : `Provider "${cfg.embedding.provider}" missing endpoint or model`,
+      hint: embeddingOk ? '' : 'Configure embedding endpoint and model in settings or switch provider to "off".',
+    })
 
+    const healthy = warnings.length === 0
     return {
-      ok: warnings.length === 0,
-      schemaVersion: this.storage.getCurrentSchemaVersion(),
-      journalMode: this.storage.getJournalMode(),
+      ok: healthy,
+      healthy,
+      version: '0.2.0',
+      checks,
+      schemaVersion,
+      journalMode,
       dbPath: this.storage.path,
-      dbSizeBytes: this.storage.getFileSizeBytes(),
+      dbSizeBytes,
       activeLeases: active,
       staleLeasesCleaned: cleaned,
       ftsConsistent,

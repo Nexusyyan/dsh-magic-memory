@@ -9,6 +9,8 @@ import { join } from 'node:path'
 import { hasNoisyEphemeralPattern } from '../background/extractor.js'
 import { DEDUP_THRESHOLDS } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
+import { classifyError, defaultHintForCode, type AppErrorCode } from '../errors.js'
+import { emitAuditEvent, type AuditSource } from '../logging.js'
 import { renderBaselinePayload, STATIC_MEMORY_SYSTEM_PROMPT } from '../prompt/builder.js'
 import { appendDecisionEventLog, type ConflictTargetMatch } from '../search/decision.js'
 import { computeNearDuplicateSimilarity, containsSecretPattern } from '../search/tokenizer.js'
@@ -47,6 +49,8 @@ export interface ResolvedToolProjectContext { readonly projectId: string; readon
 export interface ToolExecutionOptions extends Omit<ResolveToolProjectOptions, 'createIfMissing'> {
   readonly sourceHarness?: HarnessId
   readonly isSubagent?: boolean
+  readonly env?: NodeJS.ProcessEnv
+  readonly auditSource?: AuditSource
 }
 export interface ToolExecutionResult {
   readonly ok: boolean
@@ -76,6 +80,9 @@ export interface CtxMemoryInput extends ToolProjectParams {
   readonly reason?: string
   readonly backingFiles?: readonly string[]
   readonly force?: boolean
+  readonly dry_run?: boolean
+  readonly dryRun?: boolean
+  readonly confirm?: boolean
   readonly cross_project?: boolean
   readonly crossProject?: boolean
   readonly limit?: number
@@ -96,10 +103,18 @@ export interface CtxSearchInput extends ToolProjectParams {
 }
 
 export interface CtxStatusInput extends ToolProjectParams { readonly runDoctor?: boolean }
-export interface CtxExtractInput extends ToolProjectParams { readonly force?: boolean; readonly extractSession?: boolean }
+export interface CtxExtractInput extends ToolProjectParams {
+  readonly force?: boolean
+  readonly extractSession?: boolean
+  readonly dry_run?: boolean
+  readonly dryRun?: boolean
+}
 export interface CtxDreamInput extends ToolProjectParams {
   readonly task?: DreamTaskName
   readonly all_projects?: boolean
+  readonly dry_run?: boolean
+  readonly dryRun?: boolean
+  readonly confirm?: boolean
 }
 
 export function resolveMcpMinScore(raw: number | undefined): number | undefined {
@@ -108,10 +123,34 @@ export function resolveMcpMinScore(raw: number | undefined): number | undefined 
   return clamped === 0 ? undefined : clamped
 }
 
+const BULK_ARCHIVE_CONFIRM_THRESHOLD = 5
+
 const ok = (text: string, data: Record<string, unknown>): ToolExecutionResult => ({ ok: true, text, data: { ok: true, ...data } })
-const fail = (message: string, extra: Record<string, unknown> = {}): ToolExecutionResult => ({
-  ok: false, isError: true, text: message, data: { ok: false, error: message, ...extra },
-})
+const fail = (
+  message: string,
+  extra: Record<string, unknown> = {},
+  code?: AppErrorCode,
+  hint?: string,
+): ToolExecutionResult => {
+  const classified = code
+    ? { code, message, hint: hint ?? defaultHintForCode(code) }
+    : classifyError(new Error(message))
+  const resolvedHint = hint ?? classified.hint
+  return {
+    ok: false,
+    isError: true,
+    text: message,
+    data: {
+      ok: false,
+      error: {
+        code: classified.code,
+        message,
+        hint: resolvedHint,
+      },
+      ...extra,
+    },
+  }
+}
 const globalCtx = (sessionId?: string): ResolvedToolProjectContext => ({
   projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId,
 })
@@ -120,7 +159,8 @@ async function runSafe(fn: () => Promise<ToolExecutionResult> | ToolExecutionRes
   try {
     return await fn()
   } catch (err: unknown) {
-    return fail(err instanceof Error ? err.message : String(err))
+    const classified = classifyError(err)
+    return fail(classified.message, {}, classified.code, classified.hint)
   }
 }
 
@@ -305,6 +345,8 @@ export function executeCtxMemory(
         || explicit
         || Boolean(opts.defaultCwd?.trim() && !opts.isIgnoredDir?.(opts.defaultCwd.trim())),
     }
+    const dryRun = input.dry_run === true || input.dryRun === true
+    const auditSource: AuditSource = opts.auditSource ?? (opts.sourceHarness === 'cli' ? 'cli' : 'mcp')
     const agentActor: MutationActor = {
       actorKind: 'agent',
       actorHarness: opts.sourceHarness ?? engine.defaultHarness,
@@ -328,8 +370,27 @@ export function executeCtxMemory(
         }
         const scope = isGlobal ? 'global' : 'project'
         const category = (isGlobal ? 'USER_PROFILE' : (input.category ?? 'PROJECT_RULES')) as MemoryCategory
-        if (!VALID_CATEGORIES.has(category)) return fail(`Invalid memory category: ${String(category)}`)
+        if (!VALID_CATEGORIES.has(category)) return fail(`Invalid memory category: ${String(category)}`, {}, 'INVALID_ARGUMENT')
         const targetProjectId = isGlobal ? GLOBAL_PROJECT_ID : projectId
+
+        if (dryRun) {
+          return ok(
+            `[dry-run] Would write memory [${category}] in ${targetProjectId} (scope=${scope}, importance=${input.importance ?? 60}).`,
+            {
+              dryRun: true,
+              projectId: targetProjectId,
+              action: 'write',
+              preview: {
+                projectId: targetProjectId,
+                category,
+                scope,
+                content: trimmedContent,
+                importance: input.importance ?? 60,
+                pinned: input.pinned === true,
+              },
+            },
+          )
+        }
 
         let conflictMatches: readonly ConflictTargetMatch[] = []
         if (input.force !== true) {
@@ -554,6 +615,14 @@ export function executeCtxMemory(
           sourceKind: 'agent', sourceSessionId: sessionId ?? null, sourceHarness: opts.sourceHarness,
           actor: agentActor,
         })
+        emitAuditEvent({
+          source: auditSource,
+          action: `memory.${res.action}`,
+          objectId: res.memory.id,
+          detail: { projectId: targetProjectId, category, scope },
+          env: opts.env,
+          dbPath: engine.storage.path,
+        })
 
         const markedConflicts = conflictMatches.filter(m => m.memoryId !== res.memory.id)
         for (const conflict of markedConflicts) {
@@ -583,30 +652,102 @@ export function executeCtxMemory(
         })
       }
       case 'update': {
-        if (input.id === undefined) return fail('`id` is required for action "update"')
+        if (input.id === undefined) return fail('`id` is required for action "update"', {}, 'INVALID_ARGUMENT')
         const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
+        const existing = engine.getMemory(input.id)
+        if (!existing) return fail(`Memory #${input.id} not found`, { projectId: pid }, 'NOT_FOUND')
+        if (dryRun) {
+          return ok(
+            `[dry-run] Would update memory #${input.id} in ${pid}.`,
+            {
+              dryRun: true,
+              projectId: pid,
+              action: 'update',
+              preview: {
+                id: input.id,
+                category: input.category ?? existing.category,
+                content: input.content ?? existing.content,
+                importance: input.importance ?? existing.importance,
+                pinned: input.pinned ?? existing.pinned,
+              },
+            },
+          )
+        }
         const memory = engine.updateMemory({
           id: input.id, projectId: pid, content: input.content, category: input.category,
           importance: input.importance, pinned: input.pinned, allowGlobalMutation: input.scope === 'global',
           actor: agentActor,
         })
+        emitAuditEvent({
+          source: auditSource,
+          action: 'memory.update',
+          objectId: memory.id,
+          detail: { projectId: pid, category: memory.category },
+          env: opts.env,
+          dbPath: engine.storage.path,
+        })
         return ok(`Updated memory #${memory.id} [${memory.category}].`, { projectId: pid, memory })
       }
       case 'archive': {
         const ids = Array.from(new Set([...(input.id !== undefined ? [input.id] : []), ...(input.ids ?? [])]))
-        if (ids.length === 0) return fail('`id` or non-empty `ids` is required for action "archive"')
+        if (ids.length === 0) return fail('`id` or non-empty `ids` is required for action "archive"', {}, 'INVALID_ARGUMENT')
         const reason = input.reason ?? 'archived via ctx_memory'
         const archiveActor: MutationActor = { ...agentActor, reason }
         const targets = ids.map(id => ({ id, pid: resolveMutationProjectId(engine, id, projectId, mutationOpts) }))
+        if (dryRun) {
+          return ok(
+            `[dry-run] Would archive ${targets.length} memory item(s): ${targets.map(t => `#${t.id}`).join(', ')}.`,
+            {
+              dryRun: true,
+              projectId,
+              action: 'archive',
+              count: targets.length,
+              targets,
+              requiresConfirm: targets.length >= BULK_ARCHIVE_CONFIRM_THRESHOLD,
+            },
+          )
+        }
+        if ((targets.length >= BULK_ARCHIVE_CONFIRM_THRESHOLD && input.confirm !== true) || input.confirm === false) {
+          return fail(
+            `Bulk/destructive archive of ${targets.length} memory item(s) requires explicit confirmation (confirm: true).`,
+            { count: targets.length, ids },
+            'CONFIRMATION_REQUIRED',
+            'Preview with dry_run: true, then re-run ctx_memory(action="archive", ..., confirm: true) to proceed.',
+          )
+        }
         const archived = targets.map(t => engine.archiveMemory(t.id, t.pid, reason, input.scope === 'global', archiveActor))
+        emitAuditEvent({
+          source: auditSource,
+          action: 'memory.archive',
+          objectId: archived.map(m => m.id).join(','),
+          detail: { count: archived.length, projectId, reason },
+          env: opts.env,
+          dbPath: engine.storage.path,
+        })
         return archived.length === 1
           ? ok(`Archived memory #${archived[0]!.id}.`, { projectId: archived[0]!.projectId, memory: archived[0], archived, count: 1 })
           : ok(`Archived ${archived.length} memories: ${archived.map(m => `#${m.id}`).join(', ')}.`, { projectId, archived, count: archived.length })
       }
       case 'restore': {
-        if (input.id === undefined) return fail('`id` is required for action "restore"')
+        if (input.id === undefined) return fail('`id` is required for action "restore"', {}, 'INVALID_ARGUMENT')
         const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
+        if (dryRun) {
+          return ok(`[dry-run] Would restore memory #${input.id} in ${pid}.`, {
+            dryRun: true,
+            projectId: pid,
+            action: 'restore',
+            id: input.id,
+          })
+        }
         const memory = engine.restoreMemory(input.id, pid, input.scope === 'global', agentActor)
+        emitAuditEvent({
+          source: auditSource,
+          action: 'memory.restore',
+          objectId: memory.id,
+          detail: { projectId: pid },
+          env: opts.env,
+          dbPath: engine.storage.path,
+        })
         return ok(`Restored memory #${memory.id}.`, { projectId: pid, memory })
       }
       case 'merge': {
@@ -614,19 +755,47 @@ export function executeCtxMemory(
         const sourceIds = input.source_ids ?? input.sourceIds
         const mergedContent = input.content ?? input.mergedContent
         if (targetId === undefined || !sourceIds?.length || !mergedContent?.trim()) {
-          return fail('`id`, `source_ids`, and `content` are required for action "merge"')
+          return fail('`id`, `source_ids`, and `content` are required for action "merge"', {}, 'INVALID_ARGUMENT')
         }
         const pid = resolveMutationProjectId(engine, targetId, projectId, mutationOpts)
+        if (dryRun) {
+          return ok(
+            `[dry-run] Would merge [${sourceIds.map(id => `#${id}`).join(', ')}] into #${targetId}.`,
+            {
+              dryRun: true,
+              projectId: pid,
+              action: 'merge',
+              targetId,
+              sourceIds,
+              mergedContent: mergedContent.trim(),
+            },
+          )
+        }
+        if (input.confirm === false) {
+          return fail(
+            'Merge operation refused because confirm was explicitly false; pass confirm: true to apply.',
+            { targetId, sourceIds },
+            'CONFIRMATION_REQUIRED',
+          )
+        }
         const memory = engine.mergeMemories({
           projectId: pid, targetId, sourceIds, mergedContent, importance: input.importance,
           allowGlobalMutation: input.scope === 'global', actor: agentActor,
         })
+        emitAuditEvent({
+          source: auditSource,
+          action: 'memory.merge',
+          objectId: memory.id,
+          detail: { projectId: pid, sourceIds },
+          env: opts.env,
+          dbPath: engine.storage.path,
+        })
         return ok(`Merged [${sourceIds.map(id => `#${id}`).join(', ')}] into #${memory.id}.`, { projectId: pid, memory })
       }
       case 'history': {
-        if (input.id === undefined) return fail('`id` is required for action "history"')
+        if (input.id === undefined) return fail('`id` is required for action "history"', {}, 'INVALID_ARGUMENT')
         const history = engine.getMemoryHistory(input.id, input.limit ?? 50)
-        if (!history) return fail(`Memory #${input.id} not found`, { history: null, projectId })
+        if (!history) return fail(`Memory #${input.id} not found`, { history: null, projectId }, 'NOT_FOUND')
         const lines = [
           `History for #${history.memory.id} [${history.memory.category}] (${history.memory.status}, ${history.revisions.length} revision(s)):`,
           ...history.revisions.map(
@@ -645,14 +814,31 @@ export function executeCtxMemory(
         return ok(lines.join('\n'), { projectId, ...history })
       }
       case 'revert': {
-        if (input.id === undefined) return fail('`id` is required for action "revert"')
+        if (input.id === undefined) return fail('`id` is required for action "revert"', {}, 'INVALID_ARGUMENT')
         const revisionId = input.revision_id ?? input.revisionId
-        if (revisionId === undefined) return fail('`revision_id` is required for action "revert"')
+        if (revisionId === undefined) return fail('`revision_id` is required for action "revert"', {}, 'INVALID_ARGUMENT')
         const target = input.revert_target ?? input.revertTarget ?? 'after'
         if (target !== 'before' && target !== 'after') {
-          return fail(`Invalid revert_target "${String(target)}". Expected "before" or "after".`)
+          return fail(`Invalid revert_target "${String(target)}". Expected "before" or "after".`, {}, 'INVALID_ARGUMENT')
         }
         const pid = resolveMutationProjectId(engine, input.id, projectId, mutationOpts)
+        if (dryRun) {
+          return ok(`[dry-run] Would revert memory #${input.id} to revision #${revisionId} (${target}).`, {
+            dryRun: true,
+            projectId: pid,
+            action: 'revert',
+            id: input.id,
+            revisionId,
+            target,
+          })
+        }
+        if (input.confirm === false) {
+          return fail(
+            'Revert operation refused because confirm was explicitly false; pass confirm: true to apply.',
+            { id: input.id, revisionId },
+            'CONFIRMATION_REQUIRED',
+          )
+        }
         const memory = engine.revertMemory({
           id: input.id,
           revisionId,
@@ -660,6 +846,14 @@ export function executeCtxMemory(
           projectId: pid,
           allowGlobalMutation: input.scope === 'global',
           actor: agentActor,
+        })
+        emitAuditEvent({
+          source: auditSource,
+          action: 'memory.revert',
+          objectId: memory.id,
+          detail: { projectId: pid, revisionId, target },
+          env: opts.env,
+          dbPath: engine.storage.path,
         })
         return ok(`Reverted memory #${memory.id} to revision #${revisionId} (${target}).`, { projectId: pid, memory })
       }
@@ -776,13 +970,29 @@ export function executeCtxExtract(
   signal?: AbortSignal,
 ): Promise<ToolExecutionResult> {
   return runSafe(async () => {
-    if (!engine.getConfig().enabled) return fail('Magic Memory is currently disabled.')
+    if (!engine.getConfig().enabled) return fail('Magic Memory is currently disabled.', {}, 'DISABLED')
     const { projectId, sessionId } = await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: false })
+    const dryRun = input.dry_run === true || input.dryRun === true
+    if (dryRun) {
+      const queueStats = engine.turnQueue.getQueueStats()
+      return ok(
+        `[dry-run] Would drain turn queue (pending=${queueStats.pending}, claimed=${queueStats.claimed}, failed=${queueStats.failed}) for ${projectId}.`,
+        { dryRun: true, projectId, ...(sessionId ? { sessionId } : {}), queueStats },
+      )
+    }
     const queue = await engine.triggerProcessQueue(input.force ?? true, signal)
     const explicitSessionId = input.session_id?.trim() || undefined
     const session = explicitSessionId && input.extractSession !== false
       ? await engine.triggerExtract(explicitSessionId, signal)
       : undefined
+    emitAuditEvent({
+      source: opts.auditSource ?? (opts.sourceHarness === 'cli' ? 'cli' : 'mcp'),
+      action: 'extract.run',
+      objectId: explicitSessionId ?? projectId,
+      detail: { projectId, turnsProcessed: queue.turnsProcessed, factsPromoted: queue.factsPromoted },
+      env: opts.env,
+      dbPath: engine.storage.path,
+    })
     const text = queue.skippedReason
       ? `Turn queue skipped (${queue.skippedReason}).`
       : `Processed ${queue.turnsProcessed} turn(s) in ${queue.batchesProcessed} batch(es): promoted=${queue.factsPromoted}, deduplicated=${queue.factsDeduplicated}, failed=${queue.turnsFailed}.`
@@ -797,12 +1007,50 @@ export function executeCtxDream(
   signal?: AbortSignal,
 ): Promise<ToolExecutionResult> {
   return runSafe(async () => {
-    if (!engine.getConfig().enabled) return fail('Magic Memory is currently disabled.')
+    if (!engine.getConfig().enabled) return fail('Magic Memory is currently disabled.', {}, 'DISABLED')
     const allProjects = input.all_projects === true || input.project_id?.trim() === ALL_PROJECTS_SCOPE
     const projectId = allProjects
       ? ALL_PROJECTS_SCOPE
       : (await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: false })).projectId
+    const dryRun = input.dry_run === true || input.dryRun === true
+    const taskName = input.task ?? 'curate'
+    if (dryRun) {
+      const targetProjects = allProjects
+        ? engine.listProjects({ includeGlobal: true }).map(p => p.projectId)
+        : [projectId]
+      const plan = targetProjects.map(pid => ({
+        projectId: pid,
+        task: taskName,
+        backlogCount: engine.computeTaskBacklog(pid, taskName),
+      }))
+      return ok(
+        `[dry-run] Would run Dreamer task "${taskName}" across ${targetProjects.length} project(s).`,
+        {
+          dryRun: true,
+          projectId,
+          task: taskName,
+          requiresConfirm: allProjects,
+          plan,
+        },
+      )
+    }
+    if ((allProjects && input.confirm !== true) || input.confirm === false) {
+      return fail(
+        `Running Dreamer task "${taskName}" across all projects requires explicit confirmation (confirm: true).`,
+        { projectId, task: taskName },
+        'CONFIRMATION_REQUIRED',
+        'Preview backlog with dry_run: true, then re-run ctx_dream with confirm: true.',
+      )
+    }
     const runs = await engine.triggerDream(projectId, input.task, signal)
+    emitAuditEvent({
+      source: opts.auditSource ?? (opts.sourceHarness === 'cli' ? 'cli' : 'mcp'),
+      action: 'dream.run',
+      objectId: projectId,
+      detail: { task: taskName, runCount: runs.length },
+      env: opts.env,
+      dbPath: engine.storage.path,
+    })
     const text = runs.length === 0
       ? 'No Dreamer tasks ran (lease busy or no matching tasks).'
       : runs

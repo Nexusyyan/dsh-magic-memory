@@ -480,8 +480,18 @@ export interface ExtractRunResult {
   readonly includedTurnIds?: readonly number[]
 }
 
+export interface DoctorCheckItem {
+  readonly id: string
+  readonly ok: boolean
+  readonly detail: string
+  readonly hint: string
+}
+
 export interface DoctorCheckResult {
   readonly ok: boolean
+  readonly healthy: boolean
+  readonly version: string
+  readonly checks: readonly DoctorCheckItem[]
   readonly schemaVersion: number
   readonly journalMode: string
   readonly dbPath: string

@@ -14,8 +14,11 @@ import {
   executeCtxMemory,
   executeCtxSearch,
   executeCtxStatus,
+  readRecentStructuredLogs,
+  resolveEngineLogsDir,
   resolveMcpMinScore,
   type HarnessId,
+  type LogLevel,
   type MemoryEngine,
   type ToolExecutionOptions,
   type ToolExecutionResult,
@@ -26,6 +29,12 @@ import { z } from 'zod'
 export const DEFAULT_MCP_SEARCH_MIN_SCORE = DEFAULT_SEARCH_MIN_SCORE
 export { resolveMcpMinScore }
 
+export const MAGIC_MEMORY_MCP_INSTRUCTIONS = [
+  'Magic Memory provides cross-session project memories, global user profile, session episodes, and operational diagnostics.',
+  'When any tool fails or returns unexpected results, call ctx_status (with runDoctor: true) and tail_logs first to diagnose before retrying.',
+  'Mutating tools accept dry_run: true for side-effect-free preview; destructive bulk archive (>=5 items) and cross-project Dreamer runs require confirm: true.',
+].join(' ')
+
 export interface RegisterMcpToolsOptions {
   readonly defaultCwd?: string
   readonly sourceHarness?: HarnessId
@@ -34,6 +43,7 @@ export interface RegisterMcpToolsOptions {
   readonly fallbackHarnessSession?: HarnessId
   readonly preferLatestProject?: boolean
   readonly formatMode?: 'json' | 'summary'
+  readonly env?: NodeJS.ProcessEnv
 }
 
 const MEMORY_CATEGORY_ENUM = z.enum(MEMORY_CATEGORIES)
@@ -65,6 +75,8 @@ export function registerMemoryMcpTools(
     isIgnoredDir: options.isIgnoredDir,
     fallbackHarnessSession: options.fallbackHarnessSession,
     preferLatestProject: options.preferLatestProject,
+    env: options.env,
+    auditSource: 'mcp',
   }
 
   // -- 1. ctx_memory -----------------------------------------------------------
@@ -78,9 +90,16 @@ export function registerMemoryMcpTools(
         'Categories: PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING, USER_PROFILE.',
         'Proactively call update, archive, or merge whenever code changes invalidate an existing [#id] memory or you spot stale, duplicate, cross-project, or ephemeral entries.',
         'Use history and revert to inspect revision lineage and roll back unintended edits.',
+        'Pass dry_run: true to preview any mutation without modifying SQLite. Bulk archive (>=5 ids) requires confirm: true.',
         'Store only durable, high-signal facts (never secrets or temporary debug output).',
         'Writes pass through duplicate/noise/secret/conflict gates automatically (pass force=true to override soft quality/duplicate checks).',
       ].join(' '),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       inputSchema: {
         action: z.enum(['write', 'update', 'archive', 'restore', 'merge', 'get', 'list', 'history', 'revert']),
         id: z.number().int().positive().optional(),
@@ -101,6 +120,8 @@ export function registerMemoryMcpTools(
         reason: z.string().optional(),
         backingFiles: z.array(z.string()).optional(),
         force: z.boolean().optional().describe('Bypass soft write-gate noise/duplicate checks on action="write" (never bypasses hard secret redaction).'),
+        dry_run: z.boolean().optional().describe('Preview mutation without writing to SQLite.'),
+        confirm: z.boolean().optional().describe('Explicit confirmation required for destructive bulk archive (>=5 ids).'),
         cross_project: z.boolean().optional().describe('Explicitly authorize mutating (update/archive/restore/merge/revert) a memory owned by a different project than the active workspace context.'),
         limit: z.number().int().min(1).max(500).optional(),
         cwd: z.string().optional(),
@@ -123,6 +144,12 @@ export function registerMemoryMcpTools(
         'Pass all_projects: true (or project_id: "*") to search across all registered projects and global profile.',
         'Explicitly pass sources: ["session"] (or include "session") to search raw prior session highlights / verbatim quotes.',
       ].join(' '),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         query: z.string(),
         sources: z.array(SEARCH_SOURCE_ENUM).optional().describe(
@@ -158,6 +185,12 @@ export function registerMemoryMcpTools(
         title: 'Bootstrap Session Memory Baseline',
         description:
           'Retrieve deterministic KV-cache-stable baseline project memories and global user profile for session start or re-anchoring.',
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
         inputSchema: {
           cwd: z.string().optional(),
           project_id: z.string().optional(),
@@ -174,6 +207,12 @@ export function registerMemoryMcpTools(
     {
       title: 'Magic Memory Status & Diagnostics',
       description: 'Inspect memory counts, turn queue status, Dreamer schedule, and SQLite health diagnostics.',
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         cwd: z.string().optional(),
         project_id: z.string().optional(),
@@ -190,12 +229,19 @@ export function registerMemoryMcpTools(
     {
       title: 'Run Memory Extraction / Drain Turn Queue',
       description:
-        'Drain pending Calm-Memory turns (with optional force override) and/or extract durable memories from a specific session.',
+        'Drain pending Calm-Memory turns (with optional force override or dry_run preview) and/or extract durable memories from a specific session.',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
       inputSchema: {
         cwd: z.string().optional(),
         project_id: z.string().optional(),
         session_id: z.string().optional(),
         force: z.boolean().optional(),
+        dry_run: z.boolean().optional().describe('Preview pending queue counts without draining or invoking the LLM.'),
       },
     },
     async (args, extra) => formatToolResponse(await executeCtxExtract(engine, args, execOpts, extra.signal), formatMode),
@@ -206,14 +252,66 @@ export function registerMemoryMcpTools(
     'ctx_dream',
     {
       title: 'Run Dreamer Self-Maintenance',
-      description: 'Run Dreamer maintenance tasks (`housekeep`, `curate`, `audit`) for a project or across all projects + global profile (`all_projects: true` or `project_id: "*"`).',
+      description: 'Run Dreamer maintenance tasks (`housekeep`, `curate`, `audit`) for a project or across all projects + global profile (`all_projects: true` or `project_id: "*"`; requires confirm: true unless dry_run: true).',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
       inputSchema: {
         cwd: z.string().optional(),
         project_id: z.string().optional(),
-        all_projects: z.boolean().optional().describe('Run the task across all registered projects and the global user profile.'),
+        all_projects: z.boolean().optional().describe('Run the task across all registered projects and the global user profile (requires confirm: true unless dry_run: true).'),
         task: DREAM_TASK_ENUM.optional(),
+        dry_run: z.boolean().optional().describe('Preview target projects and task backlog without mutating memories.'),
+        confirm: z.boolean().optional().describe('Explicit confirmation required when running Dreamer across all projects.'),
       },
     },
     async (args, extra) => formatToolResponse(await executeCtxDream(engine, args, execOpts, extra.signal), formatMode),
+  )
+
+  // -- 7. tail_logs ------------------------------------------------------------
+  mcpServer.registerTool(
+    'tail_logs',
+    {
+      title: 'Tail Magic Memory Structured Logs',
+      description: 'Read recent parsed structured JSONL log entries (including audit events and errors) from the active Magic Memory profile.',
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        lines: z.number().int().min(1).max(500).optional().describe('Maximum number of recent JSONL lines to return (default 50).'),
+        level: z.enum(['trace', 'debug', 'info', 'warn', 'error']).optional().describe('Minimum log severity filter.'),
+        target: z.string().optional().describe('Optional component/target filter (e.g. "audit", "daemon", "cli", "mcp").'),
+      },
+    },
+    async args => {
+      const logsDir = resolveEngineLogsDir(engine.storage.path, options.env) ?? undefined
+      const result = readRecentStructuredLogs({
+        lines: args.lines ?? 50,
+        level: args.level as LogLevel | undefined,
+        target: args.target,
+        env: options.env,
+        logsDir,
+      })
+      const summary = result.count === 0
+        ? `No structured log entries found in ${result.logDir}.`
+        : [
+            `Returned ${result.count} log entry(ies) from ${result.logDir}:`,
+            ...result.lines.map(l => `- [${l.ts}] ${l.level.toUpperCase()} (${l.target}): ${l.message}`),
+          ].join('\n')
+      return formatToolResponse(
+        {
+          ok: true,
+          text: summary,
+          data: { ok: true, ...result },
+        },
+        formatMode,
+      )
+    },
   )
 }

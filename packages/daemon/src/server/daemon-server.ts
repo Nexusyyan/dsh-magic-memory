@@ -31,12 +31,14 @@ import {
   providerModelKey,
   resolveAgyBinary,
   resolveChatCompletionsEndpoint,
+  resolveEngineLogsDir,
   resolveSharedHomeDir,
+  writeStructuredLog,
   type CtxDreamInput,
   type CtxExtractInput,
   type CtxMemoryInput,
-  type CtxSearchInput,
   type CtxStatusInput,
+  type CtxSearchInput,
   type HarnessId,
   type MemoryEngine,
   type QueueWorker,
@@ -47,7 +49,7 @@ import {
 } from '@magic-memory/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { registerMemoryMcpTools } from '../mcp/tools.js'
+import { MAGIC_MEMORY_MCP_INSTRUCTIONS, registerMemoryMcpTools } from '../mcp/tools.js'
 import {
   HOOK_SOCKET_CORE_VERSION,
   HookSocketServer,
@@ -418,8 +420,15 @@ function sendApiError(
   code: string,
   message: string,
   extraHeaders: Record<string, string> = {},
+  hint?: string,
 ): void {
-  sendJson(res, statusCode, { ok: false, error: { code, message } }, extraHeaders)
+  const resolvedHint = hint
+    ?? (statusCode === 401
+      ? 'Provide a valid Bearer token from daemon.token in the Authorization header.'
+      : statusCode === 403
+        ? 'Connect via a loopback Host/Origin (127.0.0.1 or localhost).'
+        : 'Run `magic-memory status --json` or `magic-memory doctor --json` to inspect daemon health.')
+  sendJson(res, statusCode, { ok: false, error: { code, message, hint: resolvedHint } }, extraHeaders)
 }
 
 function sendRpcError(res: ServerResponse, statusCode: number, code: number, message: string): void {
@@ -594,6 +603,13 @@ export class DaemonServer {
   }
 
   private logWarn(message: string): void {
+    const logsDir = resolveEngineLogsDir(this.engine.storage.path, this.env)
+    if (logsDir) {
+      writeStructuredLog(
+        { level: 'warn', component: 'daemon', target: 'daemon', message },
+        { env: this.env, logsDir, emitStderr: false },
+      )
+    }
     if (this.logger?.warn) {
       this.logger.warn(message)
     } else {
@@ -878,6 +894,7 @@ export class DaemonServer {
           defaultHarness: parseHarnessId(bodyObj['defaultHarness']) ?? 'cli',
           allowAdminRpc: bodyObj['allowAdminRpc'] === false ? false : true,
           isIgnoredProjectDir: dirPath => isPluginInstallRoot(dirPath, this.env),
+          env: this.env,
           ...(fallbackProjectId ? { fallbackProjectId } : {}),
         }
         const envelope = await dispatchMagicMemoryAction(
@@ -962,6 +979,8 @@ export class DaemonServer {
       isIgnoredDir: dirPath => isPluginInstallRoot(dirPath, this.env),
       fallbackHarnessSession,
       preferLatestProject: bodyObj['preferLatestProject'] === true,
+      env: this.env,
+      auditSource: 'mcp',
     }
 
     const reqAbort = new AbortController()
@@ -1131,12 +1150,16 @@ export class DaemonServer {
 
     await this.enforceMcpSessionCapacity()
 
-    const mcpServer = new McpServer({ name: 'magic-memory-daemon', version: DAEMON_VERSION })
+    const mcpServer = new McpServer(
+      { name: 'magic-memory-daemon', version: DAEMON_VERSION },
+      { instructions: MAGIC_MEMORY_MCP_INSTRUCTIONS },
+    )
     registerMemoryMcpTools(mcpServer, this.engine, {
       defaultCwd: this.defaultCwd,
       sourceHarness: 'mcp',
       includeBootstrap: true,
       formatMode: 'json',
+      env: this.env,
     })
 
     const transport = new StreamableHTTPServerTransport({

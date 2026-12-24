@@ -25,6 +25,7 @@ import {
   type SharedLlmConfig,
 } from '../shared/types.js'
 import { summarizeDecisionEventLog } from '../search/decision.js'
+import { emitAuditEvent } from '../logging.js'
 import type { MemoryEngine } from './memory-engine.js'
 import { SettingsSecurityError } from './settings-service.js'
 
@@ -53,7 +54,26 @@ export interface RpcDispatchResolvers {
   readonly allowAdminRpc?: boolean
   /** Optional per-endpoint denylist of specific RPC action names. */
   readonly disallowedRpcOps?: ReadonlySet<string>
+  /** Optional environment overrides for profile/log isolation. */
+  readonly env?: NodeJS.ProcessEnv
 }
+
+const AUDITED_RPC_MUTATION_OPS: ReadonlySet<string> = new Set<string>([
+  'memories.create',
+  'memories.update',
+  'memories.archive',
+  'memories.restore',
+  'memories.revert',
+  'memories.unmerge',
+  'memories.resolveConflict',
+  'extract.now',
+  'dreamer.run',
+  'snapshots.create',
+  'snapshots.restore',
+  'queue.process',
+  'queue.requeue',
+  'settings.update',
+])
 
 export function normalizeRpcOp(endpoint: string): string {
   return endpoint.startsWith('magic-memory/') ? endpoint.slice('magic-memory/'.length) : endpoint
@@ -158,8 +178,32 @@ export async function dispatchMagicMemoryAction(
   signal: AbortSignal,
   extraResolvers?: RpcDispatchResolvers,
 ): Promise<RpcResponseEnvelope> {
-  const body = asRecord(payload)
   const op = normalizeRpcOp(endpoint)
+  const result = await dispatchMagicMemoryActionInner(engine, endpoint, op, payload, signal, extraResolvers)
+  if (result.ok && AUDITED_RPC_MUTATION_OPS.has(op)) {
+    const body = asRecord(payload)
+    const objId = body['id'] ?? body['filename'] ?? body['projectId'] ?? body['sessionId'] ?? null
+    emitAuditEvent({
+      source: 'gui',
+      action: `rpc.${op}`,
+      objectId: typeof objId === 'string' || typeof objId === 'number' ? objId : null,
+      detail: { harness: extraResolvers?.defaultHarness ?? 'unknown' },
+      env: extraResolvers?.env,
+      dbPath: engine.storage.path,
+    })
+  }
+  return result
+}
+
+async function dispatchMagicMemoryActionInner(
+  engine: MemoryEngine,
+  endpoint: string,
+  op: string,
+  payload: unknown,
+  signal: AbortSignal,
+  extraResolvers?: RpcDispatchResolvers,
+): Promise<RpcResponseEnvelope> {
+  const body = asRecord(payload)
   const accessError = checkAdminRpcAccess(op, extraResolvers)
   if (accessError) return accessError
 

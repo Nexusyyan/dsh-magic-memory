@@ -23,6 +23,20 @@ type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string
 
 const toJsonValue = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value)) as JsonValue
 
+function formatDshToolPayload(data: Record<string, unknown>): JsonValue {
+  if (data['ok'] === false && typeof data['error'] === 'object' && data['error'] !== null) {
+    const errObj = data['error'] as { code?: unknown; message?: unknown; hint?: unknown }
+    return toJsonValue({
+      ...data,
+      error: typeof errObj.message === 'string' ? errObj.message : 'Tool error',
+      errorCode: typeof errObj.code === 'string' ? errObj.code : 'INTERNAL_ERROR',
+      hint: typeof errObj.hint === 'string' ? errObj.hint : '',
+      errorDetail: errObj,
+    })
+  }
+  return toJsonValue(data)
+}
+
 const JSON_OUTPUT = {
   schema: { type: 'json' as const },
   render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }],
@@ -96,7 +110,7 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
           { defaultCwd, sourceHarness: 'dsh', isSubagent },
           exec.signal,
         )
-        return toJsonValue(res.data)
+        return formatDshToolPayload(res.data)
       },
     }),
   )
@@ -143,7 +157,7 @@ export function registerMagicMemoryTools(ctx: Context, service: MagicMemoryServi
           { defaultCwd, sourceHarness: 'dsh', isSubagent },
           exec.signal,
         )
-        return toJsonValue(res.data)
+        return formatDshToolPayload(res.data)
       },
     }),
   )

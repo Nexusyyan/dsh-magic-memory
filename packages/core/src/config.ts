@@ -321,10 +321,17 @@ export function getDreamTaskIntervalMinutes(task: DreamTaskName): number {
   return INTERNAL_CONFIG.dreamerCurateIntervalMinutes
 }
 
-/** Resolve the neutral shared home directory (`MAGIC_MEMORY_HOME` -> `~/.magic-memory`). */
+/** Resolve the neutral shared home/profile directory (`MAGIC_MEMORY_PROFILE` -> `MAGIC_MEMORY_HOME` -> `~/.magic-memory`). */
 export function resolveSharedHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const fromProfile = env['MAGIC_MEMORY_PROFILE']?.trim()
+  if (fromProfile && fromProfile.length > 0) return resolve(fromProfile)
   const fromEnv = env['MAGIC_MEMORY_HOME']?.trim()
   return fromEnv && fromEnv.length > 0 ? resolve(fromEnv) : join(homedir(), '.magic-memory')
+}
+
+/** Resolve the structured logs directory (`<sharedHome>/logs`). */
+export function resolveSharedLogsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveSharedHomeDir(env), 'logs')
 }
 
 /** Resolve the shared config file path (`<sharedHome>/config.json`). */

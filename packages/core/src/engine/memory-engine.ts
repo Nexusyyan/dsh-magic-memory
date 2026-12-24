@@ -218,7 +218,7 @@ export class MemoryEngine {
   listRecentDreamRuns(...args: Parameters<MaintenanceService['listRecentDreamRuns']>) { return this.maintenance.listRecentDreamRuns(...args) }
   getOverview(...args: Parameters<MaintenanceService['getOverview']>) { return this.maintenance.getOverview(...args) }
   exportSnapshot(...args: Parameters<MaintenanceService['exportSnapshot']>) { return this.maintenance.exportSnapshot(...args) }
-  runDoctor() { return this.maintenance.runDoctor() }
+  runDoctor(...args: Parameters<MaintenanceService['runDoctor']>) { return this.maintenance.runDoctor(...args) }
   rebuildMemoryFts() { this.maintenance.rebuildMemoryFts() }
   pruneOldHighlights(...args: Parameters<MaintenanceService['pruneOldHighlights']>) { return this.maintenance.pruneOldHighlights(...args) }
 
