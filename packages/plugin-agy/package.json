@@ -1,6 +1,6 @@
 {
   "name": "@magic-memory/plugin-agy",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Native Antigravity (AGY) plugin for Magic Memory: KV-cache-stable hooks, MCP server, and native MCP App dashboard (aux_pane + global).",

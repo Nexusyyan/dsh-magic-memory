@@ -1,6 +1,6 @@
 {
   "name": "@magic-memory/daemon",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Unified Magic Memory daemon (Streamable HTTP & Stdio MCP, authenticated Web UI, Calm-Memory turn queue & Dreamer worker, and CLI).",

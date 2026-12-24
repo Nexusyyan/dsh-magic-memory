@@ -1,6 +1,6 @@
 {
   "name": "@magic-memory/core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Zero-host-dependency cross-agent memory engine (node:sqlite WAL + FTS5 + CJK hybrid search, Calm-Memory turn queue, WAL snapshots, Dreamer 6-task maintenance).",

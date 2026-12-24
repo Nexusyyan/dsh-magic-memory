@@ -181,7 +181,7 @@ export function inspectRunningDaemonReminders(options = {}) {
   const expectedVersion =
     options.expectedVersion?.trim()
     || readPackageVersion(join(resolveRepoRoot(), 'packages', 'daemon', 'package.json'))
-    || '0.2.0'
+    || '0.3.0'
 
   if (!existsSync(statePath)) {
     return { runningDaemon: null, restartRequired: false, restartReminders: [] }

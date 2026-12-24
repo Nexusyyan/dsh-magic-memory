@@ -1,6 +1,6 @@
 {
   "name": "magic-memory-workspace",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Cross-agent shared memory pnpm monorepo (AGY + DSH + MCP Daemon) with zero-native SQLite FTS5 + CJK hybrid search, Calm-Memory turn queue, WAL snapshots, Dreamer self-maintenance, official HTTP OpenAI-compatible LLM routing, and shared React UI.",

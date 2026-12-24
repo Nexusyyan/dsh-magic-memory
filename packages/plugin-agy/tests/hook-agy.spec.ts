@@ -140,7 +140,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     }
     expect(pluginJson.name).toBe('magic-memory')
     expect(pluginJson.displayName).toBe('Magic Memory')
-    expect(pluginJson.version).toBe('0.2.0')
+    expect(pluginJson.version).toBe('0.3.0')
     expect(pluginJson.logo).toBe('assets/logo.svg')
     expect(existsSync(resolve(pkgRoot, pluginJson.logo))).toBe(true)
     expect(pluginJson.suggestedPrompts).toHaveLength(3)

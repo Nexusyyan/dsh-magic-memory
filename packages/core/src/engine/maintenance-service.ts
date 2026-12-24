@@ -248,7 +248,7 @@ export class MaintenanceService {
     return {
       ok: healthy,
       healthy,
-      version: '0.2.0',
+      version: '0.3.0',
       checks,
       schemaVersion,
       journalMode,

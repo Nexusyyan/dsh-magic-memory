@@ -45,7 +45,7 @@ export { resolveMcpMinScore }
 export const MAGIC_MEMORY_APP_URI = 'ui://magic-memory/app.html'
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app'
 export const MAGIC_MEMORY_SERVER_NAME = 'magic-memory'
-export const MAGIC_MEMORY_SERVER_VERSION = '0.2.0'
+export const MAGIC_MEMORY_SERVER_VERSION = '0.3.0'
 const DEFAULT_BG_TICK_INTERVAL_MS = 60_000
 const DEFAULT_DAEMON_PROBE_TIMEOUT_MS = 300
 const DEFAULT_DAEMON_PROBE_CACHE_TTL_MS = 15_000

@@ -1,6 +1,6 @@
 ---
 name: Magic Memory UI Design System
-version: 0.2.0
+version: 0.3.0
 description: Multi-host Light/Dark design system for the embedded 4-tab Magic Memory dashboard across DeepSeek Harness (DSH), Antigravity (AGY) MCP App, and the Standalone Daemon Web Console.
 theme_policy: dual-light-dark
 colors:

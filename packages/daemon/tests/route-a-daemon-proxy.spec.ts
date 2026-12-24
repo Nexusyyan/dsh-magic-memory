@@ -866,7 +866,7 @@ describe('Route A Single-Writer Daemon Proxy, Worker Health, SSE, HookSocket Tim
     mkdirSync(join(dstDir, 'dist'), { recursive: true })
     mkdirSync(sharedHome, { recursive: true })
 
-    writeFileSync(join(srcDir, 'plugin.json'), JSON.stringify({ name: 'magic-memory', version: '0.2.0' }), 'utf8')
+    writeFileSync(join(srcDir, 'plugin.json'), JSON.stringify({ name: 'magic-memory', version: '0.3.0' }), 'utf8')
     writeFileSync(join(srcDir, 'dist', 'hook-agy.mjs'), '// v2 hook\n', 'utf8')
     writeFileSync(join(srcDir, 'dist', 'hook-agy-fast'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]))
 

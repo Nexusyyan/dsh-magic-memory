@@ -1,7 +1,7 @@
 {
   "name": "magic-memory",
   "displayName": "Magic Memory",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shared cross-session & cross-agent memory engine (DSH + AGY + Pi) with KV-cache-stable hooks, CJK+code FTS5 search, Dreamer verification, and native MCP App UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -574,7 +574,7 @@ export class AgyAcpLlmAdapter implements AuxiliaryLlmAdapter {
       {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: 'magic-memory', version: '0.2.0' },
+        clientInfo: { name: 'magic-memory', version: '0.3.0' },
       },
       timeoutMs,
       signal,

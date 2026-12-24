@@ -113,7 +113,7 @@ export function MagicMemoryMcpApp(): React.ReactElement {
       if (nextTab) setInitialTab(nextTab)
     }
 
-    const app = new App({ name: 'Magic Memory', version: '0.2.0' }, {})
+    const app = new App({ name: 'Magic Memory', version: '0.3.0' }, {})
 
     // Register ALL handlers BEFORE app.connect() so no initial notification is ever missed
     app.ontoolinput = params => applyToolPayload(params?.arguments)

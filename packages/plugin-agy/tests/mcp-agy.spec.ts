@@ -1231,8 +1231,8 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
           ok: true,
           status: 'ok',
           schemaVersion: daemonEngine.storage.schemaVersion,
-          version: '0.2.0',
-          coreVersion: '0.2.0',
+          version: '0.3.0',
+          coreVersion: '0.3.0',
           pid: process.ppid,
           dbPath,
           hookSocketPath: null,
@@ -1304,7 +1304,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const port = (mockDaemon.address() as AddressInfo).port
     writeFileSync(
       statePath,
-      JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.2.0', coreVersion: '0.2.0' }),
+      JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.3.0', coreVersion: '0.3.0' }),
       'utf8',
     )
 
@@ -1443,8 +1443,8 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
           ok: true,
           status: 'ok',
           schemaVersion: 6,
-          version: '0.2.0',
-          coreVersion: '0.2.0',
+          version: '0.3.0',
+          coreVersion: '0.3.0',
           pid: process.ppid,
           dbPath,
           hookSocketPath: null,
@@ -1464,7 +1464,7 @@ describe('AGY MCP Server & MCP App (src/mcp-agy.ts + dist/mcp-agy.mjs)', () => {
     const port = (healthServer.address() as AddressInfo).port
     writeFileSync(
       statePath,
-      JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.2.0' }),
+      JSON.stringify({ pid: process.ppid, host: '127.0.0.1', port, dbPath, version: '0.3.0' }),
       'utf8',
     )
 

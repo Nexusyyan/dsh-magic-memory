@@ -59,7 +59,7 @@ import {
 
 export const DEFAULT_DAEMON_HOST = '127.0.0.1'
 export const DEFAULT_DAEMON_PORT = 19456
-export const DAEMON_VERSION = '0.2.0'
+export const DAEMON_VERSION = '0.3.0'
 export const CORE_VERSION = HOOK_SOCKET_CORE_VERSION
 export const UI_SESSION_COOKIE_NAME = 'mm_ui_session'
 export const DEFAULT_MCP_SESSION_IDLE_TTL_MS = 30 * 60_000
