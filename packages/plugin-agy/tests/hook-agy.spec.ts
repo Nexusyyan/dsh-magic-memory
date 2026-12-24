@@ -107,6 +107,9 @@ function runHookSubprocessAsync(
       stderr += String(chunk)
     })
     child.on('error', rejectPromise)
+    child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') rejectPromise(err)
+    })
     child.on('close', code => {
       const elapsedMs = performance.now() - startedAt
       const trimmed = stdout.trim()
@@ -1720,6 +1723,9 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
         let stdout = ''
         child.stdout.on('data', d => { stdout += String(d) })
         child.on('error', rejectPromise)
+        child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') rejectPromise(err)
+        })
         child.on('close', code => {
           resolvePromise({
             status: code,
@@ -1939,6 +1945,9 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
         let stdout = ''
         child.stdout.on('data', d => { stdout += String(d) })
         child.on('error', rejectP)
+        child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') rejectP(err)
+        })
         child.on('close', status => resolveP({ status, stdout: stdout.trim() }))
         child.stdin.end(JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'conv-fnv1a' }))
       })
@@ -1963,6 +1972,9 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
         let stdout = ''
         child.stdout.on('data', d => { stdout += String(d) })
         child.on('error', rejectP)
+        child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') rejectP(err)
+        })
         child.on('close', status => resolveP({ status, stdout: stdout.trim() }))
         child.stdin.end(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-hang-timeout' }))
       })
@@ -1999,6 +2011,9 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
           let stdout = ''
           child.stdout.on('data', d => { stdout += String(d) })
           child.on('error', rejectP)
+          child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+            if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') rejectP(err)
+          })
           child.on('close', status => resolveP({ status, stdout: stdout.trim() }))
           child.stdin.end(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-sanitize' }))
         })
