@@ -5,6 +5,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import {
+  backupCorruptFile,
   normalizeCanonicalPath,
   type HarnessId,
   type RpcResponseEnvelope,
@@ -116,27 +117,44 @@ export function readDaemonStateFile(
 ): DaemonStateFile | null {
   const targetPath = statePath?.trim() || resolveDaemonStatePath(env)
   if (!existsSync(targetPath)) return null
+  let rawText: string
   try {
-    const parsed = JSON.parse(readFileSync(targetPath, 'utf8')) as unknown
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
-    const obj = parsed as Record<string, unknown>
-    const pid = typeof obj['pid'] === 'number' && Number.isInteger(obj['pid']) ? obj['pid'] : 0
-    const host = typeof obj['host'] === 'string' && obj['host'].trim() ? obj['host'].trim() : ''
-    const port = typeof obj['port'] === 'number' && Number.isInteger(obj['port']) && obj['port'] > 0 ? obj['port'] : 0
-    const dbPath = typeof obj['dbPath'] === 'string' ? obj['dbPath'].trim() : ''
-    if (pid <= 0 || !host || port <= 0) return null
-    return {
-      pid,
-      host,
-      port,
-      dbPath,
-      hookSocketPath: typeof obj['hookSocketPath'] === 'string' ? obj['hookSocketPath'] : null,
-      version: typeof obj['version'] === 'string' ? obj['version'] : undefined,
-      coreVersion: typeof obj['coreVersion'] === 'string' ? obj['coreVersion'] : undefined,
-      startedAt: typeof obj['startedAt'] === 'number' ? obj['startedAt'] : undefined,
-    }
-  } catch {
+    rawText = readFileSync(targetPath, 'utf8')
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[magic-memory] warning: failed to read daemon.json at "${targetPath}": ${msg}\n`)
     return null
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText) as unknown
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    backupCorruptFile(targetPath, `invalid JSON: ${msg}`, 'daemon.json')
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    backupCorruptFile(targetPath, 'expected a JSON object', 'daemon.json')
+    return null
+  }
+  const obj = parsed as Record<string, unknown>
+  const pid = typeof obj['pid'] === 'number' && Number.isInteger(obj['pid']) ? obj['pid'] : 0
+  const host = typeof obj['host'] === 'string' && obj['host'].trim() ? obj['host'].trim() : ''
+  const port = typeof obj['port'] === 'number' && Number.isInteger(obj['port']) && obj['port'] > 0 ? obj['port'] : 0
+  const dbPath = typeof obj['dbPath'] === 'string' ? obj['dbPath'].trim() : ''
+  if (pid <= 0 || !host || port <= 0) {
+    backupCorruptFile(targetPath, 'missing required pid/host/port fields', 'daemon.json')
+    return null
+  }
+  return {
+    pid,
+    host,
+    port,
+    dbPath,
+    hookSocketPath: typeof obj['hookSocketPath'] === 'string' ? obj['hookSocketPath'] : null,
+    version: typeof obj['version'] === 'string' ? obj['version'] : undefined,
+    coreVersion: typeof obj['coreVersion'] === 'string' ? obj['coreVersion'] : undefined,
+    startedAt: typeof obj['startedAt'] === 'number' ? obj['startedAt'] : undefined,
   }
 }
 

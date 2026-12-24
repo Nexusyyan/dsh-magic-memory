@@ -12,6 +12,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
   MemoryEngine,
+  backupCorruptFile,
   normalizeCanonicalPath,
   resolveSharedDbPath,
   resolveSharedHomeDir,
@@ -327,14 +328,26 @@ class DshDaemonProxyClient {
   private async probeUncached(): Promise<DshDaemonProbeResult> {
     if (!existsSync(this.statePath)) return makeOfflineProbe('no_daemon_state', false)
 
+    let rawStateText: string
+    try {
+      rawStateText = readFileSync(this.statePath, 'utf8')
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      process.stderr.write(`[magic-memory:plugin-dsh] warning: failed to read daemon.json at "${this.statePath}": ${msg}\n`)
+      return makeOfflineProbe('unreadable_daemon_state', true)
+    }
+
     let state: DaemonStateSnapshot
     try {
-      const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as unknown
+      const parsed = JSON.parse(rawStateText) as unknown
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        backupCorruptFile(this.statePath, 'expected a JSON object', 'daemon.json')
         return makeOfflineProbe('invalid_daemon_state', true)
       }
       state = parsed as DaemonStateSnapshot
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      backupCorruptFile(this.statePath, `invalid JSON: ${msg}`, 'daemon.json')
       return makeOfflineProbe('unreadable_daemon_state', true)
     }
 

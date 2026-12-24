@@ -42,6 +42,15 @@ import type {
 export const MAGIC_MEMORY_CLIENT_ROUTE = './api/dsh-magic-memory'
 export const DEFAULT_MCP_APP_RPC_TOOL = 'magic_memory_rpc'
 export const MCP_APP_MAX_CONCURRENCY = 3
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000
+export const LONG_FETCH_TIMEOUT_MS = 180_000
+
+const LONG_RPC_OPS = new Set<string>([
+  'dreamer.run',
+  'settings.reindexEmbeddings',
+  'queue.process',
+  'extract.now',
+])
 
 export type ApiResponseEnvelope =
   | { readonly ok: true; readonly value: unknown }
@@ -83,6 +92,36 @@ const isAbortError = (err: unknown): boolean =>
 
 export interface FetchTransportOptions {
   readonly onUnauthorized?: () => void
+  readonly timeoutMs?: number
+}
+
+function createTimeoutAbortHandle(timeoutMs: number, callerSignal?: AbortSignal): {
+  readonly signal: AbortSignal
+  readonly cleanup: () => void
+} {
+  const controller = new AbortController()
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason ?? createAbortError())
+  }
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      onCallerAbort()
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    const timeoutErr = typeof DOMException !== 'undefined'
+      ? new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError')
+      : Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), { name: 'TimeoutError' })
+    controller.abort(timeoutErr)
+  }, Math.max(50, timeoutMs))
+
+  const cleanup = () => {
+    clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+  return { signal: controller.signal, cleanup }
 }
 
 export function createFetchTransport(
@@ -92,10 +131,24 @@ export function createFetchTransport(
   onUnauthorized?: (() => void) | FetchTransportOptions,
 ): MagicMemoryTransport {
   const handleUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : onUnauthorized?.onUnauthorized
+  const explicitTimeoutMs = typeof onUnauthorized === 'object' && onUnauthorized !== null ? onUnauthorized.timeoutMs : undefined
   return async (op, payload, signal) => {
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (authToken && authToken.trim().length > 0) headers['authorization'] = `Bearer ${authToken.trim()}`
-    const res = await fetchImpl(route, { method: 'POST', headers, body: JSON.stringify({ op, payload }), signal })
+    const normalizedOp = op.startsWith('magic-memory/') ? op.slice('magic-memory/'.length) : op
+    const timeoutMs = explicitTimeoutMs ?? (LONG_RPC_OPS.has(normalizedOp) ? LONG_FETCH_TIMEOUT_MS : DEFAULT_FETCH_TIMEOUT_MS)
+    const abortHandle = createTimeoutAbortHandle(timeoutMs, signal)
+    let res: Response
+    try {
+      res = await fetchImpl(route, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ op, payload }),
+        signal: abortHandle.signal,
+      })
+    } finally {
+      abortHandle.cleanup()
+    }
     if (!res.ok) {
       if (res.status === 401) {
         try { handleUnauthorized?.() } catch { /* ignore unauthorized callback error */ }

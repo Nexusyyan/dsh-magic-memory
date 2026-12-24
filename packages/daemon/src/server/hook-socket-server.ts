@@ -357,9 +357,17 @@ export class HookSocketServer {
         if (probe[0] === 0x56 && probe[1] === 0x32 && probe[2] === 0x09) {
           const nlIdx = probe.indexOf(0x0a)
           if (nlIdx > 0) {
-            const parts = probe.subarray(0, nlIdx).toString('utf8').split('\t')
+            const headerBuf = probe.subarray(0, nlIdx)
+            const hasInvalidControl = headerBuf.includes(0x00) || headerBuf.includes(0x0d)
+            const parts = headerBuf.toString('utf8').split('\t')
             const bodyLen = Number(parts[1] ?? '')
-            if (Number.isInteger(bodyLen) && bodyLen >= 0 && nlIdx + 1 + bodyLen <= MAX_HOOK_REQUEST_BYTES) {
+            if (
+              !hasInvalidControl
+              && parts.length === 4
+              && Number.isInteger(bodyLen)
+              && bodyLen >= 0
+              && nlIdx + 1 + bodyLen <= MAX_HOOK_REQUEST_BYTES
+            ) {
               v2ExpectedTotal = nlIdx + 1 + bodyLen
             } else {
               aborted = true
@@ -393,15 +401,21 @@ export class HookSocketServer {
     const nlIdx = rawBuf.indexOf(0x0a)
     if (nlIdx > 0 && rawBuf[0] === 0x56 && rawBuf[1] === 0x32 && rawBuf[2] === 0x09) {
       // Length-framed protocol: `V2\t<bodyBytes>\t<pluginRoot>\t<requestedDbPath>\n<jsonPayload>`
-      const header = rawBuf.subarray(0, nlIdx).toString('utf8')
+      const headerBuf = rawBuf.subarray(0, nlIdx)
+      if (headerBuf.includes(0x00) || headerBuf.includes(0x0d)) return '{}\n'
+      const header = headerBuf.toString('utf8')
       const parts = header.split('\t')
+      if (parts.length !== 4) return '{}\n'
       pluginRoot = parts[2]?.trim() ?? ''
       requestedDbPath = parts[3]?.trim() ?? ''
       payloadStr = rawBuf.subarray(nlIdx + 1).toString('utf8').trim()
     } else if (nlIdx > 0 && rawBuf[0] === 0x56 && rawBuf[1] === 0x31 && rawBuf[2] === 0x09) {
       // EOF-framed protocol: `V1\t<pluginRoot>\t<requestedDbPath>\n<jsonPayload>`
-      const header = rawBuf.subarray(0, nlIdx).toString('utf8')
+      const headerBuf = rawBuf.subarray(0, nlIdx)
+      if (headerBuf.includes(0x00) || headerBuf.includes(0x0d)) return '{}\n'
+      const header = headerBuf.toString('utf8')
       const parts = header.split('\t')
+      if (parts.length !== 3) return '{}\n'
       pluginRoot = parts[1]?.trim() ?? ''
       requestedDbPath = parts[2]?.trim() ?? ''
       payloadStr = rawBuf.subarray(nlIdx + 1).toString('utf8').trim()

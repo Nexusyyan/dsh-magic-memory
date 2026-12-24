@@ -23,6 +23,7 @@ import {
   GLOBAL_PROJECT_ID,
   MemoryEngine,
   QueueWorker,
+  backupCorruptFile,
   dispatchMagicMemoryAction,
   normalizeCanonicalPath,
   resolveMcpMinScore,
@@ -524,13 +525,27 @@ export function isLocalDaemonRunning(
   env: NodeJS.ProcessEnv = process.env,
   statePath: string = join(resolveSharedHomeDir(env), 'daemon.json'),
 ): boolean {
+  if (!existsSync(statePath)) return false
+  let rawText: string
   try {
-    if (!existsSync(statePath)) return false
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as { pid?: unknown }
-    const pid = parsed?.pid
+    rawText = readFileSync(statePath, 'utf8')
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[magic-memory:mcp-agy] warning: failed to read daemon.json at "${statePath}": ${msg}\n`)
+    return false
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      backupCorruptFile(statePath, 'expected a JSON object', 'daemon.json')
+      return false
+    }
+    const pid = (parsed as { pid?: unknown }).pid
     if (typeof pid !== 'number') return false
     return isPidAlive(pid)
-  } catch {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    backupCorruptFile(statePath, `invalid JSON: ${msg}`, 'daemon.json')
     return false
   }
 }
@@ -552,14 +567,26 @@ export async function probeLocalDaemon(options: LocalDaemonProbeOptions): Promis
     return makeOfflineProbe('no_daemon_state', false)
   }
 
+  let rawStateText: string
+  try {
+    rawStateText = readFileSync(statePath, 'utf8')
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[magic-memory:mcp-agy] warning: failed to read daemon.json at "${statePath}": ${msg}\n`)
+    return makeOfflineProbe('unreadable_daemon_state', true)
+  }
+
   let state: DaemonStateSnapshot
   try {
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as unknown
+    const parsed = JSON.parse(rawStateText) as unknown
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      backupCorruptFile(statePath, 'expected a JSON object', 'daemon.json')
       return makeOfflineProbe('invalid_daemon_state', true)
     }
     state = parsed as DaemonStateSnapshot
-  } catch {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    backupCorruptFile(statePath, `invalid JSON: ${msg}`, 'daemon.json')
     return makeOfflineProbe('unreadable_daemon_state', true)
   }
 

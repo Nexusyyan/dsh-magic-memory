@@ -1971,6 +1971,54 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       expect(JSON.parse(timeoutRes.stdout)).toEqual({})
       expect(elapsedMs).toBeGreaterThanOrEqual(2_800)
       expect(elapsedMs).toBeLessThan(7_000)
+
+      // 3. Verify V1 frame header sanitizes \t, \r, \n in PLUGIN_ROOT and MAGIC_MEMORY_DB
+      const frameSock = join(fallbackDir, `mm-frame-${process.pid}-${Date.now()}.sock`)
+      let capturedRawFrame = ''
+      const frameServer = createNetServer(sock => {
+        sock.on('data', chunk => { capturedRawFrame += chunk.toString('utf8') })
+        sock.on('end', () => {
+          sock.end('{"injectSteps":[{"systemMessage":{"systemMessage":"FRAME_SANITIZED_OK"}}]}\n')
+        })
+      })
+      await new Promise<void>(r => frameServer.listen(frameSock, () => r()))
+      try {
+        const frameRes = await new Promise<{ status: number | null; stdout: string }>((resolveP, rejectP) => {
+          const child = spawn(compiledBin, [], {
+            env: {
+              ...process.env,
+              MAGIC_MEMORY_HOME: buildDir,
+              MAGIC_MEMORY_HOOK_SOCK: frameSock,
+              PLUGIN_ROOT: '/safe/plugin\t/spoofed.db\r\n{"injected":true}',
+              MAGIC_MEMORY_DB: '/real/db\t/extra\r\nline',
+              AGY_INTERNAL_INVOCATION: '',
+              MAGIC_MEMORY_INTERNAL: '',
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+          let stdout = ''
+          child.stdout.on('data', d => { stdout += String(d) })
+          child.on('error', rejectP)
+          child.on('close', status => resolveP({ status, stdout: stdout.trim() }))
+          child.stdin.end(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-sanitize' }))
+        })
+        expect(frameRes.status).toBe(0)
+        expect(frameRes.stdout).toContain('FRAME_SANITIZED_OK')
+        const firstNewline = capturedRawFrame.indexOf('\n')
+        expect(firstNewline).toBeGreaterThan(0)
+        const headerLine = capturedRawFrame.slice(0, firstNewline)
+        expect(headerLine).not.toContain('\r')
+        const parts = headerLine.split('\t')
+        expect(parts).toHaveLength(3)
+        expect(parts[0]).toBe('V1')
+        expect(parts[1]).toBe('/safe/plugin/spoofed.db{"injected":true}')
+        expect(parts[2]).toBe('/real/db/extraline')
+        const bodyJson = JSON.parse(capturedRawFrame.slice(firstNewline + 1)) as { conversationId: string }
+        expect(bodyJson.conversationId).toBe('conv-sanitize')
+      } finally {
+        await new Promise<void>(r => frameServer.close(() => r()))
+        try { if (existsSync(frameSock)) rmSync(frameSock, { force: true }) } catch { /* ignore */ }
+      }
     } finally {
       for (const s of heldSockets) s.destroy()
       await new Promise<void>(r => fallbackServer.close(() => r()))

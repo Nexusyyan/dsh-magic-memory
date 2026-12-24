@@ -36,6 +36,7 @@ import {
   DREAM_TASK_NAMES,
   MemoryEngine,
   QueueWorker,
+  backupCorruptFile,
   resolveSharedHomeDir,
   type DreamTaskName,
   type HarnessId,
@@ -56,6 +57,8 @@ import {
 
 export const LAUNCHD_LABEL = 'local.magic-memory.daemon'
 export const LAUNCHD_PLIST_FILENAME = `${LAUNCHD_LABEL}.plist`
+const LAUNCHCTL_TIMEOUT_MS = 15_000
+const LAUNCHCTL_POLL_TIMEOUT_MS = 5_000
 
 export interface LaunchdRenderOptions {
   readonly nodeBinary?: string
@@ -127,15 +130,36 @@ function atomicWriteJson(filePath: string, payload: unknown, mode = 0o600): void
  * preventing a dying or duplicate daemon from deleting another live daemon's state file.
  */
 export function removeOwnedDaemonState(statePath: string, expectedPid: number = process.pid): boolean {
+  if (!existsSync(statePath)) return false
+  let rawText: string
   try {
-    if (!existsSync(statePath)) return false
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as { pid?: unknown } | null
-    if (!parsed || typeof parsed !== 'object' || parsed.pid !== expectedPid) {
-      return false
-    }
+    rawText = readFileSync(statePath, 'utf8')
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[magic-memory] warning: failed to read daemon.json at "${statePath}": ${msg}\n`)
+    return false
+  }
+  let parsed: { pid?: unknown } | null
+  try {
+    parsed = JSON.parse(rawText) as { pid?: unknown } | null
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    backupCorruptFile(statePath, `invalid JSON during shutdown cleanup: ${msg}`, 'daemon.json')
+    return false
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    backupCorruptFile(statePath, 'expected a JSON object during shutdown cleanup', 'daemon.json')
+    return false
+  }
+  if (parsed.pid !== expectedPid) {
+    return false
+  }
+  try {
     rmSync(statePath, { force: true })
     return true
-  } catch {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[magic-memory] warning: failed to remove daemon.json at "${statePath}": ${msg}\n`)
     return false
   }
 }
@@ -302,7 +326,7 @@ export function installLaunchdAgent(
     if (!options.cliScriptPath) stageLaunchdRuntime(sharedHome)
     writeFileSync(plistPath, plistXml, { encoding: 'utf8', mode: 0o644 })
 
-    const runLaunchctl = options.execLaunchctl ?? (args => execFileSync('launchctl', [...args], { stdio: 'inherit' }))
+    const runLaunchctl = options.execLaunchctl ?? (args => execFileSync('launchctl', [...args], { stdio: 'inherit', timeout: LAUNCHCTL_TIMEOUT_MS }))
     let bootedOut = false
     try {
       runLaunchctl(['bootout', `gui/${uid}/${LAUNCHD_LABEL}`])
@@ -315,7 +339,7 @@ export function installLaunchdAgent(
       const deadline = Date.now() + 3000
       while (Date.now() < deadline) {
         try {
-          execFileSync('launchctl', ['print', `gui/${uid}/${LAUNCHD_LABEL}`], { stdio: 'ignore' })
+          execFileSync('launchctl', ['print', `gui/${uid}/${LAUNCHD_LABEL}`], { stdio: 'ignore', timeout: LAUNCHCTL_POLL_TIMEOUT_MS })
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
         } catch {
           break
@@ -345,7 +369,7 @@ export function uninstallLaunchdAgent(options: {
   const bootoutCommand = `launchctl bootout gui/${uid}/${LAUNCHD_LABEL}`
 
   if (apply) {
-    const runLaunchctl = options.execLaunchctl ?? (args => execFileSync('launchctl', [...args], { stdio: 'inherit' }))
+    const runLaunchctl = options.execLaunchctl ?? (args => execFileSync('launchctl', [...args], { stdio: 'inherit', timeout: LAUNCHCTL_TIMEOUT_MS }))
     try { runLaunchctl(['bootout', `gui/${uid}/${LAUNCHD_LABEL}`]) } catch { /* not loaded */ }
     if (existsSync(plistPath)) rmSync(plistPath, { force: true })
   }
@@ -562,8 +586,12 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
             },
             0o600,
           )
-        } catch {
-          // Non-fatal state write error
+        } catch (stateErr: unknown) {
+          const msg = stateErr instanceof Error ? stateErr.message : String(stateErr)
+          writeErr(
+            `[magic-memory] warning: failed to write daemon state file "${statePath}": ${msg}. `
+            + 'Hook clients and Route-A proxy discovery may not find this daemon.\n',
+          )
         }
 
         writeJson({
@@ -654,7 +682,6 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
 
     if (cmd === 'mcp-stdio') {
       const engine = new MemoryEngine(dbPath ? { dbPath } : {}, { defaultHarness: 'mcp' })
-      const worker = new QueueWorker(engine)
       const mcpServer = new McpServer({ name: 'magic-memory-mcp', version: DAEMON_VERSION })
       registerMemoryMcpTools(mcpServer, engine, {
         defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
@@ -665,7 +692,6 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       await mcpServer.connect(new StdioServerTransport())
 
       const cleanup = async () => {
-        worker.stop()
         try { await mcpServer.close() } catch { /* ignore */ }
         engine.dispose()
       }

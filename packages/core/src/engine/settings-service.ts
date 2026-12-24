@@ -690,17 +690,65 @@ export class SettingsService {
     return { ok: false, latencyMs, route: outcome.route, message: `${outcome.message}${suffix}` }
   }
 
+  private backupCorruptSettingsRow(rawValue: string, reason: string, resetRow: boolean): string | null {
+    const backupKey = `${RUNTIME_SETTINGS_KEY}.corrupt.${Date.now()}`
+    let savedBackupKey: string | null = null
+    if (!this.deps.storage.readOnly && !this.deps.storage.isClosed()) {
+      try {
+        const now = Date.now()
+        this.deps.storage.transaction(() => {
+          this.deps.storage.db
+            .prepare(
+              `INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+            )
+            .run(backupKey, rawValue, now)
+          if (resetRow) {
+            this.deps.storage.db
+              .prepare(
+                `INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+              )
+              .run(RUNTIME_SETTINGS_KEY, '{}', now)
+          }
+        })
+        savedBackupKey = backupKey
+      } catch (backupErr: unknown) {
+        const backupMsg = backupErr instanceof Error ? backupErr.message : String(backupErr)
+        process.stderr.write(
+          `[magic-memory] warning: failed to back up corrupt plugin_settings row "${RUNTIME_SETTINGS_KEY}": ${backupMsg}\n`,
+        )
+      }
+    }
+    process.stderr.write(
+      `[magic-memory] warning: corrupt plugin_settings row "${RUNTIME_SETTINGS_KEY}" (${reason}); `
+      + `${savedBackupKey ? `backed up under key "${savedBackupKey}"` : 'read-only/backup unavailable'} and falling back to defaults\n`,
+    )
+    return savedBackupKey
+  }
+
   private loadSettingsOverrideWithMeta(): { readonly override: Record<string, unknown>; readonly updatedAt: number } {
+    let row: { value_json?: string; updated_at?: number } | undefined
     try {
-      const row = this.deps.storage.db
+      row = this.deps.storage.db
         .prepare('SELECT value_json, updated_at FROM plugin_settings WHERE key = ?')
         .get(RUNTIME_SETTINGS_KEY) as { value_json?: string; updated_at?: number } | undefined
-      if (!row?.value_json) return { override: {}, updatedAt: 0 }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      process.stderr.write(`[magic-memory] warning: failed to read plugin_settings row "${RUNTIME_SETTINGS_KEY}": ${msg}\n`)
+      return { override: {}, updatedAt: 0 }
+    }
+    if (!row?.value_json) return { override: {}, updatedAt: 0 }
+    try {
       const parsed = JSON.parse(row.value_json) as unknown
       if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
         return { override: parsed as Record<string, unknown>, updatedAt: Number(row.updated_at ?? 0) }
       }
-    } catch { /* ignore malformed settings row */ }
+      this.backupCorruptSettingsRow(row.value_json, 'expected a JSON object', true)
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.backupCorruptSettingsRow(row.value_json, `invalid JSON: ${msg}`, true)
+    }
     return { override: {}, updatedAt: 0 }
   }
 
@@ -717,10 +765,36 @@ export class SettingsService {
       this.settingsOverrideUpdatedAt = loaded.updatedAt
       this.deps.embeddings.clearQueryCache()
       this.deps.decisions.clearCache()
-    } catch { /* ignore transient read failure */ }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      process.stderr.write(`[magic-memory] warning: failed to refresh plugin_settings override: ${msg}\n`)
+    }
   }
 
   private saveSettingsOverride(override: Record<string, unknown>): number {
+    try {
+      const existing = this.deps.storage.db
+        .prepare('SELECT value_json FROM plugin_settings WHERE key = ?')
+        .get(RUNTIME_SETTINGS_KEY) as { value_json?: string } | undefined
+      if (existing?.value_json) {
+        let corruptReason: string | null = null
+        try {
+          const parsed = JSON.parse(existing.value_json) as unknown
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            corruptReason = 'expected a JSON object before overwrite'
+          }
+        } catch (err: unknown) {
+          corruptReason = `invalid JSON before overwrite: ${err instanceof Error ? err.message : String(err)}`
+        }
+        if (corruptReason) {
+          this.backupCorruptSettingsRow(existing.value_json, corruptReason, false)
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      process.stderr.write(`[magic-memory] warning: failed to inspect existing plugin_settings before save: ${msg}\n`)
+    }
+
     const now = Date.now()
     this.deps.storage.transaction(() => {
       this.deps.storage.prepareCached(

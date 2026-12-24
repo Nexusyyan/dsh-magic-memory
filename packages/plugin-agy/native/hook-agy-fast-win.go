@@ -13,10 +13,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -29,10 +29,11 @@ import (
 )
 
 const (
-	maxStdinBytes   = 2 * 1024 * 1024
-	maxRespBytes    = 4 * 1024 * 1024
-	daemonIOTimeout = 3 * time.Second
-	errorPipeBusy   = syscall.Errno(231)
+	maxStdinBytes       = 2 * 1024 * 1024
+	maxRespBytes        = 4 * 1024 * 1024
+	daemonIOTimeout     = 3 * time.Second
+	nodeFallbackTimeout = 10 * time.Second
+	errorPipeBusy       = syscall.Errno(231)
 )
 
 var (
@@ -47,11 +48,13 @@ func failOpenExit() {
 }
 
 func resolveSharedHome() string {
-	if envHome := strings.TrimSpace(os.Getenv("MAGIC_MEMORY_HOME")); envHome != "" {
-		if abs, err := filepath.Abs(envHome); err == nil {
-			return abs
+	for _, key := range []string{"MAGIC_MEMORY_PROFILE", "MAGIC_MEMORY_HOME"} {
+		if envHome := strings.TrimSpace(os.Getenv(key)); envHome != "" {
+			if abs, err := filepath.Abs(envHome); err == nil {
+				return abs
+			}
+			return envHome
 		}
-		return envHome
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -192,7 +195,7 @@ func tryDaemonPipe(stdinBytes []byte) bool {
 	}
 
 	pluginRoot := strings.TrimSpace(os.Getenv("PLUGIN_ROOT"))
-	header := fmt.Sprintf("V2\t%d\t%s\t%s\n", len(stdinBytes), pluginRoot, dbEnv)
+	header := buildV2FrameHeader(len(stdinBytes), pluginRoot, dbEnv)
 
 	stopCh := make(chan struct{})
 	resultCh := make(chan []byte, 1)
@@ -297,7 +300,9 @@ func runNodeFallback(stdinBytes []byte) {
 	if script == "" {
 		failOpenExit()
 	}
-	cmd := exec.Command("node", script)
+	ctx, cancel := context.WithTimeout(context.Background(), nodeFallbackTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", script)
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

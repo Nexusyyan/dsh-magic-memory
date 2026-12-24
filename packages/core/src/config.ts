@@ -4,7 +4,7 @@
  * Zero host-framework dependencies (no Cordis, no Schemastery).
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type {
@@ -332,27 +332,84 @@ export function resolveSharedConfigPath(env: NodeJS.ProcessEnv = process.env): s
   return join(resolveSharedHomeDir(env), 'config.json')
 }
 
-/** Read `~/.magic-memory/config.json` safely, returning `{}` if absent or unreadable. */
-export function readSharedConfigFile(configPath: string = resolveSharedConfigPath()): SharedRuntimeConfig {
+/**
+ * Move (or copy as fallback) a corrupt JSON state/config file to `<path>.corrupt.<ts>`
+ * and emit a warning on stderr so user/runtime state is never silently overwritten or lost.
+ */
+export function backupCorruptFile(
+  filePath: string,
+  reason: string,
+  label = 'config file',
+): string | null {
+  let backupPath: string | null = `${filePath}.corrupt.${Date.now()}`
+  if (existsSync(backupPath)) {
+    backupPath = `${backupPath}.${process.pid}.${Math.floor(Math.random() * 1000)}`
+  }
   try {
-    if (!existsSync(configPath)) return {}
-    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as unknown
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
-    const obj = parsed as Record<string, unknown>
-    return {
-      ...(typeof obj['dbPath'] === 'string' ? { dbPath: obj['dbPath'] } : {}),
-      ...(obj['llm'] && typeof obj['llm'] === 'object' && !Array.isArray(obj['llm'])
-        ? { llm: normalizeSharedLlmConfig(obj['llm'] as Record<string, unknown>) }
-        : {}),
-      ...(obj['embedding'] && typeof obj['embedding'] === 'object' && !Array.isArray(obj['embedding'])
-        ? { embedding: obj['embedding'] as Partial<EmbeddingConfig> }
-        : {}),
-      ...(obj['decision'] && typeof obj['decision'] === 'object' && !Array.isArray(obj['decision'])
-        ? { decision: obj['decision'] as Partial<DecisionConfig> }
-        : {}),
+    if (existsSync(filePath)) {
+      try {
+        renameSync(filePath, backupPath)
+      } catch {
+        copyFileSync(filePath, backupPath)
+      }
+      if (process.platform !== 'win32') {
+        try { chmodSync(backupPath, 0o600) } catch { /* non-fatal */ }
+      }
+    } else {
+      backupPath = null
     }
-  } catch {
+  } catch (backupErr: unknown) {
+    const backupMsg = backupErr instanceof Error ? backupErr.message : String(backupErr)
+    process.stderr.write(
+      `[magic-memory] warning: failed to back up corrupt ${label} "${filePath}": ${backupMsg}\n`,
+    )
+    backupPath = null
+  }
+  process.stderr.write(
+    `[magic-memory] warning: corrupt ${label} at "${filePath}" (${reason}); `
+    + `${backupPath ? `backed up to "${backupPath}"` : 'backup unavailable'} and falling back to defaults\n`,
+  )
+  return backupPath
+}
+
+/** Read `~/.magic-memory/config.json` safely, backing up corrupt files to `.corrupt.<ts>` with a warning. */
+export function readSharedConfigFile(configPath: string = resolveSharedConfigPath()): SharedRuntimeConfig {
+  if (!existsSync(configPath)) return {}
+  let rawText: string
+  try {
+    rawText = readFileSync(configPath, 'utf8')
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[magic-memory] warning: failed to read config file "${configPath}": ${msg}\n`)
     return {}
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText) as unknown
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    backupCorruptFile(configPath, `invalid JSON: ${msg}`, 'config.json')
+    return {}
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    backupCorruptFile(configPath, 'expected a JSON object', 'config.json')
+    return {}
+  }
+
+  const obj = parsed as Record<string, unknown>
+  return {
+    ...(typeof obj['dbPath'] === 'string' ? { dbPath: obj['dbPath'] } : {}),
+    ...(obj['llm'] && typeof obj['llm'] === 'object' && !Array.isArray(obj['llm'])
+      ? { llm: normalizeSharedLlmConfig(obj['llm'] as Record<string, unknown>) }
+      : {}),
+    ...(obj['embedding'] && typeof obj['embedding'] === 'object' && !Array.isArray(obj['embedding'])
+      ? { embedding: obj['embedding'] as Partial<EmbeddingConfig> }
+      : {}),
+    ...(obj['decision'] && typeof obj['decision'] === 'object' && !Array.isArray(obj['decision'])
+      ? { decision: obj['decision'] as Partial<DecisionConfig> }
+      : {}),
   }
 }
 
@@ -361,6 +418,17 @@ export function writeSharedConfigFile(
   config: SharedRuntimeConfig,
   configPath: string = resolveSharedConfigPath(),
 ): void {
+  if (existsSync(configPath)) {
+    try {
+      const existing = JSON.parse(readFileSync(configPath, 'utf8')) as unknown
+      if (typeof existing !== 'object' || existing === null || Array.isArray(existing)) {
+        backupCorruptFile(configPath, 'expected a JSON object before overwrite', 'config.json')
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      backupCorruptFile(configPath, `invalid JSON before overwrite: ${msg}`, 'config.json')
+    }
+  }
   const parent = dirname(configPath)
   mkdirSync(parent, { recursive: true })
   if (process.platform !== 'win32') {

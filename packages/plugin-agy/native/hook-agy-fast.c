@@ -1,3 +1,5 @@
+//go:build ignore
+
 /*
  * Ultra-fast zero-dependency POSIX thin client for Antigravity (AGY) lifecycle hooks.
  *
@@ -198,6 +200,21 @@ static void strip_trailing_slashes(char *path) {
   }
 }
 
+/* Strip protocol frame delimiters (\t, \r, \n) from header field values. */
+static size_t sanitize_header_field(const char *src, char *dst, size_t dst_cap) {
+  if (dst_cap == 0) return 0;
+  size_t out = 0;
+  if (src != NULL) {
+    for (size_t i = 0; src[i] != '\0' && out + 1 < dst_cap; i++) {
+      unsigned char ch = (unsigned char)src[i];
+      if (ch == '\t' || ch == '\r' || ch == '\n') continue;
+      dst[out++] = (char)ch;
+    }
+  }
+  dst[out] = '\0';
+  return out;
+}
+
 static int resolve_socket_path(char *out, size_t out_cap) {
   const char *explicit_sock = getenv("MAGIC_MEMORY_HOOK_SOCK");
   if (explicit_sock && explicit_sock[0] != '\0') {
@@ -208,7 +225,10 @@ static int resolve_socket_path(char *out, size_t out_cap) {
   }
 
   char shared_home[PATH_MAX];
-  const char *mm_home = getenv("MAGIC_MEMORY_HOME");
+  const char *mm_home = getenv("MAGIC_MEMORY_PROFILE");
+  if (!mm_home || mm_home[0] == '\0') {
+    mm_home = getenv("MAGIC_MEMORY_HOME");
+  }
   if (mm_home && mm_home[0] != '\0') {
     int n = 0;
     if (mm_home[0] == '/') {
@@ -388,8 +408,13 @@ static int try_daemon_socket(const char *stdin_buf, size_t stdin_len) {
   if (!plugin_root) plugin_root = "";
   if (!db_env) db_env = "";
 
+  char safe_plugin_root[PATH_MAX];
+  char safe_db_env[PATH_MAX];
+  sanitize_header_field(plugin_root, safe_plugin_root, sizeof(safe_plugin_root));
+  sanitize_header_field(db_env, safe_db_env, sizeof(safe_db_env));
+
   char header[PATH_MAX * 2 + 16];
-  int hlen = snprintf(header, sizeof(header), "V1\t%s\t%s\n", plugin_root, db_env);
+  int hlen = snprintf(header, sizeof(header), "V1\t%s\t%s\n", safe_plugin_root, safe_db_env);
   if (hlen <= 0 || (size_t)hlen >= sizeof(header)) {
     close(fd);
     return -1;

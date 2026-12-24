@@ -4,13 +4,16 @@
  */
 
 export {
+  DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_MCP_APP_RPC_TOOL,
+  LONG_FETCH_TIMEOUT_MS,
   MAGIC_MEMORY_CLIENT_ROUTE,
   MCP_APP_MAX_CONCURRENCY,
   MagicMemoryApi,
   createFetchTransport,
   createMcpAppTransport,
   type ApiResponseEnvelope,
+  type FetchTransportOptions,
   type MagicMemoryTransport,
   type McpAppLike,
   type McpAppToolResultLike,

@@ -230,7 +230,7 @@ async function buildWindowsNativeHookClient() {
 
   const goarch = resolveWindowsGoArch()
   try {
-    execFileSync('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', outfile, './hook-agy-fast-win.go'], {
+    execFileSync('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', outfile, '.'], {
       cwd: nativeDir,
       stdio: 'pipe',
       env: { ...process.env, GOOS: 'windows', GOARCH: goarch, CGO_ENABLED: '0' },
