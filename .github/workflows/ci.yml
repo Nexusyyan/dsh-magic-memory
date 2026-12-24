@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (Node 24 + Native Hook)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Go (for Windows native hook client)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/plugin-agy/native/go.mod
+          cache-dependency-path: packages/plugin-agy/native/go.mod
+
+      - name: Pure 7-bit ASCII source audit
+        run: node scripts/check-ascii.mjs --root .
+
+      - name: Install workspace dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages (incl. POSIX native C hook)
+        env:
+          REQUIRE_NATIVE_HOOK: "1"
+        run: pnpm run build
+
+      - name: Typecheck all packages
+        run: pnpm run typecheck
+
+      - name: Run Vitest suite (unit, integration, and real-process CLI/MCP contracts)
+        run: pnpm test
+
+      - name: Audit DSH npm package bundle
+        run: pnpm run pack:check
+
+      - name: Test and cross-compile Windows Go native hook client
+        working-directory: packages/plugin-agy/native
+        run: |
+          go test -v ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/hook-agy-fast.exe .
+          rm -f /tmp/hook-agy-fast.exe
+
+      - name: Isolated profile CLI smoke verification
+        run: |
+          TMP_PROFILE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_PROFILE"' EXIT
+          node packages/daemon/dist/cli.mjs --profile "$TMP_PROFILE" doctor --json
+          node packages/daemon/dist/cli.mjs --profile "$TMP_PROFILE" status --json
+          node packages/daemon/dist/cli.mjs --profile "$TMP_PROFILE" mcp --print-config --json
