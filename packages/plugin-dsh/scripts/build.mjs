@@ -88,7 +88,7 @@ async function buildClient() {
   const cjsCode = output.text
 
   // Audit every require(...) in the compiled browser bundle:
-  // ONLY `react` is permitted — zero internal DSH UI package imports, zero react/jsx-runtime, zero node:* builtins.
+  // ONLY `react` is permitted -- zero internal DSH UI package imports, zero react/jsx-runtime, zero node:* builtins.
   const requireMatches = Array.from(cjsCode.matchAll(/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g)).map(m => m[1])
   const disallowed = requireMatches.filter(spec => spec !== 'react')
   if (disallowed.length > 0) {
@@ -107,7 +107,7 @@ async function buildClient() {
   }
 
   const wrapped = [
-    `/* ${PLUGIN_ID}@${pkg.version} — DSH browser client bundle */`,
+    `/* ${PLUGIN_ID}@${pkg.version} -- DSH browser client bundle */`,
     `window.__ModuleLoader__.load({`,
     `  id: ${JSON.stringify(PLUGIN_ID)},`,
     `  factory: function(require) {`,
