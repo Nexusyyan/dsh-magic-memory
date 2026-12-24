@@ -47,7 +47,9 @@ import {
   formatCliErrorEnvelope,
   formatCliSuccessEnvelope,
   readRecentStructuredLogs,
+  readSharedConfigFile,
   resolveEngineLogsDir,
+  resolveSharedConfigPath,
   resolveSharedDbPath,
   resolveSharedHomeDir,
   writeStructuredLog,
@@ -475,12 +477,31 @@ function resolveEffectiveDbPath(dbFlag: string | undefined, cliEnv: NodeJS.Proce
   return resolveSharedDbPath(cliEnv)
 }
 
+function readProfileConfigReadOnly(cliEnv: NodeJS.ProcessEnv): Record<string, unknown> {
+  const cfgPath = resolveSharedConfigPath(cliEnv)
+  if (!existsSync(cfgPath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    return parsed as Record<string, unknown>
+  } catch {
+    return {}
+  }
+}
+
 async function withEngine<T>(
   dbPath: string,
+  cliEnv: NodeJS.ProcessEnv,
   fn: (engine: MemoryEngine) => Promise<T> | T,
-  defaultHarness: HarnessId = 'cli',
+  options: { readonly defaultHarness?: HarnessId; readonly readOnlyConfig?: boolean } = {},
 ): Promise<T> {
-  const engine = new MemoryEngine({ dbPath }, { defaultHarness })
+  const sharedCfg = options.readOnlyConfig
+    ? readProfileConfigReadOnly(cliEnv)
+    : readSharedConfigFile(resolveSharedConfigPath(cliEnv))
+  const engine = new MemoryEngine(
+    { ...sharedCfg, dbPath },
+    { defaultHarness: options.defaultHarness ?? 'cli' },
+  )
   try {
     return await fn(engine)
   } finally {
@@ -618,7 +639,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
 
   try {
     if (cmd === 'status') {
-      return await withEngine(effectiveDbPath, async engine => {
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const snapshot = await collectRuntimeStatus(engine, {
           env: cliEnv,
           host: flagString(flags, 'host'),
@@ -641,8 +662,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'doctor') {
-      return await withEngine(effectiveDbPath, async engine => {
-        const repair = flagBool(flags, 'repair')
+      const repair = flagBool(flags, 'repair')
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const result = await runFullDoctor(engine, {
           env: cliEnv,
           repair,
@@ -660,7 +681,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         }
         emitSuccess(result)
         return result.healthy ? 0 : 1
-      })
+      }, { readOnlyConfig: !repair })
     }
 
     if (cmd === 'logs') {
@@ -702,7 +723,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           2,
         )
       }
-      return await withEngine(effectiveDbPath, async engine => {
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const bundle = await createDebugBundle(engine, {
           outPath,
           env: cliEnv,
@@ -713,7 +734,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         })
         emitSuccess(bundle, `Wrote debug bundle to ${bundle.outPath} (${bundle.sizeBytes} bytes, ${bundle.entries.length} entries).`)
         return 0
-      })
+      }, { readOnlyConfig: true })
     }
 
     if (cmd === 'mcp' || cmd === 'mcp-stdio') {
@@ -725,7 +746,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         const configSnippet = {
           mcpServers: {
             'magic-memory': {
-              command: process.execPath,
+              command: resolveStableNodeBinary(),
               args: mcpArgs,
             },
           },
@@ -734,7 +755,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         return 0
       }
 
-      const engine = new MemoryEngine({ dbPath: effectiveDbPath }, { defaultHarness: 'mcp' })
+      const sharedCfg = readSharedConfigFile(resolveSharedConfigPath(cliEnv))
+      const engine = new MemoryEngine({ ...sharedCfg, dbPath: effectiveDbPath }, { defaultHarness: 'mcp' })
       const mcpServer = new McpServer(
         { name: 'magic-memory-mcp', version: DAEMON_VERSION },
         { instructions: MAGIC_MEMORY_MCP_INSTRUCTIONS },
@@ -762,7 +784,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'memory') {
-      return await withEngine(effectiveDbPath, async engine => {
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const execOpts = {
           defaultCwd: flagString(flags, 'cwd') ?? process.cwd(),
           sourceHarness: 'cli' as const,
@@ -887,7 +909,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           2,
         )
       }
-      return await withEngine(effectiveDbPath, async engine => {
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const res = await executeCtxSearch(
           engine,
           {
@@ -936,7 +958,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
           throw bindErr
         }
 
-        const engine = new MemoryEngine({ dbPath: effectiveDbPath }, { defaultHarness: 'cli' })
+        const sharedCfg = readSharedConfigFile(resolveSharedConfigPath(cliEnv))
+        const engine = new MemoryEngine({ ...sharedCfg, dbPath: effectiveDbPath }, { defaultHarness: 'cli' })
         const worker = new QueueWorker(engine)
         const tokenPath = flagString(flags, 'token-file') ?? resolveDaemonTokenPath(cliEnv)
         let stopping = false
@@ -1186,7 +1209,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'queue') {
-      return await withEngine(effectiveDbPath, async engine => {
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         if (sub === 'status') {
           emitSuccess({
             stats: engine.turnQueue.getQueueStats(),
@@ -1227,7 +1250,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'snapshot') {
-      return await withEngine(effectiveDbPath, engine => {
+      return await withEngine(effectiveDbPath, cliEnv, engine => {
         if (sub === 'create') {
           const tag = arg2 ?? 'manual'
           const snapshot = engine.snapshots.createSnapshot(tag)
@@ -1280,7 +1303,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'project') {
-      return await withEngine(effectiveDbPath, engine => {
+      return await withEngine(effectiveDbPath, cliEnv, engine => {
         if (sub === 'list') {
           emitSuccess({ projects: engine.listProjects({ includeGlobal: true }) })
           return 0
@@ -1323,7 +1346,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (cmd === 'dream') {
-      return await withEngine(effectiveDbPath, async engine => {
+      return await withEngine(effectiveDbPath, cliEnv, async engine => {
         const rawProj = flagString(flags, 'project')
         if (sub === 'status') {
           const targets = !rawProj || rawProj === ALL_PROJECTS_SCOPE

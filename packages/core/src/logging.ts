@@ -78,7 +78,8 @@ const LOG_LEVEL_WEIGHT: Readonly<Record<LogLevel, number>> = {
 const LOG_FILE_PREFIX = 'app.jsonl.'
 const LOG_FILE_RE = /^app\.jsonl\.(\d{4}-\d{2}-\d{2})$/
 const LOG_RETENTION_DAYS = 14
-const SENSITIVE_KEY_RE = /(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|private[_-]?key)/i
+const SAFE_METADATA_KEY_RE = /^(?:hasApiKey|apiKeyEnv|apiKeyPreview|tokenPath|.*BudgetTokens|.*InputTokens|.*OutputTokens|.*MaxTokens)$/i
+const SENSITIVE_KEY_RE = /(?:^|[_-])(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|daemon[_-]?token|token|secret|password|passwd|authorization|cookie|private[_-]?key)$|^(?:apiKey|accessToken|authToken|bearerToken|daemonToken|privateKey)$/i
 const SENSITIVE_STRING_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /\bsk-[A-Za-z0-9_-]{12,}\b/g,
@@ -132,7 +133,7 @@ export function redactSensitiveValue(value: unknown, depth = 0): unknown {
   }
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEY_RE.test(k)) {
+    if (!SAFE_METADATA_KEY_RE.test(k) && SENSITIVE_KEY_RE.test(k)) {
       out[k] = typeof v === 'string' && v.trim().length > 0 ? '[REDACTED]' : ''
     } else {
       out[k] = redactSensitiveValue(v, depth + 1)

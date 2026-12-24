@@ -139,6 +139,10 @@ describe('AI-First Real-Process CLI & MCP Contract (dist/cli.mjs)', () => {
         profileDir: string
         dbPath: string
         logsDir: string
+        config: {
+          baselineBudgetTokens: number
+          llm?: { hasApiKey: boolean; apiKeyEnv: string }
+        }
         storage: { schemaVersion: number; activeMemories: number }
         daemon: { running: boolean }
       }
@@ -147,6 +151,9 @@ describe('AI-First Real-Process CLI & MCP Contract (dist/cli.mjs)', () => {
     expect(statusEnv.data.profileDir).toBe(profileDir)
     expect(statusEnv.data.dbPath).toBe(join(profileDir, 'memory.db'))
     expect(statusEnv.data.logsDir).toBe(join(profileDir, 'logs'))
+    expect(statusEnv.data.config.baselineBudgetTokens).toBe(1000)
+    expect(statusEnv.data.config.llm?.hasApiKey).toBe(true)
+    expect(statusEnv.data.config.llm?.apiKeyEnv).toBe('OPENAI_API_KEY')
     expect(statusEnv.data.daemon.running).toBe(false)
 
     // 3. mcp --print-config (raw & --json)
@@ -155,7 +162,9 @@ describe('AI-First Real-Process CLI & MCP Contract (dist/cli.mjs)', () => {
     const parsedRaw = JSON.parse(cfgRaw.stdout) as {
       mcpServers: { 'magic-memory': { command: string; args: string[] } }
     }
-    expect(parsedRaw.mcpServers['magic-memory'].command).toBe(process.execPath)
+    expect([process.execPath, '/opt/homebrew/bin/node', '/usr/local/bin/node']).toContain(
+      parsedRaw.mcpServers['magic-memory'].command,
+    )
     expect(parsedRaw.mcpServers['magic-memory'].args).toContain('mcp')
     expect(parsedRaw.mcpServers['magic-memory'].args).toContain(profileDir)
 
