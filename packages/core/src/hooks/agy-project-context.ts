@@ -78,10 +78,39 @@ export function isPluginInstallRoot(
   return false
 }
 
+const AGY_EPHEMERAL_SCRATCH_RE = /(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/scratch(?:\/|$)/i
+
+/**
+ * Return true when `candidatePath` points to an AGY per-conversation ephemeral scratch
+ * directory (`~/.gemini/antigravity/brain/<conversation-id>/scratch`) allocated for
+ * no-workspace / playground / side-question sessions. Treating these paths as regular
+ * `dir:*` projects creates disposable ghost buckets, disables cross-project recall, and
+ * triggers `skip_wrong_project` extraction drops.
+ */
+export function isEphemeralWorkspaceDir(candidatePath: string): boolean {
+  const trimmed = candidatePath.trim()
+  if (trimmed.length === 0) return false
+  const norm = normalizeCanonicalPath(trimmed)
+  if (!norm) return false
+  return AGY_EPHEMERAL_SCRATCH_RE.test(norm)
+}
+
+/**
+ * Return true when `candidatePath` should be ignored as a project workspace directory
+ * (plugin install root or AGY ephemeral per-conversation scratch directory).
+ */
+export function isIgnoredHookWorkspaceDir(
+  candidatePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  entryFileUrl?: string,
+): boolean {
+  return isPluginInstallRoot(candidatePath, env, entryFileUrl) || isEphemeralWorkspaceDir(candidatePath)
+}
+
 /**
  * Resolve the target workspace directory from an AGY hook payload.
  * Returns `null` when no workspace is open (`cwd` and `workspacePaths` are empty
- * or only point to the plugin install root), intentionally avoiding `process.cwd()`.
+ * or only point to ignored plugin/ephemeral scratch roots), intentionally avoiding `process.cwd()`.
  */
 export function resolveHookProjectDir(
   payload: HookWorkspaceHint,
@@ -89,7 +118,7 @@ export function resolveHookProjectDir(
   entryFileUrl?: string,
 ): string | null {
   const fromCwd = payload.cwd?.trim()
-  if (fromCwd && fromCwd.length > 0 && !isPluginInstallRoot(fromCwd, env, entryFileUrl)) {
+  if (fromCwd && fromCwd.length > 0 && !isIgnoredHookWorkspaceDir(fromCwd, env, entryFileUrl)) {
     return fromCwd
   }
 
@@ -97,7 +126,7 @@ export function resolveHookProjectDir(
     for (const rawPath of payload.workspacePaths) {
       if (typeof rawPath !== 'string') continue
       const candidate = rawPath.trim()
-      if (candidate.length > 0 && !isPluginInstallRoot(candidate, env, entryFileUrl)) {
+      if (candidate.length > 0 && !isIgnoredHookWorkspaceDir(candidate, env, entryFileUrl)) {
         return candidate
       }
     }

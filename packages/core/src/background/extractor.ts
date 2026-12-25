@@ -188,6 +188,8 @@ export function buildExtractorSystemPrompt(isGlobalOnly: boolean): string {
         'You are the Magic Memory background Historian & Knowledge Extractor for a software engineering agent.',
         'Do NOT duplicate facts already listed in <existing_project_memory>.',
         'Only extract genuinely durable, high-signal facts (project rules, architecture invariants, hard constraints, exact config values, naming conventions). Keep every <fact> self-contained and concise (<= 240 chars). Never emit global USER_PROFILE facts in a project session.',
+        'NEVER extract unresolved mid-investigation bug symptoms, pre-fix defect descriptions, or transient "not yet implemented" statements that are about to be fixed in the same workflow.',
+        'NEVER store secrets, credentials, raw public server IPs, unredacted corporate/enterprise internal hostnames, or production OAuth client_id tokens.',
       ]
 
   const factsBlock = isGlobalOnly
@@ -507,7 +509,7 @@ export class SessionExtractor {
                 skip_wrong_project: Number(preRes.probabilities.skip_wrong_project.toFixed(3)),
               },
             },
-            { logPath: eventLogPath },
+            { logPath: eventLogPath, dbPath: this.engine.storage.path },
           )
           if (appliedSkip) {
             if (params.advanceWatermark !== false) {
@@ -539,7 +541,7 @@ export class SessionExtractor {
               inputTokens: 0,
               error: preRes.error,
             },
-            { logPath: eventLogPath },
+            { logPath: eventLogPath, dbPath: this.engine.storage.path },
           )
         }
       }
@@ -549,12 +551,18 @@ export class SessionExtractor {
         { provider: cfg.extractor.provider, model: cfg.extractor.model },
         { sessionId, projectId, ...params.llmContext },
       )
-      const existing = this.engine.listMemories({ projectId, scope: isGlobalOnly ? 'global' : 'project', status: 'active', limit: 80 })
+      const existing = this.engine.listMemories({ projectId, scope: isGlobalOnly ? 'global' : 'project', status: 'active', limit: 200 })
+      const sameSessionExisting = isGlobalOnly
+        ? []
+        : existing
+            .filter(m => m.sourceSessionId === sessionId)
+            .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
+      const promptExisting = existing.slice(0, 80)
       const tombstones = this.engine.listTombstones(projectId, MAX_REJECTED_MEMORIES_PROMPT)
       const memoryTag = isGlobalOnly ? 'existing_user_profile' : 'existing_project_memory'
       const promptParts = [
         `<${memoryTag}>`,
-        existing.length === 0 ? '(none)' : existing.map(m => `- [${m.category}] ${escapeXmlText(m.content)}`).join('\n'),
+        promptExisting.length === 0 ? '(none)' : promptExisting.map(m => `- [${m.category}] ${escapeXmlText(m.content)}`).join('\n'),
         `</${memoryTag}>`,
       ]
       if (tombstones.length > 0) {
@@ -599,7 +607,7 @@ export class SessionExtractor {
       let decisionActivePostApplied = false
       const conflictsByFact = new Map<
         (typeof candidateFacts)[number],
-        Array<{ readonly memoryId: number; readonly relation: string }>
+        Array<{ readonly memoryId: number; readonly relation: string; readonly confidence: number }>
       >()
 
       if (bgDecisionEnabled && candidateFacts.length > 0) {
@@ -611,10 +619,29 @@ export class SessionExtractor {
           if (bucket) bucket.push(m)
           else existingByCategory.set(cat, [m])
         }
+        // Build extra peer pool: recent same-session memories (all categories) + lexically related
+        // cross-category peers so mid-session pre-fix facts are never hidden past the top-N cutoff.
+        const extraPeerMap = new Map<number, MemoryRecord>()
+        for (const m of sameSessionExisting.slice(0, 6)) {
+          extraPeerMap.set(m.id, m)
+        }
+        const relatedScored = existing
+          .filter(m => !extraPeerMap.has(m.id))
+          .map(m => ({
+            m,
+            sim: candidateFacts.reduce((best, f) => Math.max(best, computeNearDuplicateSimilarity(f.content, m.content)), 0),
+          }))
+          .filter(x => x.sim >= 0.16)
+          .sort((a, b) => b.sim - a.sim)
+          .slice(0, 6)
+        for (const entry of relatedScored) {
+          extraPeerMap.set(entry.m.id, entry.m)
+        }
 
         const postRes = await this.engine.decisions.evaluateExtractedFacts({
           facts: candidateFacts,
           existingByCategory,
+          extraExistingMemories: Array.from(extraPeerMap.values()),
           projectLabel,
           config: cfg,
           timeoutMs: bgDecisionTimeoutMs,
@@ -694,23 +721,32 @@ export class SessionExtractor {
               conflictCount,
               facts: factDetails,
             },
-            { logPath: eventLogPath },
+            { logPath: eventLogPath, dbPath: this.engine.storage.path },
           )
 
           if (cfg.decision.mode === 'active') {
             decisionActivePostApplied = true
             approvedFacts = nextApproved
             for (const cFact of conflictingFacts) {
-              const sameCatPeers = (existingByCategory.get(cFact.category) ?? []).slice(0, 8)
-              const peerIds = new Set(sameCatPeers.map(m => m.id))
-              const crossCatPeers = existing
-                .filter(m => !peerIds.has(m.id))
+              // Prioritize same-session memories (all categories) + lexically related peers across
+              // all categories + high-importance same-category peers so newly created lower-importance
+              // memories from earlier in the session are never cut off by importance sorting.
+              const peerMap = new Map<number, MemoryRecord>()
+              for (const m of sameSessionExisting.slice(0, 6)) {
+                peerMap.set(m.id, m)
+              }
+              const lexPeers = existing
+                .filter(m => !peerMap.has(m.id))
                 .map(m => ({ m, sim: computeNearDuplicateSimilarity(cFact.content, m.content) }))
-                .filter(x => x.sim >= 0.15)
+                .filter(x => x.sim >= 0.12)
                 .sort((a, b) => b.sim - a.sim)
-                .slice(0, 4)
-                .map(x => x.m)
-              const checkPeers = [...sameCatPeers, ...crossCatPeers]
+                .slice(0, 5)
+              for (const x of lexPeers) peerMap.set(x.m.id, x.m)
+              for (const m of existingByCategory.get(cFact.category) ?? []) {
+                if (peerMap.size >= 14) break
+                if (!peerMap.has(m.id)) peerMap.set(m.id, m)
+              }
+              const checkPeers = Array.from(peerMap.values()).slice(0, 14)
               if (checkPeers.length === 0) continue
 
               const targetRes = await this.engine.decisions.evaluateConflictTargets({
@@ -726,7 +762,11 @@ export class SessionExtractor {
                 if (targetRes.matches.length > 0) {
                   conflictsByFact.set(
                     cFact,
-                    targetRes.matches.map(m => ({ memoryId: m.memoryId, relation: m.relation })),
+                    targetRes.matches.map(m => ({
+                      memoryId: m.memoryId,
+                      relation: m.relation,
+                      confidence: m.confidence,
+                    })),
                   )
                 }
                 appendDecisionEventLog(
@@ -745,7 +785,7 @@ export class SessionExtractor {
                     markedCount: targetRes.matches.length,
                     matches: targetRes.matches.map(m => ({ id: m.memoryId, relation: m.relation, confidence: Number(m.confidence.toFixed(3)) })),
                   },
-                  { logPath: eventLogPath },
+                  { logPath: eventLogPath, dbPath: this.engine.storage.path },
                 )
               } else {
                 appendDecisionEventLog(
@@ -761,7 +801,7 @@ export class SessionExtractor {
                     inputTokens: 0,
                     error: targetRes.error,
                   },
-                  { logPath: eventLogPath },
+                  { logPath: eventLogPath, dbPath: this.engine.storage.path },
                 )
               }
             }
@@ -779,7 +819,7 @@ export class SessionExtractor {
               inputTokens: 0,
               error: postRes.error,
             },
-            { logPath: eventLogPath },
+            { logPath: eventLogPath, dbPath: this.engine.storage.path },
           )
         }
       }
@@ -831,13 +871,18 @@ export class SessionExtractor {
         let factsPromoted = 0
         let factsDeduplicated = preDeduplicatedCount
         const newlyCreatedIds = new Set<number>()
-        const pendingConflictMarks: Array<{
-          readonly oldId: number
-          readonly conflictWithId: number
-          readonly conflictReason: string
-        }> = []
+        const bestConflictByOldId = new Map<
+          number,
+          {
+            readonly oldId: number
+            readonly conflictWithId: number
+            readonly relation: string
+            readonly confidence: number
+            readonly conflictReason: string
+          }
+        >()
+        const actorModel = `${outcome.route.provider}/${outcome.route.model}`
         if (!isGlobalOnly && projectId !== GLOBAL_PROJECT_ID) {
-          const actorModel = `${outcome.route.provider}/${outcome.route.model}`
           for (const fact of finalFacts) {
             if (!VALID_FACT_CATEGORIES.has(fact.category)) continue
             try {
@@ -864,10 +909,14 @@ export class SessionExtractor {
                 const matches = conflictsByFact.get(fact)
                 if (matches) {
                   for (const match of matches) {
-                    if (match.memoryId !== res.memory.id) {
-                      pendingConflictMarks.push({
+                    if (match.memoryId === res.memory.id) continue
+                    const prev = bestConflictByOldId.get(match.memoryId)
+                    if (!prev || match.confidence > prev.confidence) {
+                      bestConflictByOldId.set(match.memoryId, {
                         oldId: match.memoryId,
                         conflictWithId: res.memory.id,
+                        relation: match.relation,
+                        confidence: match.confidence,
                         conflictReason: `${match.relation} by extracted memory #${res.memory.id}`,
                       })
                     }
@@ -878,8 +927,29 @@ export class SessionExtractor {
               }
             } catch { /* ignore oversized or secret-flagged fact */ }
           }
-          for (const mark of pendingConflictMarks) {
+          for (const mark of bestConflictByOldId.values()) {
             if (newlyCreatedIds.has(mark.oldId)) continue
+            const oldMem = this.engine.getMemory(mark.oldId)
+            // When a newer fact in the SAME session supersedes an earlier unpinned mid-session
+            // fact with high confidence, supersede it immediately rather than leaving a zombie
+            // active+conflict entry behind.
+            if (
+              oldMem
+              && oldMem.status === 'active'
+              && !oldMem.pinned
+              && oldMem.sourceSessionId === sessionId
+              && mark.relation === 'supersedes'
+              && mark.confidence >= 0.75
+            ) {
+              const superseded = this.engine.supersedeMemory(mark.oldId, mark.conflictWithId, mark.conflictReason, {
+                actorKind: 'extractor',
+                actorHarness: sourceHarness,
+                actorModel,
+                sessionId,
+                reason: mark.conflictReason,
+              })
+              if (superseded) continue
+            }
             this.engine.updateMemoryMetadata(mark.oldId, {
               verificationState: 'conflict',
               lastVerifiedAt: null,

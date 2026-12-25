@@ -29,7 +29,10 @@ const BOUNDARY_SIG_BYTES = 16
 const CHECKPOINT_BUF = Buffer.from('CHECKPOINT', 'utf8')
 
 const SELF_INJECTED_TAG_RE = /<(?:magic-memory-baseline|memory-recall-hint|memory-updates)\b/i
+const BASELINE_TAG_BUF = Buffer.from('<magic-memory-baseline>', 'utf8')
 const SUBAGENT_MESSAGE_RE = /\[Message\]\s+timestamp=[\s\S]{0,160}\bsender=/i
+const INHERITED_FORK_STEP_THRESHOLD = 10
+const QUOTE_TEXT_BLOCK_RE = /@\[Quote\]\s+is\s+a\s+\[Text Block\]:\s*([\s\S]*?)(?=\n@\[|\n<\/ADDITIONAL_METADATA>|$)/gi
 const COMPACTION_PREFIX = '# Resuming from a compaction'
 const BROWSER_CHECKPOINT_PREFIX = '# Browser Session Checkpoint'
 
@@ -414,6 +417,88 @@ export function inspectTranscriptSessionKind(transcriptPath: string | undefined 
     cached.sessionKind = kind
   }
   return kind
+}
+
+/**
+ * Detect whether a transcript already carries an active `<magic-memory-baseline>` in its
+ * current context window (e.g. a forked session copying parent steps or a Side-Question
+ * branch starting at an inherited `step_index > 10`) so PreInvocation lazy-baseline fallback
+ * avoids injecting a duplicate baseline block.
+ */
+export function inspectTranscriptBaselinePresence(transcriptPath: string | undefined | null): boolean {
+  const resolved = resolveTranscriptWithStat(transcriptPath)
+  if (!resolved || resolved.stat.size === 0) return false
+  try {
+    const idx = syncTranscriptIndex(resolved.resolvedPath, resolved.stat)
+    if (idx.totalLines === 0) return false
+
+    // 1. AGY Side-Question / branch transcripts start at the parent's step_index (e.g. step 282, 992, 995)
+    //    and already inherit the parent conversation's full context including its injected baseline.
+    const firstEnd = Math.min(idx.lineOffsets[1] ?? idx.size, SESSION_KIND_PEEK_BYTES)
+    const firstLine = readRangeSync(resolved.resolvedPath, 0, firstEnd).toString('utf8')
+    const firstObj = parseLineAsRecord(firstLine)
+    const firstStep = firstObj ? asOptionalNumber(firstObj['step_index']) : null
+    if (firstStep !== null && firstStep > INHERITED_FORK_STEP_THRESHOLD) {
+      return true
+    }
+
+    // 2. Forked transcripts copy lines 0..N verbatim from the parent session (including `<magic-memory-baseline>`).
+    //    Scan only from the latest compaction checkpoint (or start of file, capped at 256 KB).
+    const scanStartLine = idx.compactions.length > 0
+      ? idx.compactions[idx.compactions.length - 1]!.lineIndex + 1
+      : 0
+    const startByte = idx.lineOffsets[Math.min(scanStartLine, idx.totalLines)] ?? 0
+    const scanLen = Math.min(idx.size - startByte, 262_144)
+    if (scanLen <= 0) return false
+    const buf = readRangeSync(resolved.resolvedPath, startByte, scanLen)
+    return buf.indexOf(BASELINE_TAG_BUF) !== -1
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Extract a concise quoted snippet from `<ADDITIONAL_METADATA>` in the latest `USER_INPUT`
+ * line when the user's prompt references `@[Quote]`, so Auto-Search retains domain keywords
+ * instead of degrading to empty pronoun queries like "explain this flow".
+ */
+export function extractLatestQuotedContext(
+  transcriptPath: string | undefined | null,
+  maxChars = 220,
+): string {
+  const resolved = resolveTranscriptWithStat(transcriptPath)
+  if (!resolved || resolved.stat.size === 0 || maxChars <= 0) return ''
+  try {
+    const idx = syncTranscriptIndex(resolved.resolvedPath, resolved.stat)
+    if (idx.totalLines === 0) return ''
+    const minLine = Math.max(0, idx.totalLines - 12)
+    for (let li = idx.totalLines - 1; li >= minLine; li--) {
+      const startByte = idx.lineOffsets[li] ?? 0
+      const endByte = idx.lineOffsets[li + 1] ?? idx.size
+      const len = endByte - startByte
+      if (len <= 0 || len > 512_000) continue
+      const rawLine = readRangeSync(resolved.resolvedPath, startByte, len).toString('utf8')
+      if (!rawLine.includes('USER_INPUT') || !rawLine.includes('@[Quote]')) continue
+      const obj = parseLineAsRecord(rawLine)
+      if (!obj || obj['type'] !== 'USER_INPUT' || typeof obj['content'] !== 'string') continue
+      const metaMatch = /<ADDITIONAL_METADATA\b[^>]*>([\s\S]*?)(?:<\/ADDITIONAL_METADATA>|$)/i.exec(obj['content'])
+      if (!metaMatch?.[1]) return ''
+      const snippets: string[] = []
+      QUOTE_TEXT_BLOCK_RE.lastIndex = 0
+      let m: RegExpExecArray | null
+      while ((m = QUOTE_TEXT_BLOCK_RE.exec(metaMatch[1])) !== null) {
+        const cleaned = (m[1] ?? '').replace(/\s+/g, ' ').trim()
+        if (cleaned) snippets.push(cleaned)
+        if (snippets.join(' ').length >= maxChars) break
+      }
+      if (snippets.length === 0) return ''
+      const joined = snippets.join(' ')
+      return joined.length <= maxChars ? joined : joined.slice(0, maxChars).trimEnd()
+    }
+    return ''
+  } catch {
+    return ''
+  }
 }
 
 export function isSelfInjectedMemoryText(text: string): boolean {

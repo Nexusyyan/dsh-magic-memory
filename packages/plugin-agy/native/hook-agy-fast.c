@@ -42,8 +42,8 @@
 #define PIPE_INLINE_LIMIT 16384
 #define MAX_UNIX_SUN_PATH_BYTES 96
 #define DAEMON_SEND_TIMEOUT_SEC 2
-#define DAEMON_READ_TIMEOUT_SEC 3
-#define DAEMON_READ_TIMEOUT_MS 3000
+#define DAEMON_READ_TIMEOUT_SEC 6
+#define DAEMON_READ_TIMEOUT_MS 6000
 
 static void write_all(int fd, const char *buf, size_t len) {
   size_t off = 0;

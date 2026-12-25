@@ -31,7 +31,7 @@ import {
   type MemoryEngine,
 } from '@magic-memory/core'
 
-export const DEFAULT_HOOK_REQUEST_TIMEOUT_MS = 2_500
+export const DEFAULT_HOOK_REQUEST_TIMEOUT_MS = 5_500
 export const MAX_UNIX_SUN_PATH_BYTES = 96
 export const HOOK_SOCKET_CORE_VERSION = '0.3.0'
 

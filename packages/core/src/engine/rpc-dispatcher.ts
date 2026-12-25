@@ -429,7 +429,11 @@ async function dispatchMagicMemoryActionInner(
       case 'decision.stats': {
         const rawHours = finiteNum(body['windowHours'])
         const windowHours = rawHours !== undefined ? Math.max(1, Math.min(168, Math.round(rawHours))) : 24
-        return ok(summarizeDecisionEventLog({ windowHours, mode: engine.getConfig().decision.mode }))
+        return ok(summarizeDecisionEventLog({
+          windowHours,
+          dbPath: engine.storage.path,
+          mode: engine.getConfig().decision.mode,
+        }))
       }
       case 'settings.get':
         return ok(await engine.getSettingsState())

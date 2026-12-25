@@ -470,7 +470,7 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
             wouldSkipLlm: isClean,
             skipped: appliedSkip,
           },
-          { logPath: eventLogPath },
+          { logPath: eventLogPath, dbPath: engine.storage.path },
         )
         if (appliedSkip) {
           totalScanned += chunk.length
@@ -491,7 +491,7 @@ async function runCurateTask(params: Omit<DreamTaskParams, 'taskName'>): Promise
             inputTokens: 0,
             error: preRes.error,
           },
-          { logPath: eventLogPath },
+          { logPath: eventLogPath, dbPath: engine.storage.path },
         )
       }
     }
@@ -788,6 +788,8 @@ async function runAuditTask(params: Omit<DreamTaskParams, 'taskName'>): Promise<
     '4. Scope & Hygiene: Is it ephemeral noise (CI run IDs, test counts, PIDs, /tmp paths, generic boilerplate), leaked secret/public IP, wrong category, or belonging exclusively to a sibling project?',
     'Safety rules:',
     '- NEVER archive pinned memories or critical PROJECT_RULES / global safety redlines; if one appears outdated or contradictory, emit action="stale" or action="conflict" instead.',
+    '- NEVER archive a durable operational pitfall or cross-tool constraint solely because it references a companion CLI/tool from a sibling project; keep it verified unless it is demonstrably false or obsolete.',
+    '- Do NOT mark memories stale solely because a repository folder was renamed when the underlying architecture/rules remain valid.',
     '- Only emit action="update" when fixing a genuine error, wrong category, or excessive verbosity without losing concrete constraints/values.',
     '- Emit EXACTLY ONE <verdict> for EVERY memory id in <batch_to_audit>.',
     'Return ONLY valid XML matching:',

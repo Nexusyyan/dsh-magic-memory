@@ -21,11 +21,12 @@ import { GLOBAL_PROJECT_ID, type DecisionMode, type HarnessId, type UnifiedSearc
 
 export const AUTO_SEARCH_EMBEDDING_TIMEOUT_MS = 4_000
 export const AUTO_SEARCH_DECISION_TIMEOUT_MS = 3_000
-export const AUTO_SEARCH_DEFAULT_MAX_LATENCY_MS = 1_500
+export const AUTO_SEARCH_DEFAULT_MAX_LATENCY_MS = 4_000
 export const AUTO_SEARCH_DECISION_MAX_CANDIDATES = 6
 export const AUTO_SEARCH_DECISION_NOISE_FLOOR = 0.18
 export const AUTO_SEARCH_CROSS_PROJECT_DECISION_MIN_PROB = 0.6
-export const AUTO_SEARCH_SAME_SESSION_PENALTY = 0.07
+export const AUTO_SEARCH_SAME_SESSION_PENALTY = 0.18
+export const AUTO_SEARCH_PRE_COMPACTION_EPISODE_GRACE_MS = 30 * 60_000
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_BUMP = 0.04
 export const AUTO_SEARCH_CROSS_PROJECT_THRESHOLD_CAP = 0.64
 
@@ -319,28 +320,40 @@ export async function runAutoSearchRecall(
   const breaker = params.circuitBreaker ?? getProviderCircuitBreaker(engine)
 
   try {
+    const useCrossProject = params.isGlobalOnly === true || params.isContainerDir === true
+    const decisionEnabled =
+      cfg.decision.mode !== 'off'
+      && cfg.decision.autoSearchGate
+      && engine.decisions.isConfigured(cfg)
+
     const embeddingConfigured = cfg.embedding.provider !== 'off' && engine.embeddings.isConfigured(cfg.embedding)
     const embeddingCircuitOpen = embeddingConfigured && breaker.isOpen('embedding')
     const remForEmbed = remainingBudgetMs()
     const attemptEmbedding = embeddingConfigured && !embeddingCircuitOpen && remForEmbed > 0 && !effectiveSignal?.aborted
+
+    // Reserve dedicated budget for Decision 2 when both remote channels are active so a slow
+    // embedding call cannot starve Decision 2 on the shared hot-path budget.
+    const reservedForDecisionMs =
+      decisionEnabled && hasLatencyBudget && totalBudgetMs >= 1_000
+        ? Math.min(1_600, Math.floor(totalBudgetMs * 0.45))
+        : 0
+    const embedCapMs =
+      reservedForDecisionMs > 0
+        ? Math.max(400, remForEmbed - reservedForDecisionMs)
+        : remForEmbed
 
     const searchConfig: ResolvedConfig = attemptEmbedding
       ? {
           ...cfg,
           embedding: {
             ...cfg.embedding,
-            timeoutMs: Math.max(10, Math.min(cfg.embedding.timeoutMs, maxEmbedTimeoutMs, remForEmbed)),
+            timeoutMs: Math.max(10, Math.min(cfg.embedding.timeoutMs, maxEmbedTimeoutMs, embedCapMs)),
           },
         }
       : { ...cfg, embedding: { ...cfg.embedding, provider: 'off' } }
 
-    const useCrossProject = params.isGlobalOnly === true || params.isContainerDir === true
-    const decisionEnabled =
-      cfg.decision.mode !== 'off'
-      && cfg.decision.autoSearchGate
-      && engine.decisions.isConfigured(cfg)
     const searchLimit = decisionEnabled
-      ? Math.min(12, Math.max(8, cfg.autoSearch.maxHints * 3))
+      ? Math.min(16, Math.max(12, cfg.autoSearch.maxHints * 4))
       : cfg.autoSearch.maxHints
 
     const searchRes = await engine.searchEngine.search(
@@ -376,9 +389,20 @@ export async function runAutoSearchRecall(
       : cfg.autoSearch.scoreThreshold
 
     // Never silently push confirmed-conflict memories into automatic prompt recall hints.
-    const recallCandidates = searchRes.hits.filter(
-      hit => !(hit.source === 'memory' && hit.verificationState === 'conflict'),
-    )
+    // Also suppress same-session episodes created right before a recent compaction since the
+    // compaction checkpoint summary itself already covers that immediate pre-compaction window.
+    const recallCandidates = searchRes.hits.filter(hit => {
+      if (hit.source === 'memory' && hit.verificationState === 'conflict') return false
+      if (
+        hit.source === 'episode'
+        && sessionVisibleSinceMs !== undefined
+        && hit.sessionId === params.sessionId
+        && hit.createdAt >= sessionVisibleSinceMs - AUTO_SEARCH_PRE_COMPACTION_EPISODE_GRACE_MS
+      ) {
+        return false
+      }
+      return true
+    })
 
     const baselineGate = evaluateAutoSearchGate(recallCandidates, {
       scoreThreshold: effectiveThreshold,
@@ -392,6 +416,33 @@ export async function runAutoSearchRecall(
 
     const decisionCircuitOpen = decisionEnabled && breaker.isOpen('decision')
     const remForDecision = remainingBudgetMs()
+    const eventLogPath = params.decisionLogPath ?? params.shadowLogPath
+
+    if (
+      decisionEnabled
+      && recallCandidates.length > 0
+      && (decisionCircuitOpen || effectiveSignal?.aborted || remForDecision < 25)
+    ) {
+      const skipErr = decisionCircuitOpen
+        ? 'Decision 2 circuit breaker open'
+        : `Auto-Search hot-path latency budget (${totalBudgetMs}ms) exhausted before Decision 2`
+      appendDecisionEventLog(
+        {
+          stage: 'auto-search',
+          mode: cfg.decision.mode,
+          ok: false,
+          fallbackUsed: true,
+          crossProject: useCrossProject,
+          projectId: params.projectId,
+          sessionId: params.sessionId,
+          queryLength: query.length,
+          latencyMs: Date.now() - startedAt,
+          inputTokens: 0,
+          error: skipErr,
+        },
+        { logPath: eventLogPath, dbPath: engine.storage.path },
+      )
+    }
 
     if (
       decisionEnabled
@@ -410,13 +461,38 @@ export async function runAutoSearchRecall(
         && baselineGate.qualifiedHits.length === 0
         && topScore < AUTO_SEARCH_DECISION_NOISE_FLOOR
 
-      const pruned = skipPureNoise
+      const eligible = skipPureNoise
         ? []
-        : throttled
-            .filter((hit, idx) => idx < 2 || hit.score >= AUTO_SEARCH_DECISION_NOISE_FLOOR)
-            .slice(0, AUTO_SEARCH_DECISION_MAX_CANDIDATES)
-      const candidates = pruned
-      const eventLogPath = params.decisionLogPath ?? params.shadowLogPath
+        : throttled.filter((hit, idx) => idx < 2 || hit.score >= AUTO_SEARCH_DECISION_NOISE_FLOOR)
+      // Cross-lingual protection: when vector search is active, reserve up to 2 seats in the
+      // Decision 2 slate for top pure-semantic hits (bm25Score === 0) so irrelevant lexical matches
+      // in one language cannot crowd out relevant semantic memories written in another language.
+      let candidates: UnifiedSearchHit[]
+      if (searchRes.usedVectorSearch && eligible.length > AUTO_SEARCH_DECISION_MAX_CANDIDATES) {
+        const primaryCap = Math.max(1, AUTO_SEARCH_DECISION_MAX_CANDIDATES - 2)
+        const chosen: UnifiedSearchHit[] = eligible.slice(0, primaryCap)
+        const chosenKeys = new Set(chosen.map(h => `${h.source}:${h.id}`))
+        const semanticBonus = eligible
+          .slice(primaryCap)
+          .filter(h => !chosenKeys.has(`${h.source}:${h.id}`) && (h.bm25Score ?? 0) === 0 && (h.vectorScore ?? 0) > 0)
+          .sort((a, b) => (b.vectorScore ?? 0) - (a.vectorScore ?? 0) || b.score - a.score)
+          .slice(0, 2)
+        for (const hit of semanticBonus) {
+          chosen.push(hit)
+          chosenKeys.add(`${hit.source}:${hit.id}`)
+        }
+        for (const hit of eligible.slice(primaryCap)) {
+          if (chosen.length >= AUTO_SEARCH_DECISION_MAX_CANDIDATES) break
+          const k = `${hit.source}:${hit.id}`
+          if (!chosenKeys.has(k)) {
+            chosen.push(hit)
+            chosenKeys.add(k)
+          }
+        }
+        candidates = chosen
+      } else {
+        candidates = eligible.slice(0, AUTO_SEARCH_DECISION_MAX_CANDIDATES)
+      }
 
       if (candidates.length > 0) {
         const projectRecord = params.projectId !== GLOBAL_PROJECT_ID ? engine.getProject(params.projectId) : null
@@ -498,7 +574,7 @@ export async function runAutoSearchRecall(
                 }
               }),
             },
-            { logPath: eventLogPath },
+            { logPath: eventLogPath, dbPath: engine.storage.path },
           )
 
           if (cfg.decision.mode === 'active') {
@@ -524,7 +600,7 @@ export async function runAutoSearchRecall(
               inputTokens: 0,
               error: redactSecrets(decRes.error),
             },
-            { logPath: eventLogPath },
+            { logPath: eventLogPath, dbPath: engine.storage.path },
           )
         }
       }

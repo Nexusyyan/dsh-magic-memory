@@ -34,8 +34,9 @@ import {
 
 const MAX_DECISION_LOG_BYTES = 5 * 1024 * 1024
 const MAX_CANDIDATE_SNIPPET_CHARS = 200
-const MAX_EXISTING_PER_CATEGORY = 8
-const MAX_EXISTING_FOR_WRITE_GATE = 12
+const MAX_EXISTING_PER_CATEGORY = 12
+const MAX_EXISTING_FOR_WRITE_GATE = 14
+const MAX_EXTRA_EXISTING_POST_GATE = 10
 const MAX_FACTS_PER_POST_GATE = 16
 const MAX_TRANSCRIPT_PRE_GATE_CHARS = 36_000
 const MAX_RECENT_TELEMETRY_EVENTS = 10
@@ -317,6 +318,20 @@ export function resolveDecisionEventLogPath(env: NodeJS.ProcessEnv = process.env
   return join(resolveSharedHomeDir(env), 'logs', 'decision-events.jsonl')
 }
 
+/**
+ * Resolve a profile-isolated `decision-events.jsonl` path for a given SQLite `dbPath`.
+ * Returns `null` for `:memory:` databases so unit tests never pollute the live user profile.
+ */
+export function resolveDecisionEventLogPathForDb(
+  dbPath: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const trimmed = dbPath?.trim()
+  if (!trimmed) return resolveDecisionEventLogPath(env)
+  if (trimmed === ':memory:' || trimmed.startsWith('file::memory:')) return null
+  return join(dirname(trimmed), 'logs', 'decision-events.jsonl')
+}
+
 /** Backward-compatible alias for `resolveDecisionEventLogPath`. */
 export function resolveDecisionShadowLogPath(env: NodeJS.ProcessEnv = process.env): string {
   return resolveDecisionEventLogPath(env)
@@ -325,10 +340,15 @@ export function resolveDecisionShadowLogPath(env: NodeJS.ProcessEnv = process.en
 /** Best-effort append of a structured Decision telemetry record; rotates above 5 MiB and never throws. */
 export function appendDecisionEventLog(
   entry: Record<string, unknown>,
-  options: { readonly logPath?: string; readonly env?: NodeJS.ProcessEnv } = {},
+  options: { readonly logPath?: string; readonly dbPath?: string; readonly env?: NodeJS.ProcessEnv } = {},
 ): void {
   try {
-    const logPath = options.logPath ?? resolveDecisionEventLogPath(options.env)
+    const logPath = options.logPath ?? (
+      options.dbPath !== undefined
+        ? resolveDecisionEventLogPathForDb(options.dbPath, options.env)
+        : resolveDecisionEventLogPath(options.env)
+    )
+    if (!logPath) return
     mkdirSync(dirname(logPath), { recursive: true })
     if (existsSync(logPath)) {
       const size = statSync(logPath).size
@@ -414,22 +434,30 @@ export function summarizeDecisionEventLog(
   options: {
     readonly windowHours?: number
     readonly logPath?: string
+    readonly dbPath?: string
     readonly env?: NodeJS.ProcessEnv
     readonly now?: number
     readonly mode?: DecisionMode
   } = {},
 ): DecisionTelemetrySummary {
   const windowHours = Math.max(1, Math.min(168, Math.round(options.windowHours ?? 24)))
-  const logPath = options.logPath ?? resolveDecisionEventLogPath(options.env)
+  const resolvedLogPath = options.logPath ?? (
+    options.dbPath !== undefined
+      ? resolveDecisionEventLogPathForDb(options.dbPath, options.env)
+      : resolveDecisionEventLogPath(options.env)
+  )
+  const logPath = resolvedLogPath ?? ''
   const now = options.now ?? Date.now()
   const cutoffMs = now - windowHours * 3_600_000
 
   const filesToRead: string[] = []
-  const rotatedPath = `${logPath}.1`
-  try {
-    if (existsSync(rotatedPath) && statSync(rotatedPath).mtimeMs >= cutoffMs) filesToRead.push(rotatedPath)
-  } catch { /* ignore stat errors */ }
-  if (existsSync(logPath)) filesToRead.push(logPath)
+  if (logPath) {
+    const rotatedPath = `${logPath}.1`
+    try {
+      if (existsSync(rotatedPath) && statSync(rotatedPath).mtimeMs >= cutoffMs) filesToRead.push(rotatedPath)
+    } catch { /* ignore stat errors */ }
+    if (existsSync(logPath)) filesToRead.push(logPath)
+  }
 
   let totalCalls = 0
   let okCalls = 0
@@ -1164,6 +1192,7 @@ export class DecisionClient {
   async evaluateExtractedFacts(params: {
     readonly facts: readonly { readonly category: ProjectMemoryCategory; readonly content: string }[]
     readonly existingByCategory: ReadonlyMap<ProjectMemoryCategory, readonly MemoryRecord[]>
+    readonly extraExistingMemories?: readonly MemoryRecord[]
     readonly projectLabel: string
     readonly config: DecisionConfigSlice
     readonly timeoutMs?: number
@@ -1182,11 +1211,28 @@ export class DecisionClient {
     }
 
     const existingLines: string[] = []
+    const seenExistingIds = new Set<number>()
+    // Prioritize recent same-session and cross-category related peers FIRST so newly extracted
+    // facts from earlier in the same session are never sliced out behind older high-importance rows.
+    if (params.extraExistingMemories) {
+      let extraAdded = 0
+      for (const m of params.extraExistingMemories) {
+        if (extraAdded >= MAX_EXTRA_EXISTING_POST_GATE) break
+        if (seenExistingIds.has(m.id)) continue
+        seenExistingIds.add(m.id)
+        existingLines.push(`- [#${m.id}] [${m.category}] ${compactText(m.content, 240)}`)
+        extraAdded += 1
+      }
+    }
     const touchedCategories = new Set(cappedFacts.map(f => f.category))
     for (const cat of touchedCategories) {
-      const items = (params.existingByCategory.get(cat) ?? []).slice(0, MAX_EXISTING_PER_CATEGORY)
-      for (const m of items) {
+      let catAdded = 0
+      for (const m of params.existingByCategory.get(cat) ?? []) {
+        if (catAdded >= MAX_EXISTING_PER_CATEGORY) break
+        if (seenExistingIds.has(m.id)) continue
+        seenExistingIds.add(m.id)
         existingLines.push(`- [#${m.id}] [${m.category}] ${compactText(m.content, 240)}`)
+        catAdded += 1
       }
     }
 
@@ -1220,11 +1266,11 @@ export class DecisionClient {
       'Quality choices (fN_quality):',
       '- keep: Genuinely durable, high-signal, non-sensitive project rule, architectural invariant, constraint, config value, or naming convention not already covered in <existing_memories>.',
       '- duplicate: Already semantically covered or duplicated by an entry in <existing_memories>.',
-      '- noise: Ephemeral session noise (transient test counts, build durations, CI run IDs, commit hashes, temporary PIDs/paths, one-off debugging logs, or generic global workflow boilerplate).',
-      '- sensitive: Exposes sensitive secrets, raw API keys, tokens, passwords, private keys, personal account IDs, or non-overlay public server IP addresses.',
+      '- noise: Ephemeral session noise (transient test counts, build durations, CI run IDs, commit hashes, temporary PIDs/paths, unresolved mid-investigation bug diagnoses or transient "not yet implemented" statements, one-off debugging logs, or generic global workflow boilerplate).',
+      '- sensitive: Exposes sensitive secrets, raw API keys, tokens, passwords, private keys, unredacted internal corporate/enterprise hostnames or production OAuth client_id credentials, personal account IDs, or non-overlay public server IP addresses.',
       'Conflict choices (fN_conflict):',
       '- compatible: Does not contradict existing rules or configuration values in <existing_memories>.',
-      '- conflict: Directly contradicts or supersedes an existing rule or configuration value in <existing_memories>.',
+      '- conflict: Directly contradicts, fixes, or supersedes an existing rule, architecture fact, bug description, or configuration value in <existing_memories> (even across different categories).',
       '</rubric>',
       '',
       '<existing_memories>',

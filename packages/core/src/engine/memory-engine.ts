@@ -183,6 +183,7 @@ export class MemoryEngine {
   revertMemory(...args: Parameters<MemoryStore['revertMemory']>) { return this.store.revertMemory(...args) }
   unmergeMemory(...args: Parameters<MemoryStore['unmergeMemory']>) { return this.store.unmergeMemory(...args) }
   resolveConflict(...args: Parameters<MemoryStore['resolveConflict']>) { return this.store.resolveConflict(...args) }
+  supersedeMemory(...args: Parameters<MemoryStore['supersedeMemory']>) { return this.store.supersedeMemory(...args) }
   updateMemoryMetadata(...args: Parameters<MemoryStore['updateMemoryMetadata']>) { return this.store.updateMemoryMetadata(...args) }
   recordEpisode(...args: Parameters<MemoryStore['recordEpisode']>) { return this.store.recordEpisode(...args) }
   listEpisodes(...args: Parameters<MemoryStore['listEpisodes']>) { return this.store.listEpisodes(...args) }
@@ -190,6 +191,8 @@ export class MemoryEngine {
   recordSessionHighlight(...args: Parameters<MemoryStore['recordSessionHighlight']>) { this.store.recordSessionHighlight(...args) }
   getSessionState(...args: Parameters<MemoryStore['getSessionState']>) { return this.store.getSessionState(...args) }
   getLatestSessionState(...args: Parameters<MemoryStore['getLatestSessionState']>) { return this.store.getLatestSessionState(...args) }
+  listRecentSessionStates(...args: Parameters<MemoryStore['listRecentSessionStates']>) { return this.store.listRecentSessionStates(...args) }
+  addInjectedMemoryIds(...args: Parameters<MemoryStore['addInjectedMemoryIds']>) { return this.store.addInjectedMemoryIds(...args) }
   ensureSessionState(...args: Parameters<MemoryStore['ensureSessionState']>) { return this.store.ensureSessionState(...args) }
   updateSessionState(...args: Parameters<MemoryStore['updateSessionState']>) { return this.store.updateSessionState(...args) }
 

@@ -34,6 +34,8 @@ export * from './tools/memory-tools.js'
 export * from './hooks/injection-coordinator.js'
 export * from './hooks/agy-transcript-parser.js'
 export {
+  isEphemeralWorkspaceDir,
+  isIgnoredHookWorkspaceDir,
   isPluginInstallRoot,
   resolveHookProjectDir,
   type HookWorkspaceHint,

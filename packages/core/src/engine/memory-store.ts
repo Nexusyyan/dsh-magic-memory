@@ -1207,14 +1207,106 @@ export class MemoryStore {
     return row ? mapSessionStateRow(row) : null
   }
 
-  getLatestSessionState(options: { readonly sourceHarness?: HarnessId; readonly excludeSubagents?: boolean } = {}): SessionTelemetryState | null {
+  getLatestSessionState(options: { readonly sourceHarness?: HarnessId; readonly excludeSubagents?: boolean; readonly projectId?: string } = {}): SessionTelemetryState | null {
     const where: string[] = []
     const params: (string | number)[] = []
     if (options.sourceHarness) { where.push('source_harness = ?'); params.push(options.sourceHarness) }
+    if (options.projectId) { where.push('project_id = ?'); params.push(options.projectId) }
     if (options.excludeSubagents !== false) where.push('is_subagent = 0')
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
     const row = this.storage.db.prepare(`SELECT * FROM session_memory_state ${clause} ORDER BY updated_at DESC LIMIT 1`).get(...params) as SqlRow | undefined
     return row ? mapSessionStateRow(row) : null
+  }
+
+  listRecentSessionStates(options: {
+    readonly sourceHarness?: HarnessId
+    readonly excludeSubagents?: boolean
+    readonly projectId?: string
+    readonly withinMs?: number
+    readonly limit?: number
+    readonly now?: number
+  } = {}): SessionTelemetryState[] {
+    const where: string[] = []
+    const params: (string | number)[] = []
+    if (options.sourceHarness) { where.push('source_harness = ?'); params.push(options.sourceHarness) }
+    if (options.projectId) { where.push('project_id = ?'); params.push(options.projectId) }
+    if (options.excludeSubagents !== false) where.push('is_subagent = 0')
+    if (typeof options.withinMs === 'number' && Number.isFinite(options.withinMs) && options.withinMs > 0) {
+      const cutoff = (options.now ?? Date.now()) - Math.round(options.withinMs)
+      where.push('updated_at >= ?')
+      params.push(cutoff)
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+    const limit = Math.max(1, Math.min(50, Math.round(options.limit ?? 10)))
+    const rows = this.storage.db
+      .prepare(`SELECT * FROM session_memory_state ${clause} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, limit) as SqlRow[]
+    return rows.map(mapSessionStateRow)
+  }
+
+  /**
+   * Append memory IDs accessed or authored via MCP tools (`get`/`write`/`update`) into an
+   * existing session's `injected_memory_ids_json` without bumping `updated_at` so Auto-Search
+   * does not self-echo memories already brought into the active conversation context.
+   */
+  addInjectedMemoryIds(sessionId: string, memoryIds: readonly number[]): void {
+    if (this.storage.readOnly || !sessionId || memoryIds.length === 0) return
+    const validIds = memoryIds.filter(id => Number.isInteger(id) && id > 0)
+    if (validIds.length === 0) return
+    this.storage.transaction(() => {
+      const existing = this.getSessionState(sessionId)
+      if (!existing) return
+      const merged = Array.from(new Set([...existing.injectedMemoryIds, ...validIds]))
+      if (merged.length === existing.injectedMemoryIds.length) return
+      const capped = merged.length > 400 ? merged.slice(-400) : merged
+      this.storage.db
+        .prepare('UPDATE session_memory_state SET injected_memory_ids_json = ? WHERE session_id = ?')
+        .run(JSON.stringify(capped), sessionId)
+    })
+  }
+
+  /**
+   * Atomically supersede an active unpinned memory replaced by a newer record (e.g. when a
+   * mid-session pre-fix diagnosis is superseded by the verified fix within the same session).
+   */
+  supersedeMemory(
+    oldId: number,
+    supersededById: number,
+    reason: string,
+    actor?: MutationActor,
+  ): MemoryRecord | null {
+    if (this.storage.readOnly || oldId === supersededById) return null
+    const now = Date.now()
+    return this.storage.transaction(() => {
+      const existing = this.getMemory(oldId)
+      if (!existing || existing.status !== 'active' || existing.pinned) return null
+      this.storage.db
+        .prepare(
+          `UPDATE memories
+           SET status = 'superseded', superseded_by_id = ?,
+               verification_state = 'unverified', conflict_with_id = NULL, conflict_reason = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(supersededById, now, existing.id)
+      this.syncMemoryFts(existing.id, existing.projectId, existing.category, '', 'superseded')
+      this.deps.embeddings.enqueueVectorJob('memory', existing.id, existing.contentHash, 'delete', now)
+      recordMemoryRevisionInTx(this.storage.db, {
+        memoryId: existing.id,
+        projectId: existing.projectId,
+        op: 'resolve_conflict',
+        prev: snapshotMemoryFields(existing),
+        next: { ...snapshotMemoryFields(existing), status: 'superseded' },
+        actor,
+        defaultActorKind: 'extractor',
+        defaultActorHarness: this.deps.defaultHarness,
+        sourceIds: [supersededById],
+        reason,
+        createdAt: now,
+      })
+      this.touchProject(existing.projectId, now)
+      return this.getMemory(existing.id)
+    })
   }
 
   ensureSessionState(sessionId: string, projectId: string, isSubagent: boolean, sourceHarness?: HarnessId): SessionTelemetryState {

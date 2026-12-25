@@ -31,7 +31,7 @@ import (
 const (
 	maxStdinBytes       = 2 * 1024 * 1024
 	maxRespBytes        = 4 * 1024 * 1024
-	daemonIOTimeout     = 3 * time.Second
+	daemonIOTimeout     = 6 * time.Second
 	nodeFallbackTimeout = 10 * time.Second
 	errorPipeBusy       = syscall.Errno(231)
 )

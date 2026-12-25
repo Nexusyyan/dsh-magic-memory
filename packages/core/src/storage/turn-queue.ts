@@ -126,16 +126,25 @@ export class TurnQueueManager {
   }
 
   /** Atomically claim one partition-scoped batch ordered by `attempt_count ASC, id ASC`, isolating poison pills (`attempt_count >= 3`) to `LIMIT 1`. */
-  claimBatch(options: { readonly batchSize?: number; readonly leaseMs?: number; readonly now?: number } = {}): BatchClaim | null {
+  claimBatch(options: {
+    readonly batchSize?: number
+    readonly leaseMs?: number
+    readonly now?: number
+    readonly excludeSessionIds?: readonly string[]
+  } = {}): BatchClaim | null {
     const now = options.now ?? Date.now()
     const batchSize = Math.max(1, Math.min(100, options.batchSize ?? DEFAULT_BATCH_SIZE))
     const leaseMs = Math.max(10_000, options.leaseMs ?? DEFAULT_CLAIM_LEASE_MS)
+    const excluded = options.excludeSessionIds?.filter(s => s.length > 0) ?? []
 
     return this.storage.transaction(() => {
       this.reclaimExpiredLeasesInTx(now)
+      const excludeClause = excluded.length > 0
+        ? ` AND session_id NOT IN (${excluded.map(() => '?').join(', ')})`
+        : ''
       const seed = this.storage.db
-        .prepare("SELECT * FROM turn_queue WHERE status = 'pending' ORDER BY attempt_count ASC, id ASC LIMIT 1")
-        .get() as Record<string, unknown> | undefined
+        .prepare(`SELECT * FROM turn_queue WHERE status = 'pending'${excludeClause} ORDER BY attempt_count ASC, id ASC LIMIT 1`)
+        .get(...excluded) as Record<string, unknown> | undefined
       if (!seed) return null
 
       const isolateSingle = Number(seed['attempt_count'] ?? 0) >= RETRY_SPLIT_AFTER
@@ -216,6 +225,21 @@ export class TurnQueueManager {
       )
       return { acknowledged, deferredToPending }
     })
+  }
+
+  /**
+   * Release a claimed batch cleanly back to `pending` without counting it as a failure
+   * (restoring `attempt_count`), e.g. when the owning session is still actively executing tools.
+   */
+  deferBatch(batchId: string, leaseToken: string): number {
+    return this.storage.transaction(() => Number(
+      this.storage.db.prepare(
+        `UPDATE turn_queue
+         SET status = 'pending', batch_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+             attempt_count = MAX(0, attempt_count - 1)
+         WHERE batch_id = ? AND lease_token = ? AND status = 'claimed'`,
+      ).run(batchId, leaseToken).changes,
+    ))
   }
 
   releaseBatch(batchId: string, leaseToken: string, errorMessage: string, maxAttempts: number = MAX_TURN_ATTEMPTS): { releasedToPending: number; markedFailed: number } {

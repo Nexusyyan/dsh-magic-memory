@@ -37,7 +37,11 @@ const MAX_ARCH_ITEMS = 3
 const MIN_CONSTRAINTS_FLOOR = 3
 const MIN_ARCH_FLOOR = 2
 const MAX_PROJECT_ITEMS = 12
-const MAX_ITEM_CHARS = 360
+const MAX_ITEM_CHARS = 420
+const MAX_SMALL_PROJECT_ITEM_CHARS = 650
+const SMALL_PROJECT_ITEM_THRESHOLD = 4
+const MAX_AUTO_SEARCH_MEMORY_SNIPPET_CHARS = 320
+const MAX_AUTO_SEARCH_EPISODE_SNIPPET_CHARS = 240
 
 const BASELINE_FOOTER =
   '<!-- Only high-priority rules/constraints are preloaded above. Call `ctx_search` for architecture, config, or historical details. If any `[#id]` memory above is outdated, wrong, or duplicated, immediately call `ctx_memory` (`action: "update" | "archive" | "merge"`). -->'
@@ -160,15 +164,51 @@ export function effectiveAutoSearchPromptLength(text: string): number {
   return Math.round(weighted)
 }
 
+const FENCED_CODE_BLOCK_RE = /```[\s\S]*?```/g
+const STACK_TRACE_LINE_RE = /^\s*(?:Traceback \(most recent call last\):|File "[^"]+", line \d+|at\s+[^\n]+\([^)\n]+:\d+:\d+\)|SyntaxError:|TypeError:|ReferenceError:|Error:)/i
+
+function stripPastedLogsAndMinifiedCode(raw: string): string {
+  let working = raw
+  // If fenced code blocks exist alongside natural-language prose, drop the code blocks so
+  // pasted logs/JSON/snippets do not hijack Auto-Search keywords.
+  if (working.includes('```')) {
+    const withoutFences = working.replace(FENCED_CODE_BLOCK_RE, ' ').trim()
+    if (effectiveAutoSearchPromptLength(withoutFences) >= 10) {
+      working = withoutFences
+    }
+  }
+  const lines = working.split(/\r?\n/)
+  if (lines.length <= 1) {
+    const single = lines[0]?.trim() ?? ''
+    if (single.length >= 240) {
+      const wsCount = (single.match(/\s/g) ?? []).length
+      if (wsCount / single.length < 0.03) return ''
+    }
+    return working
+  }
+  const kept: string[] = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (STACK_TRACE_LINE_RE.test(trimmed)) continue
+    if (trimmed.length >= 240) {
+      const wsCount = (trimmed.match(/\s/g) ?? []).length
+      if (wsCount / trimmed.length < 0.03) continue
+    }
+    kept.push(trimmed)
+  }
+  return kept.length > 0 ? kept.join(' ') : working
+}
+
 /**
- * Strip UI mentions, shell prefixes, pure structural dumps, attachment paths, and explicit
- * temp/Downloads paths before Auto-Search, preserving head + tail on long prompts.
+ * Strip UI mentions, shell prefixes, pure structural dumps, pasted code/logs, attachment paths,
+ * and explicit temp/Downloads paths before Auto-Search, preserving head + tail on long prompts.
  */
 export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
   let text = rawPrompt.trim()
   if (!text || isStructuredDump(text)) return ''
 
-  text = text
+  text = stripPastedLogsAndMinifiedCode(text)
     .replace(QUOTE_MENTION_RE, ' ')
     .replace(CONVERSATION_MENTION_RE, ' $1 ')
     .replace(GENERIC_MENTION_RE, ' ')
@@ -183,7 +223,7 @@ export function sanitizeAutoSearchPrompt(rawPrompt: string): string {
     .trim()
     .replace(LEADING_SLASH_CMD_RE, '')
     .trim()
-  if (!text) return ''
+  if (!text || isStructuredDump(text)) return ''
 
   if (text.length > MAX_AUTO_SEARCH_QUERY_CHARS) {
     text = `${text.slice(0, AUTO_SEARCH_HEAD_CHARS).trimEnd()} ... ${text.slice(-AUTO_SEARCH_TAIL_CHARS).trimStart()}`
@@ -398,7 +438,9 @@ export function renderBaselinePayload(params: {
 
   if (!globalOnly && !containerDir) {
     const selected = selectBaselineProjectMemories(params.projectMemories)
-    const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, MAX_ITEM_CHARS)
+    const effectiveMaxItemChars =
+      selected.length <= SMALL_PROJECT_ITEM_THRESHOLD ? MAX_SMALL_PROJECT_ITEM_CHARS : MAX_ITEM_CHARS
+    const proj = renderCategorizedProjectMemories(selected, params.baselineBudgetTokens, effectiveMaxItemChars)
     if (proj.text) {
       sections.push({
         name: 'project-memory',
@@ -427,7 +469,10 @@ export function renderAutoSearchHint(hits: readonly UnifiedSearchHit[], scoreThr
   if (qualified.length === 0) return null
   const hasCross = qualified.some(h => Boolean(h.projectName))
   const hintLines = qualified.map(h => {
-    const snippet = sanitizePromptEnvelopeText(h.content.replace(/\s+/g, ' ').slice(0, 120))
+    const normalized = h.content.replace(/\s+/g, ' ').trim()
+    const cap = h.source === 'memory' ? MAX_AUTO_SEARCH_MEMORY_SNIPPET_CHARS : MAX_AUTO_SEARCH_EPISODE_SNIPPET_CHARS
+    const clipped = normalized.length <= cap ? normalized : `${normalized.slice(0, cap - 3).trimEnd()}...`
+    const snippet = sanitizePromptEnvelopeText(clipped)
     const title = sanitizePromptEnvelopeText(h.title)
     const projectTag = h.projectName ? `, project=${escapeXmlAttr(h.projectName)}` : ''
     const relTag = h.decisionScore !== undefined ? `, rel=${h.decisionScore.toFixed(2)}` : ''

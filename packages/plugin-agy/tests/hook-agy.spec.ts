@@ -1877,7 +1877,7 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
     }
   })
 
-  it('compiles native hook-agy-fast.c cleanly and enforces 3s read timeout + POSIX >=96-byte FNV-1a socket path fallback', async () => {
+  it('compiles native hook-agy-fast.c cleanly and enforces 6s read timeout + POSIX >=96-byte FNV-1a socket path fallback', async () => {
     if (process.platform === 'win32') return
 
     const ccCheck = spawnSync('cc', ['--version'], { stdio: 'pipe' })
@@ -1981,8 +1981,8 @@ describe('AGY native hook subprocess (dist/hook-agy.mjs)', () => {
       const elapsedMs = performance.now() - t0
       expect(timeoutRes.status).toBe(0)
       expect(JSON.parse(timeoutRes.stdout)).toEqual({})
-      expect(elapsedMs).toBeGreaterThanOrEqual(2_800)
-      expect(elapsedMs).toBeLessThan(7_000)
+      expect(elapsedMs).toBeGreaterThanOrEqual(5_500)
+      expect(elapsedMs).toBeLessThan(9_500)
 
       // 3. Verify V1 frame header sanitizes \t, \r, \n in PLUGIN_ROOT and MAGIC_MEMORY_DB
       const frameSock = join(fallbackDir, `mm-frame-${process.pid}-${Date.now()}.sock`)

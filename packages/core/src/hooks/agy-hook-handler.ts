@@ -21,11 +21,13 @@ import { MemoryEngine } from '../engine/memory-engine.js'
 import { redactSecrets } from '../search/tokenizer.js'
 import { GLOBAL_PROJECT_ID } from '../shared/types.js'
 import { isMultiRepoContainerDir, normalizeCanonicalPath } from '../storage/project-identity.js'
-import { GLOBAL_DISPLAY_NAME, resolveHookProjectDir } from './agy-project-context.js'
+import { GLOBAL_DISPLAY_NAME, isEphemeralWorkspaceDir, resolveHookProjectDir } from './agy-project-context.js'
 import {
   cleanUserInput,
   countTranscriptLines,
+  extractLatestQuotedContext,
   extractTurnFromSteps,
+  inspectTranscriptBaselinePresence,
   inspectTranscriptSessionKind,
   parseTranscriptIncremental,
   scanForCompactionSince,
@@ -387,7 +389,7 @@ async function resolveProjectFast(
     const existingSession = engine.getSessionState(sessionId)
     if (existingSession?.projectId && existingSession.projectId !== GLOBAL_PROJECT_ID) {
       const existingProj = engine.getProject(existingSession.projectId)
-      if (existingProj) {
+      if (existingProj && !isEphemeralWorkspaceDir(existingProj.canonicalRoot)) {
         const rawContainer = existingProj.projectId.startsWith('dir:') ? isMultiRepoContainerDir(existingProj.canonicalRoot) : false
         return toHookProject(engine, existingProj.projectId, existingProj.displayName, existingProj.canonicalRoot, rawContainer)
       }
@@ -585,9 +587,16 @@ export async function handleAgyHookEvent(
       const injectSteps: AgyInjectStep[] = []
       let didInitialBaseline = false
 
-      // 0. Lazy fallback baseline for main sessions whose SessionStart fired on an empty transcript
+      // 0. Lazy fallback baseline for main sessions whose SessionStart fired on an empty transcript.
+      //    Skip injecting a duplicate baseline when the transcript already carries one (forked session)
+      //    or starts at an inherited parent step_index (AGY Side-Question), while still committing
+      //    session state and includedIds so Auto-Search deduplicates against inherited memories.
       if (cfg.injectOnStart && state.baselineInjectedAt === null) {
         telemetryBuffer?.flushSession(sessionId)
+        const alreadyHasBaseline = inspectTranscriptBaselinePresence(payload.transcriptPath)
+        const existingCompaction = alreadyHasBaseline && payload.transcriptPath
+          ? scanForCompactionSince(payload.transcriptPath, 0)
+          : null
         const baseline = buildAndCommitBaseline(engine, {
           sessionId,
           projectId: project.projectId,
@@ -596,8 +605,13 @@ export async function handleAgyHookEvent(
           isSubagent,
           isContainerDir: project.isContainerDir,
           isGlobalOnly: project.isGlobalOnly,
+          ...(existingCompaction?.latestCompactionLine !== null && existingCompaction?.latestCompactionLine !== undefined
+            ? { lastCompactionSeq: existingCompaction.latestCompactionLine + 1 }
+            : {}),
         })
-        if (baseline.rendered) injectSteps.push(toInjectStep(baseline.rendered.text))
+        if (!alreadyHasBaseline && baseline.rendered) {
+          injectSteps.push(toInjectStep(baseline.rendered.text))
+        }
         didInitialBaseline = true
       }
 
@@ -659,11 +673,18 @@ export async function handleAgyHookEvent(
 
       // 3. Genuine new user input: run bounded-latency Auto-Search recall via InjectionCoordinator
       telemetryBuffer?.flushSession(sessionId)
+      let recallPrompt = cleanedInput
+      if (/@\[Quote\]/i.test(cleanedInput) && payload.transcriptPath) {
+        const quoted = extractLatestQuotedContext(payload.transcriptPath)
+        if (quoted) {
+          recallPrompt = `${cleanedInput}\n${quoted}`
+        }
+      }
       const recall = await runAutoSearchRecall(engine, {
         sessionId,
         projectId: project.projectId,
         sourceHarness: 'agy',
-        rawPrompt: redactSecrets(cleanedInput),
+        rawPrompt: redactSecrets(recallPrompt),
         isSubagent,
         isContainerDir: project.isContainerDir,
         isGlobalOnly: project.isGlobalOnly,
@@ -701,6 +722,11 @@ export async function handleAgyHookEvent(
     // -- 3. Stop --------------------------------------------------------------
     telemetryBuffer?.flushSession(sessionId)
     if (!payload.transcriptPath) return {}
+
+    // Mid-turn continuation pause (e.g. waiting on a background command, subagent, or Swarm
+    // callback): defer enqueueing and leave `lastTranscriptLine` unadvanced so the complete turn
+    // (including its final answer) is captured atomically once the turn finishes.
+    if (payload.continuationActive === true) return {}
 
     const project = await resolveProjectFast(engine, sessionId, projectDir, false)
     const transcriptKind = inspectTranscriptSessionKind(payload.transcriptPath)

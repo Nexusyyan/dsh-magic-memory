@@ -115,7 +115,9 @@ export function registerMemoryMcpTools(
         mergedContent: z.string().optional(),
         scope: z.enum(['project', 'global', 'all']).optional(),
         status: z.enum(['active', 'archived', 'superseded', 'all']).optional(),
-        importance: z.number().min(1).max(100).optional(),
+        importance: z.number().min(1).max(100).optional().describe(
+          'Priority score on a 1..100 scale (NOT 1..10). Defaults to 60-84 by category; >=70 enters session baseline for PROJECT_RULES/CONSTRAINTS, >=82 for ARCHITECTURE.',
+        ),
         pinned: z.boolean().optional(),
         reason: z.string().optional(),
         backingFiles: z.array(z.string()).optional(),
@@ -124,9 +126,15 @@ export function registerMemoryMcpTools(
         confirm: z.boolean().optional().describe('Explicit confirmation required for destructive bulk archive (>=5 ids).'),
         cross_project: z.boolean().optional().describe('Explicitly authorize mutating (update/archive/restore/merge/revert) a memory owned by a different project than the active workspace context.'),
         limit: z.number().int().min(1).max(500).optional(),
-        cwd: z.string().optional(),
-        project_id: z.string().optional(),
-        session_id: z.string().optional(),
+        cwd: z.string().optional().describe(
+          'Workspace directory path. Pass cwd or project_id explicitly when multiple sessions/tabs are active concurrently.',
+        ),
+        project_id: z.string().optional().describe(
+          'Target project ID, registered display name, or "__global__". Pass explicitly when multiple sessions/tabs are active concurrently.',
+        ),
+        session_id: z.string().optional().describe(
+          'Optional current caller session ID for audit attribution.',
+        ),
       },
     },
     async (args, extra) => formatToolResponse(await executeCtxMemory(engine, args, execOpts, extra.signal), formatMode),
@@ -171,7 +179,9 @@ export function registerMemoryMcpTools(
         project_id: z.string().optional().describe(
           'Project ID (e.g. git:...), registered project display name (case-insensitive), filesystem path, "__global__", or "*" for all projects.',
         ),
-        session_id: z.string().optional(),
+        session_id: z.string().optional().describe(
+          'Optional current caller session ID used ONLY to exclude already-visible memories and prevent same-session self-echo (NOT a filter to query inside a historical session).',
+        ),
       },
     },
     async (args, extra) => formatToolResponse(await executeCtxSearch(engine, args, execOpts, extra.signal), formatMode),

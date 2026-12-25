@@ -37,7 +37,7 @@ import {
   type ToolExecutionResult,
 } from '@magic-memory/core'
 import { MAGIC_MEMORY_MCP_INSTRUCTIONS, registerMemoryMcpTools } from '@magic-memory/daemon'
-import { isPluginInstallRoot } from './project-context.js'
+import { isEphemeralWorkspaceDir, isPluginInstallRoot } from './project-context.js'
 
 export const DEFAULT_MCP_SEARCH_MIN_SCORE = DEFAULT_SEARCH_MIN_SCORE
 export { resolveMcpMinScore }
@@ -935,7 +935,7 @@ export function createMagicMemoryMcpServer(options: CreateMcpServerOptions = {})
   const env = options.env ?? process.env
   const defaultCwd = options.defaultCwd ?? process.cwd()
   const ownsEngine = !options.engine
-  const isIgnoredDir = (dir: string) => isPluginInstallRoot(dir, env, import.meta.url)
+  const isIgnoredDir = (dir: string) => isPluginInstallRoot(dir, env, import.meta.url) || isEphemeralWorkspaceDir(dir)
 
   const engine = options.engine ?? new MemoryEngine(
     { dbPath: options.dbPath ?? resolveSharedDbPath(env) },

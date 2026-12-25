@@ -3,6 +3,8 @@
  */
 export {
   GLOBAL_DISPLAY_NAME,
+  isEphemeralWorkspaceDir,
+  isIgnoredHookWorkspaceDir,
   isPluginInstallRoot,
   resolveHookProjectDir,
   type HookWorkspaceHint,

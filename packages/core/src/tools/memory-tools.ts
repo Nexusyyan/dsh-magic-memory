@@ -10,6 +10,7 @@ import { hasNoisyEphemeralPattern } from '../background/extractor.js'
 import { DEDUP_THRESHOLDS } from '../config.js'
 import type { MemoryEngine } from '../engine/memory-engine.js'
 import { classifyError, defaultHintForCode, type AppErrorCode } from '../errors.js'
+import { isEphemeralWorkspaceDir } from '../hooks/agy-project-context.js'
 import { emitAuditEvent, type AuditSource } from '../logging.js'
 import { renderBaselinePayload, STATIC_MEMORY_SYSTEM_PROMPT } from '../prompt/builder.js'
 import { appendDecisionEventLog, type ConflictTargetMatch } from '../search/decision.js'
@@ -32,6 +33,8 @@ const WRITE_GATE_MIN_TIMEOUT_MS = 5_000
 
 export const DEFAULT_SEARCH_MIN_SCORE = 0.34
 export const GLOBAL_DISPLAY_NAME = 'Global User Profile'
+const CONCURRENT_SESSION_WINDOW_MS = 5 * 60_000
+const SESSION_ATTRIBUTION_WINDOW_MS = 30 * 60_000
 
 const VALID_CATEGORIES = new Set<string>(MEMORY_CATEGORIES)
 const VALID_SEARCH_SOURCES = new Set<string>(['memory', 'episode', 'session'])
@@ -44,8 +47,16 @@ export interface ResolveToolProjectOptions {
   readonly isIgnoredDir?: (dirPath: string) => boolean
   readonly fallbackHarnessSession?: HarnessId
   readonly preferLatestProject?: boolean
+  /** Window in ms for detecting concurrent active sessions across distinct projects (default 5 min). */
+  readonly concurrentWindowMs?: number
 }
-export interface ResolvedToolProjectContext { readonly projectId: string; readonly displayName: string; readonly sessionId?: string }
+export interface ResolvedToolProjectContext {
+  readonly projectId: string
+  readonly displayName: string
+  readonly sessionId?: string
+  /** Set when >= 2 distinct projects have active sessions in the concurrent window and caller omitted cwd/project_id. */
+  readonly ambiguousSessionProjects?: readonly string[]
+}
 export interface ToolExecutionOptions extends Omit<ResolveToolProjectOptions, 'createIfMissing'> {
   readonly sourceHarness?: HarnessId
   readonly isSubagent?: boolean
@@ -182,6 +193,44 @@ function matchProjectByDisplayName(engine: MemoryEngine, queryName: string): { p
   return { projectId: ranked[0]!.proj.projectId, displayName: ranked[0]!.proj.displayName }
 }
 
+function inferRecentSessionIdForProject(
+  engine: MemoryEngine,
+  projectId: string,
+  harness: HarnessId | undefined,
+): string | undefined {
+  if (!harness || !projectId || projectId === ALL_PROJECTS_SCOPE) return undefined
+  const recent = engine.listRecentSessionStates({
+    sourceHarness: harness,
+    excludeSubagents: true,
+    projectId,
+    withinMs: SESSION_ATTRIBUTION_WINDOW_MS,
+    limit: 1,
+  })
+  return recent[0]?.sessionId
+}
+
+function maybeRefreshRenamedGitProject(
+  engine: MemoryEngine,
+  projectId: string,
+  nextDisplayName: string,
+  nextCanonicalRoot: string,
+): { readonly displayName: string; readonly canonicalRoot: string } {
+  const registered = engine.getProject(projectId)
+  if (!registered) return { displayName: nextDisplayName, canonicalRoot: nextCanonicalRoot }
+  if (
+    !engine.storage.readOnly
+    && projectId.startsWith('git:')
+    && nextCanonicalRoot.length > 0
+    && nextCanonicalRoot !== registered.canonicalRoot
+    && existsSync(nextCanonicalRoot)
+    && (!registered.canonicalRoot || !existsSync(registered.canonicalRoot))
+  ) {
+    const updated = engine.upsertProject(projectId, nextDisplayName || registered.displayName, nextCanonicalRoot)
+    return { displayName: updated.displayName, canonicalRoot: updated.canonicalRoot }
+  }
+  return { displayName: registered.displayName, canonicalRoot: registered.canonicalRoot }
+}
+
 async function resolveDir(engine: MemoryEngine, dirPath: string, create: boolean, sessionId?: string): Promise<ResolvedToolProjectContext> {
   if (create) {
     const resolved = await engine.resolveAndRegisterProject(dirPath)
@@ -195,6 +244,10 @@ async function resolveDir(engine: MemoryEngine, dirPath: string, create: boolean
       return { projectId: registeredGit.projectId, displayName: registeredGit.displayName, sessionId }
     }
   }
+  if (resolved.isGitRepo) {
+    const refreshed = maybeRefreshRenamedGitProject(engine, resolved.projectId, resolved.displayName, resolved.canonicalRoot)
+    return { projectId: resolved.projectId, displayName: refreshed.displayName, sessionId }
+  }
   const registered = engine.getProject(resolved.projectId)
   return { projectId: resolved.projectId, displayName: registered?.displayName ?? resolved.displayName, sessionId }
 }
@@ -204,78 +257,157 @@ export async function resolveToolProjectContext(
   params: ToolProjectParams,
   opts: ResolveToolProjectOptions = {},
 ): Promise<ResolvedToolProjectContext> {
-  const sessionId = params.session_id?.trim() || undefined
+  const explicitSessionId = params.session_id?.trim() || undefined
   const create = opts.createIfMissing === true
   const pid = params.project_id?.trim()
+  const cwd = params.cwd?.trim()
+  const withInferredSession = (ctx: ResolvedToolProjectContext): ResolvedToolProjectContext => {
+    if (ctx.sessionId) return ctx
+    const inferred = inferRecentSessionIdForProject(engine, ctx.projectId, opts.fallbackHarnessSession)
+    return inferred ? { ...ctx, sessionId: inferred } : ctx
+  }
 
   if (pid) {
-    if (pid === ALL_PROJECTS_SCOPE) return { projectId: ALL_PROJECTS_SCOPE, displayName: 'All Projects', sessionId }
-    if (pid === GLOBAL_PROJECT_ID) return globalCtx(sessionId)
+    if (pid === ALL_PROJECTS_SCOPE) return { projectId: ALL_PROJECTS_SCOPE, displayName: 'All Projects', sessionId: explicitSessionId }
+    if (pid === GLOBAL_PROJECT_ID) return withInferredSession(globalCtx(explicitSessionId))
     const exact = engine.getProject(pid)
-    if (exact) return { projectId: exact.projectId, displayName: exact.displayName, sessionId }
+    if (exact) {
+      if (cwd && exact.projectId.startsWith('git:') && !opts.isIgnoredDir?.(cwd) && !isEphemeralWorkspaceDir(cwd)) {
+        try {
+          const localResolved = await engine.projectResolver.resolve(cwd)
+          if (localResolved.isGitRepo && localResolved.projectId === exact.projectId) {
+            const refreshed = maybeRefreshRenamedGitProject(
+              engine,
+              exact.projectId,
+              localResolved.displayName,
+              localResolved.canonicalRoot,
+            )
+            return withInferredSession({ projectId: exact.projectId, displayName: refreshed.displayName, sessionId: explicitSessionId })
+          }
+        } catch {
+          // Non-fatal: fall through to existing registered project metadata
+        }
+      }
+      return withInferredSession({ projectId: exact.projectId, displayName: exact.displayName, sessionId: explicitSessionId })
+    }
 
     if (PATH_PREFIX_RE.test(pid) || pid.includes('/') || pid.includes('\\')) {
       const expanded = expandHomePath(pid)
-      if (opts.isIgnoredDir?.(expanded)) return globalCtx(sessionId)
+      if (opts.isIgnoredDir?.(expanded) || isEphemeralWorkspaceDir(expanded)) return withInferredSession(globalCtx(explicitSessionId))
       const norm = normalizeCanonicalPath(expanded)
       const isWin = /^[a-z]:\//i.test(norm)
       const byRoot = engine.listProjects().find(p => p.canonicalRoot && (isWin ? p.canonicalRoot.toLowerCase() === norm.toLowerCase() : p.canonicalRoot === norm))
-      if (byRoot) return { projectId: byRoot.projectId, displayName: byRoot.displayName, sessionId }
-      if (existsSync(expanded)) return resolveDir(engine, expanded, create, sessionId)
+      if (byRoot) return withInferredSession({ projectId: byRoot.projectId, displayName: byRoot.displayName, sessionId: explicitSessionId })
+      if (existsSync(expanded)) return withInferredSession(await resolveDir(engine, expanded, create, explicitSessionId))
     }
 
     const byName = matchProjectByDisplayName(engine, pid)
-    if (byName) return { ...byName, sessionId }
+    if (byName) return withInferredSession({ ...byName, sessionId: explicitSessionId })
     if (create) {
       throw new Error(
         `Unknown project_id "${pid}". Pass an existing workspace directory via \`cwd\` or a registered project_id/displayName (or "${GLOBAL_PROJECT_ID}" for global user profile).`,
       )
     }
-    return { projectId: pid, displayName: pid, sessionId }
+    return { projectId: pid, displayName: pid, sessionId: explicitSessionId }
   }
 
-  const cwd = params.cwd?.trim()
-  if (cwd) return opts.isIgnoredDir?.(cwd) ? globalCtx(sessionId) : resolveDir(engine, cwd, create, sessionId)
+  if (cwd) {
+    if (opts.isIgnoredDir?.(cwd) || isEphemeralWorkspaceDir(cwd)) return withInferredSession(globalCtx(explicitSessionId))
+    return withInferredSession(await resolveDir(engine, cwd, create, explicitSessionId))
+  }
 
-  if (sessionId) {
-    const st = engine.getSessionState(sessionId)
+  if (explicitSessionId) {
+    const st = engine.getSessionState(explicitSessionId)
     if (st?.projectId) {
-      if (st.projectId === GLOBAL_PROJECT_ID) return globalCtx(sessionId)
-      return { projectId: st.projectId, displayName: engine.getProject(st.projectId)?.displayName ?? st.projectId, sessionId }
+      if (st.projectId === GLOBAL_PROJECT_ID) return globalCtx(explicitSessionId)
+      const stProj = engine.getProject(st.projectId)
+      if (stProj && isEphemeralWorkspaceDir(stProj.canonicalRoot)) return globalCtx(explicitSessionId)
+      return { projectId: st.projectId, displayName: stProj?.displayName ?? st.projectId, sessionId: explicitSessionId }
     }
   }
 
   const rawDefault = opts.defaultCwd?.trim() ?? ''
-  const defaultIgnored = rawDefault.length > 0 && opts.isIgnoredDir?.(rawDefault) === true
+  const defaultIgnored = rawDefault.length > 0 && (opts.isIgnoredDir?.(rawDefault) === true || isEphemeralWorkspaceDir(rawDefault))
   if (defaultIgnored || (rawDefault.length === 0 && opts.fallbackHarnessSession)) {
     if (opts.fallbackHarnessSession) {
+      const windowMs = opts.concurrentWindowMs ?? CONCURRENT_SESSION_WINDOW_MS
+      const recentSessions = engine.listRecentSessionStates({
+        sourceHarness: opts.fallbackHarnessSession,
+        excludeSubagents: true,
+        withinMs: windowMs,
+        limit: 10,
+      })
+      const activeByProject = new Map<string, { readonly projectId: string; readonly displayName: string; readonly sessionId: string }>()
+      for (const s of recentSessions) {
+        if (!s.projectId) continue
+        if (s.projectId === GLOBAL_PROJECT_ID) {
+          if (!activeByProject.has(GLOBAL_PROJECT_ID)) {
+            activeByProject.set(GLOBAL_PROJECT_ID, { projectId: GLOBAL_PROJECT_ID, displayName: GLOBAL_DISPLAY_NAME, sessionId: s.sessionId })
+          }
+          continue
+        }
+        const proj = engine.getProject(s.projectId)
+        if (!proj || isEphemeralWorkspaceDir(proj.canonicalRoot)) continue
+        if (!activeByProject.has(proj.projectId)) {
+          activeByProject.set(proj.projectId, { projectId: proj.projectId, displayName: proj.displayName, sessionId: s.sessionId })
+        }
+      }
+
+      if (activeByProject.size >= 2) {
+        const distinctIds = Array.from(activeByProject.keys())
+        if (create) {
+          const labels = Array.from(activeByProject.values()).map(p => `${p.displayName} (${p.projectId})`).join(', ')
+          throw new Error(
+            `Ambiguous project context: multiple concurrent ${opts.fallbackHarnessSession} sessions are active (${labels}). Pass explicit \`cwd\` or \`project_id\` (or \`scope: "global"\`) to avoid cross-session write hijacking.`,
+          )
+        }
+        const mostRecent = Array.from(activeByProject.values())[0]!
+        return {
+          projectId: mostRecent.projectId,
+          displayName: mostRecent.displayName,
+          sessionId: explicitSessionId,
+          ambiguousSessionProjects: distinctIds,
+        }
+      }
+
+      if (activeByProject.size === 1) {
+        const only = Array.from(activeByProject.values())[0]!
+        return { projectId: only.projectId, displayName: only.displayName, sessionId: explicitSessionId ?? only.sessionId }
+      }
+
       const latest = engine.getLatestSessionState({ sourceHarness: opts.fallbackHarnessSession, excludeSubagents: true })
       if (latest?.projectId) {
-        if (latest.projectId === GLOBAL_PROJECT_ID) return globalCtx(sessionId ?? latest.sessionId)
+        if (latest.projectId === GLOBAL_PROJECT_ID) return globalCtx(explicitSessionId ?? latest.sessionId)
         const proj = engine.getProject(latest.projectId)
-        if (proj) return { projectId: proj.projectId, displayName: proj.displayName, sessionId: sessionId ?? latest.sessionId }
+        if (proj && !isEphemeralWorkspaceDir(proj.canonicalRoot)) {
+          return { projectId: proj.projectId, displayName: proj.displayName, sessionId: explicitSessionId ?? latest.sessionId }
+        }
       }
     }
-    return globalCtx(sessionId)
+    return globalCtx(explicitSessionId)
   }
 
-  if (rawDefault && !opts.preferLatestProject) return resolveDir(engine, rawDefault, create, sessionId)
+  if (rawDefault && !opts.preferLatestProject) return withInferredSession(await resolveDir(engine, rawDefault, create, explicitSessionId))
   if (create && !rawDefault && !opts.fallbackHarnessSession) {
     throw new Error(
       'Project context is required for action "write" when no default workspace is bound. Pass `cwd` or a registered `project_id`, or set `scope: "global"` for global user profile.',
     )
   }
-  const latestProject = engine.listProjects()[0]
-  if (latestProject) return { projectId: latestProject.projectId, displayName: latestProject.displayName, sessionId }
+  const latestProject = engine.listProjects().find(p => !isEphemeralWorkspaceDir(p.canonicalRoot))
+  if (latestProject) return withInferredSession({ projectId: latestProject.projectId, displayName: latestProject.displayName, sessionId: explicitSessionId })
 
   const fallbackDir = rawDefault || process.cwd()
-  return opts.isIgnoredDir?.(fallbackDir) ? globalCtx(sessionId) : resolveDir(engine, fallbackDir, create, sessionId)
+  return opts.isIgnoredDir?.(fallbackDir) || isEphemeralWorkspaceDir(fallbackDir)
+    ? globalCtx(explicitSessionId)
+    : withInferredSession(await resolveDir(engine, fallbackDir, create, explicitSessionId))
 }
 
 export interface ResolveMutationProjectOptions {
   readonly hasExplicitTarget?: boolean
   readonly allowCrossProject?: boolean
   readonly hasBoundProject?: boolean
+  /** Projects with concurrently active sessions in this harness (allowed when caller omitted cwd/project_id). */
+  readonly ambiguousSessionProjects?: readonly string[]
 }
 
 export function resolveMutationProjectId(
@@ -292,6 +424,13 @@ export function resolveMutationProjectId(
   if (!existing || existing.scope === 'global') return callerProjectId
   if (existing.projectId === callerProjectId) return callerProjectId
   if (opts.allowCrossProject === true) return existing.projectId
+  if (
+    opts.hasExplicitTarget !== true
+    && Array.isArray(opts.ambiguousSessionProjects)
+    && opts.ambiguousSessionProjects.includes(existing.projectId)
+  ) {
+    return existing.projectId
+  }
 
   const callerHasProject =
     opts.hasBoundProject === true
@@ -331,28 +470,35 @@ export function executeCtxMemory(
     const isExplicitGlobalWrite =
       input.action === 'write'
       && (input.scope === 'global' || input.category === 'USER_PROFILE' || input.project_id?.trim() === GLOBAL_PROJECT_ID)
-    const { projectId, displayName, sessionId } = isExplicitGlobalWrite && !explicit
+    const resolvedCtx = isExplicitGlobalWrite && !explicit
       ? globalCtx(input.session_id?.trim() || undefined)
       : await resolveToolProjectContext(engine, input, {
           ...opts,
           createIfMissing: input.action === 'write' && !isExplicitGlobalWrite,
         })
+    const { projectId, displayName, sessionId, ambiguousSessionProjects } = resolvedCtx
     const mutationOpts: ResolveMutationProjectOptions = {
       hasExplicitTarget: explicit,
       allowCrossProject: input.cross_project === true || input.crossProject === true,
       hasBoundProject:
         (projectId !== GLOBAL_PROJECT_ID && projectId !== ALL_PROJECTS_SCOPE)
         || explicit
+        || Boolean(ambiguousSessionProjects && ambiguousSessionProjects.length > 0)
         || Boolean(opts.defaultCwd?.trim() && !opts.isIgnoredDir?.(opts.defaultCwd.trim())),
+      ambiguousSessionProjects,
+    }
+    const actorForProject = (targetPid: string): MutationActor => {
+      const effectiveSessionId = sessionId ?? inferRecentSessionIdForProject(engine, targetPid, opts.fallbackHarnessSession)
+      return {
+        actorKind: 'agent',
+        actorHarness: opts.sourceHarness ?? engine.defaultHarness,
+        sessionId: effectiveSessionId ?? null,
+        reason: input.reason ?? null,
+      }
     }
     const dryRun = input.dry_run === true || input.dryRun === true
     const auditSource: AuditSource = opts.auditSource ?? (opts.sourceHarness === 'cli' ? 'cli' : 'mcp')
-    const agentActor: MutationActor = {
-      actorKind: 'agent',
-      actorHarness: opts.sourceHarness ?? engine.defaultHarness,
-      sessionId: sessionId ?? null,
-      reason: input.reason ?? null,
-    }
+    const agentActor: MutationActor = actorForProject(projectId)
 
     switch (input.action) {
       case 'write': {
@@ -463,24 +609,27 @@ export function executeCtxMemory(
               if (gateRes.ok) {
                 decisionActiveApplied = cfg.decision.mode === 'active'
                 const v = gateRes.verdict
-                appendDecisionEventLog({
-                  stage: 'memory-write',
-                  mode: cfg.decision.mode,
-                  ok: true,
-                  fallbackUsed: false,
-                  projectId: targetProjectId,
-                  sessionId: sessionId ?? null,
-                  category,
-                  scope,
-                  model: gateRes.model,
-                  latencyMs: gateRes.latencyMs,
-                  inputTokens: gateRes.totalInputTokens,
-                  verdict: v.verdict,
-                  confidence: Number(v.confidence.toFixed(3)),
-                  sensitive: Number(v.sensitiveProb.toFixed(3)),
-                  conflicts: v.conflicts,
-                  conflictProb: Number(v.conflictProb.toFixed(3)),
-                })
+                appendDecisionEventLog(
+                  {
+                    stage: 'memory-write',
+                    mode: cfg.decision.mode,
+                    ok: true,
+                    fallbackUsed: false,
+                    projectId: targetProjectId,
+                    sessionId: sessionId ?? null,
+                    category,
+                    scope,
+                    model: gateRes.model,
+                    latencyMs: gateRes.latencyMs,
+                    inputTokens: gateRes.totalInputTokens,
+                    verdict: v.verdict,
+                    confidence: Number(v.confidence.toFixed(3)),
+                    sensitive: Number(v.sensitiveProb.toFixed(3)),
+                    conflicts: v.conflicts,
+                    conflictProb: Number(v.conflictProb.toFixed(3)),
+                  },
+                  { dbPath: engine.storage.path, env: opts.env },
+                )
 
                 if (cfg.decision.mode === 'active') {
                   if (v.verdict === 'sensitive') {
@@ -538,51 +687,60 @@ export function executeCtxMemory(
                     })
                     if (targetRes.ok) {
                       conflictMatches = targetRes.matches
-                      appendDecisionEventLog({
-                        stage: 'conflict-check',
-                        mode: cfg.decision.mode,
-                        ok: true,
-                        fallbackUsed: false,
-                        source: 'ctx_memory',
-                        projectId: targetProjectId,
-                        sessionId: sessionId ?? null,
-                        model: targetRes.model,
-                        latencyMs: targetRes.latencyMs,
-                        inputTokens: targetRes.totalInputTokens,
-                        checkedCount: existingPeers.length,
-                        markedCount: targetRes.matches.length,
-                        matches: targetRes.matches.map(m => ({ id: m.memoryId, relation: m.relation, confidence: Number(m.confidence.toFixed(3)) })),
-                      })
+                      appendDecisionEventLog(
+                        {
+                          stage: 'conflict-check',
+                          mode: cfg.decision.mode,
+                          ok: true,
+                          fallbackUsed: false,
+                          source: 'ctx_memory',
+                          projectId: targetProjectId,
+                          sessionId: sessionId ?? null,
+                          model: targetRes.model,
+                          latencyMs: targetRes.latencyMs,
+                          inputTokens: targetRes.totalInputTokens,
+                          checkedCount: existingPeers.length,
+                          markedCount: targetRes.matches.length,
+                          matches: targetRes.matches.map(m => ({ id: m.memoryId, relation: m.relation, confidence: Number(m.confidence.toFixed(3)) })),
+                        },
+                        { dbPath: engine.storage.path, env: opts.env },
+                      )
                     } else {
-                      appendDecisionEventLog({
-                        stage: 'conflict-check',
-                        mode: cfg.decision.mode,
-                        ok: false,
-                        fallbackUsed: true,
-                        source: 'ctx_memory',
-                        projectId: targetProjectId,
-                        sessionId: sessionId ?? null,
-                        latencyMs: targetRes.latencyMs,
-                        inputTokens: 0,
-                        error: targetRes.error,
-                      })
+                      appendDecisionEventLog(
+                        {
+                          stage: 'conflict-check',
+                          mode: cfg.decision.mode,
+                          ok: false,
+                          fallbackUsed: true,
+                          source: 'ctx_memory',
+                          projectId: targetProjectId,
+                          sessionId: sessionId ?? null,
+                          latencyMs: targetRes.latencyMs,
+                          inputTokens: 0,
+                          error: targetRes.error,
+                        },
+                        { dbPath: engine.storage.path, env: opts.env },
+                      )
                     }
                   }
                 }
               } else {
-                appendDecisionEventLog({
-                  stage: 'memory-write',
-                  mode: cfg.decision.mode,
-                  ok: false,
-                  fallbackUsed: true,
-                  projectId: targetProjectId,
-                  sessionId: sessionId ?? null,
-                  category,
-                  scope,
-                  latencyMs: gateRes.latencyMs,
-                  inputTokens: 0,
-                  error: gateRes.error,
-                })
+                appendDecisionEventLog(
+                  {
+                    stage: 'memory-write',
+                    mode: cfg.decision.mode,
+                    ok: false,
+                    fallbackUsed: true,
+                    projectId: targetProjectId,
+                    sessionId: sessionId ?? null,
+                    category,
+                    scope,
+                    latencyMs: gateRes.latencyMs,
+                    inputTokens: 0,
+                    error: gateRes.error,
+                  },
+                  { dbPath: engine.storage.path, env: opts.env },
+                )
               }
             }
 
@@ -615,6 +773,7 @@ export function executeCtxMemory(
           sourceKind: 'agent', sourceSessionId: sessionId ?? null, sourceHarness: opts.sourceHarness,
           actor: agentActor,
         })
+        if (sessionId) engine.addInjectedMemoryIds(sessionId, [res.memory.id])
         emitAuditEvent({
           source: auditSource,
           action: `memory.${res.action}`,
@@ -676,8 +835,10 @@ export function executeCtxMemory(
         const memory = engine.updateMemory({
           id: input.id, projectId: pid, content: input.content, category: input.category,
           importance: input.importance, pinned: input.pinned, allowGlobalMutation: input.scope === 'global',
-          actor: agentActor,
+          actor: actorForProject(pid),
         })
+        const effectiveUpdateSessionId = sessionId ?? inferRecentSessionIdForProject(engine, pid, opts.fallbackHarnessSession)
+        if (effectiveUpdateSessionId) engine.addInjectedMemoryIds(effectiveUpdateSessionId, [memory.id])
         emitAuditEvent({
           source: auditSource,
           action: 'memory.update',
@@ -860,6 +1021,10 @@ export function executeCtxMemory(
       case 'get': {
         if (input.id === undefined) return fail('`id` is required for action "get"')
         const memory = engine.getMemory(input.id)
+        if (memory) {
+          const effectiveGetSessionId = sessionId ?? inferRecentSessionIdForProject(engine, memory.projectId, opts.fallbackHarnessSession)
+          if (effectiveGetSessionId) engine.addInjectedMemoryIds(effectiveGetSessionId, [memory.id])
+        }
         return memory
           ? ok(`#${memory.id} [${memory.category}] (${memory.status}, imp=${memory.importance}): ${memory.content}`, { projectId, memory })
           : fail(`Memory #${input.id} not found`, { memory: null, projectId })
@@ -891,29 +1056,42 @@ export function executeCtxSearch(
     const rawPid = input.project_id?.trim()
     const hasExplicitScope = Boolean(rawPid || input.cwd?.trim() || input.session_id?.trim())
     const explicitAll = input.all_projects === true || rawPid === ALL_PROJECTS_SCOPE
-    const { projectId, sessionId } = explicitAll
-      ? { projectId: ALL_PROJECTS_SCOPE, sessionId: input.session_id?.trim() || undefined }
+    const resolvedSearchCtx = explicitAll
+      ? { projectId: ALL_PROJECTS_SCOPE, sessionId: input.session_id?.trim() || undefined, ambiguousSessionProjects: undefined }
       : await resolveToolProjectContext(engine, input, { ...opts, createIfMissing: false })
-    const allProjects = explicitAll || (!hasExplicitScope && input.all_projects !== false && projectId === GLOBAL_PROJECT_ID)
+    const { projectId, sessionId, ambiguousSessionProjects } = resolvedSearchCtx
+    const widenedByConcurrency =
+      !explicitAll && !hasExplicitScope && input.all_projects !== false && Boolean(ambiguousSessionProjects && ambiguousSessionProjects.length >= 2)
+    const allProjects =
+      explicitAll
+      || widenedByConcurrency
+      || (!hasExplicitScope && input.all_projects !== false && projectId === GLOBAL_PROJECT_ID)
 
     const rawMin = input.min_score ?? input.minScore
     const minScore = resolveMcpMinScore(rawMin !== undefined ? rawMin : input.query.trim().length > 0 ? undefined : 0)
     const sources = input.sources?.filter((s): s is SearchSource => VALID_SEARCH_SOURCES.has(s))
+    const throttleEpisodes = !(sources && sources.length === 1 && sources[0] === 'episode')
     const res = await engine.search(
       {
-        query: input.query, projectId: explicitAll ? ALL_PROJECTS_SCOPE : projectId, allProjects, sessionId,
+        query: input.query, projectId: allProjects ? ALL_PROJECTS_SCOPE : projectId, allProjects, sessionId,
         sources: sources && sources.length > 0 ? sources : undefined, categories: input.categories,
         from: input.from, to: input.to, limit: input.limit ?? 10,
         ...(minScore !== undefined ? { minScore } : {}),
+        ...(throttleEpisodes ? { maxEpisodesPerSession: 1 } : {}),
         includeVisible: input.include_visible === true || input.includeVisible === true,
         recordRetrieval: true,
       },
       signal,
     )
+    const scopeNote = widenedByConcurrency
+      ? ', scope=all_projects (concurrent sessions)'
+      : allProjects
+        ? ', scope=all_projects'
+        : ''
     const text = res.hits.length === 0
       ? `No hits for "${input.query}" (suppressed visible=${res.suppressedCount}).`
       : [
-          `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${allProjects ? ', scope=all_projects' : ''}):`,
+          `Found ${res.hits.length} hit(s) (suppressed=${res.suppressedCount}, vector=${res.usedVectorSearch}${scopeNote}):`,
           ...res.hits.map(h => `- (${h.source} #${h.id}${h.projectName ? `, project=${h.projectName}` : ''}, score=${h.score.toFixed(2)}) ${h.title}: ${h.content.slice(0, 260)}`),
         ].join('\n')
     return ok(text, { projectId: allProjects ? ALL_PROJECTS_SCOPE : projectId, allProjects, ...res })

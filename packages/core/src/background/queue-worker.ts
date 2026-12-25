@@ -232,6 +232,10 @@ export class QueueWorker {
       : this.engine.getLifecycleSignal()
     const maxBatches = Math.max(1, options.maxBatches ?? this.defaultMaxBatches)
     const batchSize = options.batchSize ?? this.defaultBatchSize
+    const effectiveIdleMs = Math.max(0, (options.idleSeconds ?? this.defaultIdleSeconds) * 1000)
+    const effectiveMaxWaitMs = Math.max(0, (options.maxWaitSeconds ?? this.defaultMaxWaitSeconds) * 1000)
+    const deferredSessions: string[] = []
+    const maxLoopIterations = maxBatches + 20
 
     let batchesProcessed = 0
     let turnsProcessed = 0
@@ -241,11 +245,35 @@ export class QueueWorker {
     const errors: string[] = []
 
     try {
-      for (let i = 0; i < maxBatches; i++) {
+      for (let iter = 0; iter < maxLoopIterations && batchesProcessed < maxBatches; iter++) {
         if (combinedSignal.aborted || this.engine.storage.isClosed()) break
 
-        const claim = this.engine.turnQueue.claimBatch({ batchSize, now: options.now })
+        const claim = this.engine.turnQueue.claimBatch({
+          batchSize,
+          now: options.now,
+          excludeSessionIds: deferredSessions,
+        })
         if (!claim) break
+
+        // Active-session guard: when draining automatically (`!force`), avoid extracting mid-task
+        // turns from a session that is still actively running tools (`session_memory_state.updated_at`
+        // bumped within `idleSeconds`) unless the batch has already reached `maxWaitSeconds`.
+        if (options.force !== true && effectiveIdleMs > 0) {
+          const checkNow = options.now ?? Date.now()
+          const oldestInBatch = claim.items.reduce((min, item) => Math.min(min, item.createdAt), Number.POSITIVE_INFINITY)
+          const sessState = this.engine.getSessionState(claim.sessionId)
+          if (
+            sessState
+            && sessState.updatedAt > 0
+            && checkNow >= sessState.updatedAt
+            && checkNow - sessState.updatedAt < effectiveIdleMs
+            && checkNow - oldestInBatch < effectiveMaxWaitMs
+          ) {
+            this.engine.turnQueue.deferBatch(claim.batchId, claim.leaseToken)
+            deferredSessions.push(claim.sessionId)
+            continue
+          }
+        }
 
         const entries = turnsToTranscriptEntries(claim.items)
         if (entries.length < 2) {
