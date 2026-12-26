@@ -64,19 +64,19 @@ dsh plugin add dsh-magic-memory
 ### Option 2: Install directly from GitHub
 
 ```bash
-dsh plugin add github:Nexusyyan/dsh-magic-memory
+dsh plugin add github:Nexusyyan/magic-memory
 ```
 
 ### Option 3: Install from a local checkout (Development)
 
 ```bash
-git clone https://github.com/Nexusyyan/dsh-magic-memory.git
-cd dsh-magic-memory
+git clone https://github.com/Nexusyyan/magic-memory.git
+cd magic-memory
 pnpm install
 pnpm run build
 
 # Link into your DSH installation
-dsh plugin add /path/to/dsh-magic-memory/packages/plugin-dsh
+dsh plugin add /path/to/magic-memory/packages/plugin-dsh
 ```
 
 ### Option 4: Custom Cordis / SDK host

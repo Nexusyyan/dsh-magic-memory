@@ -4,11 +4,11 @@
   "description": "Magic-context inspired closed-loop cross-session memory plugin for DeepSeek Harness (DSH): zero-native SQLite FTS5 + CJK hybrid search, optional remote embeddings, cache-stable baseline & post-compaction re-anchor injection, background fact extractor, Dreamer self-maintenance, and native Web/Desktop UI with built-in model & embedding settings.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Nexusyyan/dsh-magic-memory.git"
+    "url": "git+https://github.com/Nexusyyan/magic-memory.git"
   },
-  "homepage": "https://github.com/Nexusyyan/dsh-magic-memory#readme",
+  "homepage": "https://github.com/Nexusyyan/magic-memory#readme",
   "bugs": {
-    "url": "https://github.com/Nexusyyan/dsh-magic-memory/issues"
+    "url": "https://github.com/Nexusyyan/magic-memory/issues"
   },
   "icon": "./icon.svg",
   "keywords": [

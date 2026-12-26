@@ -2,8 +2,8 @@
 
 [English](README.md) | 简体中文 | [设计系统](DESIGN.md) | [Agent 指南](AGENTS.md)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/Nexusyyan/dsh-magic-memory/ci.yml?branch=main&style=flat-square&label=CI&color=222222)](https://github.com/Nexusyyan/dsh-magic-memory/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Nexusyyan/dsh-magic-memory?style=flat-square&label=Release&color=222222)](https://github.com/Nexusyyan/dsh-magic-memory/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/Nexusyyan/magic-memory/ci.yml?branch=main&style=flat-square&label=CI&color=222222)](https://github.com/Nexusyyan/magic-memory/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Nexusyyan/magic-memory?style=flat-square&label=Release&color=222222)](https://github.com/Nexusyyan/magic-memory/releases)
 [![Node >=24.9](https://img.shields.io/badge/Node-%3E%3D24.9.0-222222?style=flat-square)](https://nodejs.org/)
 [![Zero Native Addons](https://img.shields.io/badge/Native%20Addons-0-222222?style=flat-square)](#架构设计5-包-pnpm-monorepo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-222222?style=flat-square)](LICENSE)

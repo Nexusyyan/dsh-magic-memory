@@ -6,11 +6,11 @@
   "description": "Cross-agent shared memory pnpm monorepo (AGY + DSH + MCP Daemon) with zero-native SQLite FTS5 + CJK hybrid search, Calm-Memory turn queue, WAL snapshots, Dreamer self-maintenance, official HTTP OpenAI-compatible LLM routing, and shared React UI.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Nexusyyan/dsh-magic-memory.git"
+    "url": "git+https://github.com/Nexusyyan/magic-memory.git"
   },
-  "homepage": "https://github.com/Nexusyyan/dsh-magic-memory#readme",
+  "homepage": "https://github.com/Nexusyyan/magic-memory#readme",
   "bugs": {
-    "url": "https://github.com/Nexusyyan/dsh-magic-memory/issues"
+    "url": "https://github.com/Nexusyyan/magic-memory/issues"
   },
   "license": "MIT",
   "engines": {
